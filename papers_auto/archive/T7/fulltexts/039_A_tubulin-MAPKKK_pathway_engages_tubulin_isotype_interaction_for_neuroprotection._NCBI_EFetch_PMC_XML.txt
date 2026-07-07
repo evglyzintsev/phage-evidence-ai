@@ -1,0 +1,15 @@
+Evidence scope: sample_specific
+Full text source: NCBI_EFetch_PMC_XML
+Database: PubMed
+Title: A tubulin-MAPKKK pathway engages tubulin isotype interaction for neuroprotection.
+Journal: Proceedings of the National Academy of Sciences of the United States of America
+Year: 2025
+DOI: 10.1073/pnas.2507208122
+PMID: 40811477
+PMCID: PMC1213120
+
+Sydney Brenner on the Genetics of Caenorhabditis elegans
+
+Methods are described for the isolation, complementation and mapping of mutants of Caenorhabditis elegans , a small free-living nematode worm. About 300 EMS-induced mutants affecting behavior and morphology have been characterized and about one hundred genes have been defined. Mutations in 77 of these alter the movement of the animal. Estimates of the induced mutation frequency of both the visible mutants and X chromosome lethals suggests that, just as in Drosophila, the genetic units in C. elegans are large.
+
+Methods are described for the isolation, complementation and mapping of mutants of Caenorhabditis elegans , a small free-living nematode worm. About 300 EMS-induced mutants affecting behavior and morphology have been characterized and about one hundred genes have been defined. Mutations in 77 of these alter the movement of the animal. Estimates of the induced mutation frequency of both the visible mutants and X chromosome lethals suggests that, just as in Drosophila, the genetic units in C. elegans are large.

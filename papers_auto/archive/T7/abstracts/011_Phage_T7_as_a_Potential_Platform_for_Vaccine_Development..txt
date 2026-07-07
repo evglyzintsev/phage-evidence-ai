@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Phage T7 as a Potential Platform for Vaccine Development.
+Journal: Methods in molecular biology (Clifton, N.J.)
+Year: 2022
+DOI: 10.1016/j.jchromb.2010.05.028
+PMID: 34918242
+PMCID: 3499470
+Source: PubMed
+Query label: T7 fielded: phage T7
+Query: "phage T7"[Title/Abstract]
+Claim roles: therapeutic_or_preclinical_context, production_or_safety_methods_context
+Abstract sufficiency: full_text_downloaded
+PDF required: False
+PDF reason: Full text was already downloaded automatically.
+
+Abstract:
+Bacteriophages have been explored for their uses in vaccine development, due to the ease of propagation while displaying epitopes in high density. Bacteriophage T7 has been demonstrated to be useful in the production of potential vaccine candidates for various diseases, including influenza A, foot-and mouth disease (FMD), and cancers. In this chapter, we described the use of phage T7 to display potential foot-and-mouth disease virus (FMDV) epitope, from cloning to expression, purification, and immunization in a mouse model.

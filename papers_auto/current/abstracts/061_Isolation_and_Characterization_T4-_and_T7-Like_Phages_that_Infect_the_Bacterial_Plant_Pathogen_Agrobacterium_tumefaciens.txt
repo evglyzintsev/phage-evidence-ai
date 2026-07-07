@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Isolation and Characterization T4- and T7-Like Phages that Infect the Bacterial Plant Pathogen Agrobacterium tumefaciens.
+Journal: Viruses
+Year: 2019
+DOI: 10.1111/mmi.13705
+PMID: 31181591
+PMCID: PMC6011833
+Source: PubMed
+Query label: P22 phage integrase
+Query: P22 phage integrase
+Claim roles: temperate_or_transduction_risk_context, genome_or_annotation_context, score_risk_penalty_consistency_check
+Abstract sufficiency: sufficient_for_screening
+PDF required: False
+PDF reason: Abstract/title is enough for simple relevance, risk-context, or score-consistency screening.
+
+Abstract:
+In the rhizosphere, bacteria-phage interactions are likely to have important impacts on the ecology of microbial communities and microbe-plant interactions. To better understand the dynamics of Agrobacteria-phage interactions, we have isolated diverse bacteriophages which infect the bacterial plant pathogen, Agrobacterium tumefaciens. Here, we complete the genomic characterization of Agrobacteriumtumefaciens phages Atu_ph04 and Atu_ph08. Atu_ph04-a T4-like phage belonging to the Myoviridae family-was isolated from waste water and has a 143,349 bp genome that encodes 223 predicted open reading frames (ORFs). Based on phylogenetic analysis and whole-genome alignments, Atu_ph04 is a member of a newly described T4 superfamily that contains other Rhizobiales-infecting phages. Atu_ph08, a member of the Podoviridae T7-like family, was isolated from waste water, has a 59,034 bp genome, and encodes 75 ORFs. Based on phylogenetic analysis and whole-genome alignments, Atu_ph08 may form a new T7 superfamily which includes Sinorhizobium phage PCB5 and Ochrobactrum phage POI1126. Atu_ph08 is predicted to have lysogenic activity, as we found evidence of an integrase and several transcriptional repressors with similarity to proteins in transducing phage P22. Together, this data suggests that Agrobacterium phages are diverse in morphology, genomic content, and lifestyle.

@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Transport in bacteriophage P22-infected Salmonella typhimurium.
+Journal: Journal of virology
+Year: 1975
+DOI: 10.1128/JVI.16.1.101-106.1975
+PMID: 1094132
+PMCID: PMC354637
+Source: PubMed
+Query label: Salmonella P22 lysogeny
+Query: Salmonella P22 lysogeny
+Claim roles: temperate_or_transduction_risk_context, p22_specific_biology_or_risk_context, score_risk_penalty_consistency_check
+Abstract sufficiency: sufficient_for_screening
+PDF required: False
+PDF reason: Abstract/title is enough for simple relevance, risk-context, or score-consistency screening.
+
+Abstract:
+There was rapid efflux of L-leucine, L-phenylalanine, and alpha-methyl-D-glucoside after infection of Salmonella typhimurium with the clear plaque mutant C1 of phage P22. The efflux was similar to that observed with cyanide or arsenate treatment except that there was partial recovery in the case of phage infection and almost complete recovery under the condition of lysogeny. There was no efflux after infection with the temperature-sensitive mutant ts16C1 at nonpermissive temperature. Superinfection of superinfection exclusion negative lysogen (sie A minus sie B minus) with C1 led to efflux, whereas the efflux was much less on superinfection of sie A+ Sie B+ lysogen. These results indicate that an effective injection process is enough to cause depression in the cellular transport processes.

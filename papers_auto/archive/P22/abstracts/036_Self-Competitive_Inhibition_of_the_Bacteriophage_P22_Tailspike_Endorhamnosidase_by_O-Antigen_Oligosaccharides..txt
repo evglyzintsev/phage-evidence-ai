@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Self-Competitive Inhibition of the Bacteriophage P22 Tailspike Endorhamnosidase by O-Antigen Oligosaccharides.
+Journal: Biochemistry
+Year: 2020
+DOI: 10.1021/acs.biochem.0c00872
+PMID: 33326210
+PMCID: None
+Source: PubMed
+Query label: P22 fielded: P22 tailspike
+Query: "P22 tailspike"[Title/Abstract]
+Claim roles: host_range_or_receptor_context, p22_specific_biology_or_risk_context
+Abstract sufficiency: insufficient_needs_pdf
+PDF required: True
+PDF reason: PDF needed for detailed validation: exact host range/strain data, methods/results, phenotypic assays, in vivo/clinical evidence, engineering details, AMR/virulence methods, or production/purity data.
+
+Abstract:
+The P22 tailspike endorhamnosidase confers the high specificity of bacteriophage P22 for some serogroups of Salmonella differing only slightly in their O-antigen polysaccharide. We used several biophysical methods to study the binding and hydrolysis of O-antigen fragments of different lengths by P22 tailspike protein. O-Antigen saccharides of defined length labeled with fluorophors could be purified with higher resolution than previously possible. Small amounts of naturally occurring variations of O-antigen fragments missing the nonreducing terminal galactose could be used to determine the contribution of this part to the free energy of binding to be ∼7 kJ/mol. We were able to show via several independent lines of evidence that an unproductive binding mode is highly favored in binding over all other possible binding modes leading to hydrolysis. This is true even under circumstances under which the O-antigen fragment is long enough to be cleaved efficiently by the enzyme. The high-affinity unproductive binding mode results in a strong self-competitive inhibition in addition to product inhibition observed for this system. Self-competitive inhibition is observed for all substrates that have a free reducing end rhamnose. Naturally occurring O-antigen, while still attached to the bacterial outer membrane, does not have a free reducing end and therefore does not perform self-competitive inhibition.

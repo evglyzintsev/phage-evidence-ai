@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: The pangenome enhances the understanding of the genetic diversity of papaya.
+Journal: Horticulture research
+Year: 2026
+DOI: 10.1093/hr/uhaf282
+PMID: 41684645
+PMCID: PMC3436805
+Source: PubMed
+Query label: T3 fielded: T3 genome
+Query: "T3 genome"[Title/Abstract]
+Claim roles: genome_or_annotation_context
+Abstract sufficiency: sufficient_for_screening
+PDF required: False
+PDF reason: Abstract/title is enough for simple relevance, risk-context, or score-consistency screening.
+
+Abstract:
+Papaya (Carica papaya L.) is a nutritionally and medicinally important tropical fruit crop, yet its genetic improvement has been limited by insufficient genomic resources. In this study, we constructed chromosome-level genomes for three key varieties (Zhufeng, T3, and T5) and integrated them with three existing assemblies to build a comprehensive pangenome, including graph-based, linear, and syntelog-based representations. The syntelog-based pangenome revealed 24 453 syntelog groups (SGs). Leveraging resequencing data from 222 accessions aligned to the graph-based pangenome, we identified 26 173 structural variations (SVs), including a functionally relevant 94-bp deletion in the RETARDED ROOT GROWTH (RRG) gene in the T3 genome. This deletion affects the expression of the RRG, resulting in a reduction in its expression level in T3. Further phenotypic analysis showed that RRG can influence papaya root length by promoting the proliferation of root meristem cells and inhibiting cell elongation. Additionally, the linear pangenome uncovered 5273 translocations and 1440 inversions, significantly expanding the known SV repertoire in papaya. This study provides a critical genomic resource for deciphering domestication-related traits and accelerating marker-assisted breeding, ultimately advancing the genetic improvement of papaya.

@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: λ Recombineering Used to Engineer the Genome of Phage T7.
+Journal: Antibiotics (Basel, Switzerland)
+Year: 2020
+DOI: 10.1007/s10295-013-1250-1
+PMID: 33202746
+PMCID: PMC306974
+Source: PubMed
+Query label: T7 fielded: T7 genome
+Query: "T7 genome"[Title/Abstract]
+Claim roles: genome_or_annotation_context, therapeutic_or_preclinical_context, genetic_engineering_context
+Abstract sufficiency: full_text_downloaded
+PDF required: False
+PDF reason: Full text was already downloaded automatically.
+
+Abstract:
+Bacteriophage T7 and T7-like bacteriophages are valuable genetic models for lytic phage biology that have heretofore been intractable with in vivo genetic engineering methods. This manuscript describes that the presence of λ Red recombination proteins makes in vivo recombineering of T7 possible, so that single base changes and whole gene replacements on the T7 genome can be made. Red recombination functions also increase the efficiency of T7 genome DNA transfection of cells by ~100-fold. Likewise, Red function enables two other T7-like bacteriophages that do not normally propagate in E. coli to be recovered following genome transfection. These results constitute major technical advances in the speed and efficiency of bacteriophage T7 engineering and will aid in the rapid development of new phage variants for a variety of applications.

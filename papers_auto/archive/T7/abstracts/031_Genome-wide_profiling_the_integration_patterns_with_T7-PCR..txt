@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Genome-wide profiling the integration patterns with T7-PCR.
+Journal: The Plant journal : for cell and molecular biology
+Year: 2025
+DOI: 10.1111/tpj.70403
+PMID: 40782381
+PMCID: None
+Source: PubMed
+Query label: T7 genome
+Query: T7 genome
+Claim roles: host_range_or_receptor_context, genome_or_annotation_context, genetic_engineering_context
+Abstract sufficiency: insufficient_needs_pdf
+PDF required: True
+PDF reason: PDF needed for detailed validation: exact host range/strain data, methods/results, phenotypic assays, in vivo/clinical evidence, engineering details, AMR/virulence methods, or production/purity data.
+
+Abstract:
+Integration of exogenous gene fragments into the host genomes is a widely used and powerful method for studying gene functions, advancing molecular breeding, and conducting gene therapy. Accurately identifying the integration sites is essential for ensuring both the safety and efficacy of genome engineering efforts. However, current mapping techniques are constrained by high costs and a low signal-to-noise ratio. In this study, we developed an innovative tool for mapping integration sites, leveraging T7 polymerase-mediated in vitro transcription (T7-IVT) to capture the junction fragments surrounding integration loci. This approach converts genomic flanking sequences into RNA, enabling the simultaneous enrichment of junction fragments and the elimination of background genomic DNA, thereby significantly enhancing the signal-to-noise ratio. We have validated the efficiency of this method, named T7-PCR, across yeast, plant, and human cells under diverse integration scenarios. T7-PCR outperforms current next-generation sequencing (NGS)-based mapping strategies in terms of efficiency and accuracy, with minimal positional effects. This method is highly applicable for high-throughput transgene screening and also supports the development of next-generation tools for targeted integration of large fragments.

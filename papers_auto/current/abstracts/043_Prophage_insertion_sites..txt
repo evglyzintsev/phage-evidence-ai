@@ -1,0 +1,18 @@
+Evidence scope: shared_general
+Database: PubMed
+Title: Prophage insertion sites.
+Journal: Research in microbiology
+Year: 2003
+DOI: 10.1016/S0923-2508(03)00071-8
+PMID: 12798232
+PMCID: None
+Source: PubMed
+Query label: P22 host range
+Query: P22 host range
+Claim roles: temperate_or_transduction_risk_context, host_range_or_receptor_context, p22_specific_biology_or_risk_context, score_risk_penalty_consistency_check
+Abstract sufficiency: insufficient_needs_pdf
+PDF required: True
+PDF reason: PDF needed for detailed validation: exact host range/strain data, methods/results, phenotypic assays, in vivo/clinical evidence, engineering details, AMR/virulence methods, or production/purity data.
+
+Abstract:
+Insertion of viral DNA into host chromosomes is an ancient process essential for propagation in the proviral form. Many present-day bacteriophages insert at specific sites on the host chromosome. Insertion by two coliphage families (lambdoid and P4-like) is compared. For both families, insertion sites frequently lie within tRNA genes. The lambdoid phages insert at anticodon loops, whereas the p4-like phages insert in the TpsiC loops downstream from them. The association of both groups with tRNA genes suggests that the primordial insertion site of both groups may have been within a tRNA gene. The integrase proteins used in phage insertion may have originated at that stage, with subsequent diversification of specificity.

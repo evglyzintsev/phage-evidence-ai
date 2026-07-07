@@ -1,0 +1,18 @@
+Evidence scope: shared_general
+Database: PubMed
+Title: Good Manufacturing Practice (GMP) Compliance for Phage Therapy Medicinal Products.
+Journal: Frontiers in microbiology
+Year: 2020
+DOI: 10.1073/pnas.1500107112
+PMID: 32582101
+PMCID: PMC4466736
+Source: PubMed
+Query label: shared safety: phage therapy quality safety requirements
+Query: phage therapy quality safety requirements
+Claim roles: therapeutic_or_preclinical_context, production_or_safety_methods_context, genetic_engineering_context
+Abstract sufficiency: full_text_downloaded
+PDF required: False
+PDF reason: Full text was already downloaded automatically.
+
+Abstract:
+Facing the emergence of difficult-to-treat bacterial infections, the perspective of using bacteriophages has re-gained interest in many countries. In terms of pharmaceutical classification in EU and United States, phages are considered as anti-infectious medicinal products and biological products, given the intended use and their live nature. During the production steps, the compliance with the Good Manufacturing Practice (GMP) represents the gold-standard to ensure the quality, safety and efficacy of medicinal products, either investigational or approved. In practice, the implementation of GMP rules for phage therapy medicinal products benefits from the long history of vaccine development. Accordingly, a well-structured strategy can be defined for each medicinal product, taking into account the specified indication (i.e., the target bacteria species, the infected site, the route of administration, the product composition). Based on the experience of different phage therapy medicinal products from the recent years, the most important requirements to achieve and claim GMP grade are reviewed here, including for genetically modified phages. Like all new medicinal products, the manufacturing of investigational phages incorporates significant challenges. However, the use of GMP-certified phages provides the best guarantee for the rigorous assessment of quality, safety and efficacy during the clinical development of phage medicinal products, thus appears as a key component for the successful development of phage therapy approaches.

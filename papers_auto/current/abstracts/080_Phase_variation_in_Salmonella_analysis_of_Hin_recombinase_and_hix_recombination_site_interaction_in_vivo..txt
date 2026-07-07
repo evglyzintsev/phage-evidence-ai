@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Phase variation in Salmonella: analysis of Hin recombinase and hix recombination site interaction in vivo.
+Journal: Genes & development
+Year: 1988
+DOI: 10.1101/gad.2.8.937
+PMID: 3049239
+PMCID: None
+Source: PubMed
+Query label: Salmonella P22 integrase
+Query: Salmonella P22 integrase
+Claim roles: genome_or_annotation_context, therapeutic_or_preclinical_context, p22_specific_biology_or_risk_context
+Abstract sufficiency: insufficient_needs_pdf
+PDF required: True
+PDF reason: PDF needed for detailed validation: exact host range/strain data, methods/results, phenotypic assays, in vivo/clinical evidence, engineering details, AMR/virulence methods, or production/purity data.
+
+Abstract:
+The bacteriophage P22-based challenge phase selection was used to characterize the binding of Salmonella Hin recombinase to the wild-type hixL and hixR recombination sites, as well as to mutant and synthetic hix sequences in vivo. Hin recombinase binds to the hixL or hixR recombination sites and represses transcription from an upstream promoter in the challenge phage system. Hin-mediated repression results from Hin associating into multimers either prior to binding or during the binding process at the hix operator sites (cooperativity). The ability of Hin multimers to repress transcription is eliminated when the hix 13-bp half-sites are rotated to opposite sides of the DNA helix by inserting 4 bp between them. Insertion of 1 bp between half-sites reduces overall repression. Hin also binds one of the hixL half-sites to repress transcription, but only when high levels of Hin protein are present in the cell. Mutations have been identified in the hix sites that impair Hin binding. Five of the 26 bp in the hix sites are critical; sites with base-pair substitutions at these five positions show greatly reduced binding. Three additional base pairs make minor contributions to binding. These results are consistent with the results of binding studies between Hin and the hix sites in vitro.

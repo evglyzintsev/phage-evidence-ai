@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Bacterial cell division protein FtsZ complexes with a phage protein to activate bacterial immunity.
+Journal: Nature microbiology
+Year: 2026
+DOI: 10.1093/bioinformatics/btab007
+PMID: 42286244
+PMCID: 1207695
+Source: PubMed
+Query label: T7 fielded: T7 infection
+Query: "T7 infection"[Title/Abstract]
+Claim roles: general_relevance
+Abstract sufficiency: sufficient_for_screening
+PDF required: False
+PDF reason: Abstract/title sufficient for screening-level context.
+
+Abstract:
+Many antiphage defence systems directly bind a specific phage-encoded protein that acts similar to a pathogen-associated molecular pattern to activate an immune response. Such activation is often assumed to occur independent of host factors. Here we demonstrate that the antiphage defence protein CapRelEbc, a fused toxin-antitoxin system from Enterobacter chengduensis, senses the T7 phage-encoded protein Gp0.4 in complex with the host bacterial factor FtsZ, an essential cell division protein. During T7 infection, Gp0.4 sequesters monomeric FtsZ to block its polymerization and thereby inhibit bacterial cell division. Only the complex of Gp0.4-FtsZ, but neither protein alone, triggers CapRelEbc activity. Structural modelling and hydrogen-deuterium exchange mass spectrometry indicate that Gp0.4, FtsZ and CapRelEbc form a ternary complex that activates phage defence. Our work suggests that activation of bacterial immune systems does not always depend exclusively on phage-encoded triggers. Instead, activation can involve host factors targeted by phages, analogous to how eukaryotic innate immune systems detect pathogen-induced perturbations of host cells through effector-triggered immunity.

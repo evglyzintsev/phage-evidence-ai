@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Bacteriophage P22 transduction of integrated plasmids: single-step cloning of Salmonella typhimurium gene fusions.
+Journal: Journal of bacteriology
+Year: 1993
+DOI: 10.1128/jb.175.21.7086-7091.1993
+PMID: 8226650
+PMCID: PMC206837
+Source: PubMed
+Query label: P22 fielded: P22 transduction
+Query: "P22 transduction"[Title/Abstract]
+Claim roles: temperate_or_transduction_risk_context, genome_or_annotation_context, p22_specific_biology_or_risk_context, score_risk_penalty_consistency_check
+Abstract sufficiency: sufficient_for_screening
+PDF required: False
+PDF reason: Abstract/title is enough for simple relevance, risk-context, or score-consistency screening.
+
+Abstract:
+Transcriptional fusions to Salmonella typhimurium chromosomal genes were constructed by integration of a suicide fusion vector into the chromosome by homologous recombination with random cloned chromosomal fragments. We describe here a transductional method using the generalized transducing phage of S. typhimurium, P22, to clone these fusions directly from the bacterial chromosome, in a single step, without the use of restriction enzymes. In this transduction, the phage packages the chromosomal fragment containing the integrated plasmid. Once introduced into the recipient, the plasmid circularizes by homologous recombination between the duplicated region determined by the cloned fragment. Although RecA mediates the majority of these events, the plasmid can circularize in a recA recipient. However, in this case, the event occurs at a much lower frequency and only when the transduction is done at a high multiplicity of infection. In addition to integrated fusion constructs, we also show that autonomously replicating low-copy-number plasmids can be transduced. In this case, transduction is dependent on homologous recombination between the plasmid and the donor chromosome via cloned sequences, in which the transducing particle effectively traps the integrated plasmid.

@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: An engineered T7 RNA polymerase that produces mRNA free of immunostimulatory byproducts.
+Journal: Nature biotechnology
+Year: 2023
+DOI: 10.1016/j.ymthe.2018.03.010
+PMID: 36357718
+PMCID: PMC5986714
+Source: PubMed
+Query label: T7 fielded: T7
+Query: "T7"[Title/Abstract]
+Claim roles: production_or_safety_methods_context, genetic_engineering_context
+Abstract sufficiency: full_text_downloaded
+PDF required: False
+PDF reason: Full text was already downloaded automatically.
+
+Abstract:
+In vitro transcription (IVT) is a DNA-templated process for synthesizing long RNA transcripts, including messenger RNA (mRNA). For many research and commercial applications, IVT of mRNA is typically performed using bacteriophage T7 RNA polymerase (T7 RNAP) owing to its ability to produce full-length RNA transcripts with high fidelity; however, T7 RNAP can also produce immunostimulatory byproducts such as double-stranded RNA that can affect protein expression. Such byproducts require complex purification processes, using methods such as reversed-phase high-performance liquid chromatography, to yield safe and effective mRNA-based medicines. To minimize the need for downstream purification processes, we rationally and computationally engineered a double mutant of T7 RNAP that produces substantially less immunostimulatory RNA during IVT compared with wild-type T7 RNAP. The resulting mutant allows for a simplified production process with similar mRNA potency, lower immunostimulatory content and quicker manufacturing time compared with wild-type T7 RNAP. Herein, we describe the computational design and development of this improved T7 RNAP variant.

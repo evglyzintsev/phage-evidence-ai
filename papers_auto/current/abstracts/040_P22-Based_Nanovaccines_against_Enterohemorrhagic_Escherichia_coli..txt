@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: P22-Based Nanovaccines against Enterohemorrhagic Escherichia coli.
+Journal: Microbiology spectrum
+Year: 2023
+DOI: 10.1128/mSphere.00570-18
+PMID: 36943089
+PMCID: PMC6315081
+Source: PubMed
+Query label: P22 broad
+Query: P22
+Claim roles: therapeutic_or_preclinical_context
+Abstract sufficiency: full_text_downloaded
+PDF required: False
+PDF reason: Full text was already downloaded automatically.
+
+Abstract:
+Enterohemorrhagic Escherichia coli (EHEC) is an important causative agent of diarrhea in humans that causes outbreaks worldwide. Efforts have been made to mitigate the morbidity and mortality caused by these microorganisms; however, the global incidence is still high, causing hundreds of deaths per year. Several vaccine candidates have been evaluated that demonstrate some stability and therapeutic potential but have limited overarching effect. Virus-like particles have been used successfully as nanocontainers for the targeted delivery of drugs, proteins, or nucleic acids. In this study, phage P22 nanocontainers were used as a carrier for the highly antigenic T3SS structural protein EscC that is conserved between EHEC and other enteropathogenic bacteria. We were able to stably incorporate the EscC protein into P22 nanocontainers. The EscC-P22 particles were used to intranasally inoculate mice, which generated specific antibodies against EscC. These antibodies increased the phagocytic activity of murine macrophages infected with EHEC in vitro and reduced bacterial adherence to Caco-2 epithelial cells in vitro, illustrating their functionality. The EscC-P22-based particles are a potential nanovaccine candidate for immunization against EHEC O157:H7 infections. IMPORTANCE This study describes the initial attempt to use P22 viral-like particles as nanocontainers expressing enterohemorrhagic Escherichia coli (EHEC) proteins that are immunogenic and could be used as effective vaccines against EHEC infections.

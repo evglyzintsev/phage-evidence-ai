@@ -1,0 +1,18 @@
+Evidence scope: shared_general
+Database: PubMed
+Title: Quality and safety requirements for sustainable phage therapy products.
+Journal: Pharmaceutical research
+Year: 2015
+DOI: 10.1126/science.1127912
+PMID: 25585954
+PMCID: PMC3486593
+Source: PubMed
+Query label: shared safety: phage therapy quality safety requirements
+Query: phage therapy quality safety requirements
+Claim roles: therapeutic_or_preclinical_context, production_or_safety_methods_context, shared_general_safety_review
+Abstract sufficiency: full_text_downloaded
+PDF required: False
+PDF reason: Full text was already downloaded automatically.
+
+Abstract:
+The worldwide antibiotic crisis has led to a renewed interest in phage therapy. Since time immemorial phages control bacterial populations on Earth. Potent lytic phages against bacterial pathogens can be isolated from the environment or selected from a collection in a matter of days. In addition, phages have the capacity to rapidly overcome bacterial resistances, which will inevitably emerge. To maximally exploit these advantage phages have over conventional drugs such as antibiotics, it is important that sustainable phage products are not submitted to the conventional long medicinal product development and licensing pathway. There is a need for an adapted framework, including realistic production and quality and safety requirements, that allows a timely supplying of phage therapy products for 'personalized therapy' or for public health or medical emergencies. This paper enumerates all phage therapy product related quality and safety risks known to the authors, as well as the tests that can be performed to minimize these risks, only to the extent needed to protect the patients and to allow and advance responsible phage therapy and research.

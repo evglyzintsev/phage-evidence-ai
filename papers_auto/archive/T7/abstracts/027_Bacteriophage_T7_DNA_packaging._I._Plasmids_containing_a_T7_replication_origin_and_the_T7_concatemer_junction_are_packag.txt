@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Bacteriophage T7 DNA packaging. I. Plasmids containing a T7 replication origin and the T7 concatemer junction are packaged into transducing particles during phage infection.
+Journal: Journal of molecular biology
+Year: 1990
+DOI: 10.1016/S0022-2836(99)80010-2
+PMID: 2266562
+PMCID: None
+Source: PubMed
+Query label: T7 fielded: T7 infection
+Query: "T7 infection"[Title/Abstract]
+Claim roles: genome_or_annotation_context
+Abstract sufficiency: sufficient_for_screening
+PDF required: False
+PDF reason: Abstract/title is enough for simple relevance, risk-context, or score-consistency screening.
+
+Abstract:
+Bacteriophage T7 DNA is a linear duplex molecule with a 160 base-pair direct repeat (terminal redundancy) at its ends. During replication, large DNA concatemers are formed, which are multimers of the T7 genome linked head to tail through recombination at the terminal redundancy. We define the sequence that results from this recombination, a mature right end joined to the left end of T7 DNA, as the concatemer junction. To study the processing and packaging of T7 concatemers into phage particles, we have cloned the T7 concatemer junction into a plasmid vector. This plasmid is efficiently (at least 15 particles/infected cell) packaged into transducing particles during a T7 infection. These transducing particles can be separated from T7 phage by sedimentation to equilibrium in CsCl. The packaged plasmid DNA is a linear concatemer of about 40 x 10(3) base-pairs with ends at the expected T7 DNA sequences. Thus, the T7 concatemer junction sequence on the plasmid is recognized for processing and packaging by the phage system. We have identified a T7 DNA replication origin near the right end of the T7 genome that is necessary for efficient plasmid packaging. The origin, which is associated with a T7 RNA polymerase promoter, causes amplification of the plasmid DNA during T7 infection. The amplified plasmid DNA sediments very rapidly and contains large concatemers, which are expected to be good substrates for the packaging reaction. When cloned in pBR322, a sequence containing only the mature right end of T7 DNA is sufficient for efficient packaging. Since this sequence does not contain DNA to the right of the site where a mature T7 right end is formed, it was expected that right ends would not form on this DNA. In fact, with this plasmid the right end does not form at the normal T7 sequence but is instead formed within the vector. Apparently, the T7 packaging system can also recognize a site in pBR322 DNA to produce an end for packaging. This site is not recognized solely by a "headful" mechanism, since there can be considerable variation in the amount of DNA packaged (32 x 10(3) to 42 x 10(3) base-pairs). Furthermore, deletion of this region from the vector DNA prevents packaging of the plasmid. The end that is formed in vector DNA is somewhat heterogeneous. About one-third of the ends are at a unique site (nucleotide 1712 of pBR322), which is followed by the sequence 5'-ATCTGT-3'. This sequence is also found adjacent to the cut made in a T7 DNA concatemer to produce a normal T7 right end.

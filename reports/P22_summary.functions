@@ -1,0 +1,63 @@
+contig name	protein ID	phold	phynteny
+NC_002371.2	NC_002371.2_CDS_0001	hypothetical protein	hypothetical protein
+NC_002371.2	NC_002371.2_CDS_0002	terminase large subunit	terminase large subunit
+NC_002371.2	NC_002371.2_CDS_0003	portal protein	portal protein
+NC_002371.2	NC_002371.2_CDS_0004	head scaffolding protein	head scaffolding protein
+NC_002371.2	NC_002371.2_CDS_0005	major head protein	major head protein
+NC_002371.2	NC_002371.2_CDS_0006	hypothetical protein	hypothetical protein
+NC_002371.2	NC_002371.2_CDS_0007	head-tail adaptor Ad3	head-tail adaptor Ad3
+NC_002371.2	NC_002371.2_CDS_0008	head closure Hc3	head closure Hc3
+NC_002371.2	NC_002371.2_CDS_0009	tail needle protein	tail needle protein
+NC_002371.2	NC_002371.2_CDS_0010	head morphogenesis	head morphogenesis
+NC_002371.2	NC_002371.2_CDS_0011	DNA ejection	DNA ejection
+NC_002371.2	NC_002371.2_CDS_0012	released from the phage upon host infection	released from the phage upon host infection
+NC_002371.2	NC_002371.2_CDS_0013	DNA transfer protein	DNA transfer protein
+NC_002371.2	NC_002371.2_CDS_0014	superinfection exclusion SieA-like	superinfection exclusion SieA-like
+NC_002371.2	NC_002371.2_CDS_0015	hypothetical protein	hypothetical protein
+NC_002371.2	NC_002371.2_CDS_0016	partition protein ATPase	partition protein ATPase
+NC_002371.2	NC_002371.2_CDS_0017	Arc-like repressor	Arc-like repressor
+NC_002371.2	NC_002371.2_CDS_0018	anti-repressor Ant	anti-repressor Ant
+NC_002371.2	NC_002371.2_CDS_0019	tail spike protein	tail spike protein
+NC_002371.2	NC_002371.2_CDS_0020	GtrC-like O-antigen conversion translocase	GtrC-like O-antigen conversion translocase
+NC_002371.2	NC_002371.2_CDS_0021	GtrB-like O-antigen conversion	GtrB-like O-antigen conversion
+NC_002371.2	NC_002371.2_CDS_0022	integrase	integrase
+NC_002371.2	NC_002371.2_CDS_0023	hypothetical protein	hypothetical protein
+NC_002371.2	NC_002371.2_CDS_0024	hypothetical protein	hypothetical protein
+NC_002371.2	NC_002371.2_CDS_0025	MazG-like pyrophosphatase	MazG-like pyrophosphatase
+NC_002371.2	NC_002371.2_CDS_0026	hypothetical protein	hypothetical protein
+NC_002371.2	NC_002371.2_CDS_0027	hypothetical protein	hypothetical protein
+NC_002371.2	NC_002371.2_CDS_0028	hypothetical protein	hypothetical protein
+NC_002371.2	NC_002371.2_CDS_0029	hypothetical protein	hypothetical protein
+NC_002371.2	NC_002371.2_CDS_0030	DNA polymerase exonuclease subunit	DNA polymerase exonuclease subunit
+NC_002371.2	NC_002371.2_CDS_0031	hypothetical protein	hypothetical protein
+NC_002371.2	NC_002371.2_CDS_0032	abc2 anti-RecBCD	abc2 anti-RecBCD
+NC_002371.2	NC_002371.2_CDS_0033	Erf-like ssDNA annealing protein	Erf-like ssDNA annealing protein
+NC_002371.2	NC_002371.2_CDS_0034	hypothetical protein	hypothetical protein
+NC_002371.2	NC_002371.2_CDS_0035	Kil protein for bacterial septation inhibition	Kil protein for bacterial septation inhibition
+NC_002371.2	NC_002371.2_CDS_0036	superinfection exclusion	superinfection exclusion
+NC_002371.2	NC_002371.2_CDS_0037	hypothetical protein	hypothetical protein
+NC_002371.2	NC_002371.2_CDS_0038	hypothetical protein	hypothetical protein
+NC_002371.2	NC_002371.2_CDS_0039	restriction alleviation ral	restriction alleviation ral
+NC_002371.2	NC_002371.2_CDS_0040	superinfection exclusion inhibits SieB	superinfection exclusion inhibits SieB
+NC_002371.2	NC_002371.2_CDS_0041	anti-termination protein N-like	anti-termination protein N-like
+NC_002371.2	NC_002371.2_CDS_0042	transcriptional repressor	transcriptional repressor
+NC_002371.2	NC_002371.2_CDS_0043	transcriptional regulator	transcriptional regulator
+NC_002371.2	NC_002371.2_CDS_0044	CII-like transcriptional activator	CII-like transcriptional activator
+NC_002371.2	NC_002371.2_CDS_0045	tail protein	tail protein
+NC_002371.2	NC_002371.2_CDS_0046	replication initiation O-like	replication initiation O-like
+NC_002371.2	NC_002371.2_CDS_0047	DnaB-like replicative helicase	DnaB-like replicative helicase
+NC_002371.2	NC_002371.2_CDS_0048	NinB/ Orf homologous recombination mediator	NinB/ Orf homologous recombination mediator
+NC_002371.2	NC_002371.2_CDS_0049	hypothetical protein	hypothetical protein
+NC_002371.2	NC_002371.2_CDS_0050	NinG/ Rap DNA junction specific endonuclease	NinG/ Rap DNA junction specific endonuclease
+NC_002371.2	NC_002371.2_CDS_0051	hypothetical protein	hypothetical protein
+NC_002371.2	NC_002371.2_CDS_0052	hypothetical protein	hypothetical protein
+NC_002371.2	NC_002371.2_CDS_0053	hypothetical protein	hypothetical protein
+NC_002371.2	NC_002371.2_CDS_0054	anti-termination protein Q-like	anti-termination protein Q-like
+NC_002371.2	NC_002371.2_CDS_0055	holin/anti-holin	holin/anti-holin
+NC_002371.2	NC_002371.2_CDS_0056	endolysin	endolysin
+NC_002371.2	NC_002371.2_CDS_0057	Rz-like spanin	Rz-like spanin
+NC_002371.2	NC_002371.2_CDS_0058	Rha-like transcriptional regulator	Rha-like transcriptional regulator
+NC_002371.2	NC_002371.2_CDS_0059	hypothetical protein	hypothetical protein
+NC_002371.2	NC_002371.2_CDS_0060	hypothetical protein	hypothetical protein
+NC_002371.2	NC_002371.2_CDS_0061	hypothetical protein	hypothetical protein
+NC_002371.2	NC_002371.2_CDS_0062	terminase small subunit	terminase small subunit

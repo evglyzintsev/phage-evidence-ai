@@ -1,0 +1,63 @@
+contig name	protein ID	phold	phynteny
+NC_001416.1	NC_001416.1_CDS_0001	terminase small subunit	terminase small subunit
+NC_001416.1	NC_001416.1_CDS_0002	terminase large subunit	terminase large subunit
+NC_001416.1	NC_001416.1_CDS_0003	head-tail adaptor Ad1	head-tail adaptor Ad1
+NC_001416.1	NC_001416.1_CDS_0004	portal protein	portal protein
+NC_001416.1	NC_001416.1_CDS_0005	head maturation protease	head maturation protease
+NC_001416.1	NC_001416.1_CDS_0006	head decoration	head decoration
+NC_001416.1	NC_001416.1_CDS_0007	major head protein	major head protein
+NC_001416.1	NC_001416.1_CDS_0008	DNA packaging chaperone FI	DNA packaging chaperone FI
+NC_001416.1	NC_001416.1_CDS_0009	head closure Hc1	head closure Hc1
+NC_001416.1	NC_001416.1_CDS_0010	tail completion or Neck1 protein	tail completion or Neck1 protein
+NC_001416.1	NC_001416.1_CDS_0011	tail terminator	tail terminator
+NC_001416.1	NC_001416.1_CDS_0012	major tail protein	major tail protein
+NC_001416.1	NC_001416.1_CDS_0013	minor tail protein	minor tail protein
+NC_001416.1	NC_001416.1_CDS_0014	tail assembly protein	tail assembly protein
+NC_001416.1	NC_001416.1_CDS_0015	tail length tape measure protein	tail length tape measure protein
+NC_001416.1	NC_001416.1_CDS_0016	minor tail protein	minor tail protein
+NC_001416.1	NC_001416.1_CDS_0017	minor tail protein	minor tail protein
+NC_001416.1	NC_001416.1_CDS_0018	minor tail protein	minor tail protein
+NC_001416.1	NC_001416.1_CDS_0019	tail assembly protein	tail assembly protein
+NC_001416.1	NC_001416.1_CDS_0020	central tail fiber J	central tail fiber J
+NC_001416.1	NC_001416.1_CDS_0021	Lom outer membrane protein	Lom outer membrane protein
+NC_001416.1	NC_001416.1_CDS_0022	tail fiber protein	tail fiber protein
+NC_001416.1	NC_001416.1_CDS_0023	tail fiber protein	tail fiber protein
+NC_001416.1	NC_001416.1_CDS_0024	tail fiber assembly	tail fiber assembly
+NC_001416.1	NC_001416.1_CDS_0025	hypothetical protein	hypothetical protein
+NC_001416.1	NC_001416.1_CDS_0026	HNH endonuclease	HNH endonuclease
+NC_001416.1	NC_001416.1_CDS_0027	toxin-antitoxin protein	toxin-antitoxin protein
+NC_001416.1	NC_001416.1_CDS_0028	integrase	integrase
+NC_001416.1	NC_001416.1_CDS_0029	hypothetical protein	hypothetical protein
+NC_001416.1	NC_001416.1_CDS_0030	hypothetical protein	hypothetical protein
+NC_001416.1	NC_001416.1_CDS_0031	hypothetical protein	hypothetical protein
+NC_001416.1	NC_001416.1_CDS_0032	hypothetical protein	hypothetical protein
+NC_001416.1	NC_001416.1_CDS_0033	exonuclease	exonuclease
+NC_001416.1	NC_001416.1_CDS_0034	exonuclease	exonuclease
+NC_001416.1	NC_001416.1_CDS_0035	Bet-like ssDNA annealing protein	Bet-like ssDNA annealing protein
+NC_001416.1	NC_001416.1_CDS_0036	gam-like host nuclease inhibitor	gam-like host nuclease inhibitor
+NC_001416.1	NC_001416.1_CDS_0037	Kil protein for bacterial septation inhibition	Kil protein for bacterial septation inhibition
+NC_001416.1	NC_001416.1_CDS_0038	CIII anti-termination	CIII anti-termination
+NC_001416.1	NC_001416.1_CDS_0039	hypothetical protein	hypothetical protein
+NC_001416.1	NC_001416.1_CDS_0040	restriction alleviation ral	restriction alleviation ral
+NC_001416.1	NC_001416.1_CDS_0041	SieB superinfection exclusion	SieB superinfection exclusion
+NC_001416.1	NC_001416.1_CDS_0042	anti-termination protein N-like	anti-termination protein N-like
+NC_001416.1	NC_001416.1_CDS_0043	RexB-like exclusion protein	RexB-like exclusion protein
+NC_001416.1	NC_001416.1_CDS_0044	RexA-like exclusion protein	RexA-like exclusion protein
+NC_001416.1	NC_001416.1_CDS_0045	transcriptional repressor	transcriptional repressor
+NC_001416.1	NC_001416.1_CDS_0046	transcriptional repressor	transcriptional repressor
+NC_001416.1	NC_001416.1_CDS_0047	CII-like transcriptional activator	CII-like transcriptional activator
+NC_001416.1	NC_001416.1_CDS_0048	replication initiation O-like	replication initiation O-like
+NC_001416.1	NC_001416.1_CDS_0049	P-like helicase loader	P-like helicase loader
+NC_001416.1	NC_001416.1_CDS_0050	Ren-like exclusion protein	Ren-like exclusion protein
+NC_001416.1	NC_001416.1_CDS_0051	NinB/ Orf homologous recombination mediator	NinB/ Orf homologous recombination mediator
+NC_001416.1	NC_001416.1_CDS_0052	phosphoadenosine phosphosulfate reductase	phosphoadenosine phosphosulfate reductase
+NC_001416.1	NC_001416.1_CDS_0053	NinG/ Rap DNA junction specific endonuclease	NinG/ Rap DNA junction specific endonuclease
+NC_001416.1	NC_001416.1_CDS_0054	hypothetical protein	hypothetical protein
+NC_001416.1	NC_001416.1_CDS_0055	NinI-like serine-threonine phosphatase	NinI-like serine-threonine phosphatase
+NC_001416.1	NC_001416.1_CDS_0056	anti-termination protein Q-like	anti-termination protein Q-like
+NC_001416.1	NC_001416.1_CDS_0057	holin/anti-holin	holin/anti-holin
+NC_001416.1	NC_001416.1_CDS_0058	endolysin	endolysin
+NC_001416.1	NC_001416.1_CDS_0059	Rz-like spanin	Rz-like spanin
+NC_001416.1	NC_001416.1_CDS_0060	Bor-like outer membrane protein	Bor-like outer membrane protein
+NC_001416.1	NC_001416.1_CDS_0061	head protein	head protein
+NC_001416.1	NC_001416.1_CDS_0062	hypothetical protein	hypothetical protein

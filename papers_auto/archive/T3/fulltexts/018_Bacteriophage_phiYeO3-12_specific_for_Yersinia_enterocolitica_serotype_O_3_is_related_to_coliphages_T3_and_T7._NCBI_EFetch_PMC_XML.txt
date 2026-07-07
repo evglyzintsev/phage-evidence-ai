@@ -1,0 +1,15 @@
+Evidence scope: sample_specific
+Full text source: NCBI_EFetch_PMC_XML
+Database: PubMed
+Title: Bacteriophage phiYeO3-12, specific for Yersinia enterocolitica serotype O:3, is related to coliphages T3 and T7.
+Journal: Journal of bacteriology
+Year: 2000
+DOI: 10.1128/JB.182.18.5114-5120.2000
+PMID: 10960095
+PMCID: PMC205436
+
+Subcellular localization of Clostridium thermocellum ORF3p, a protein carrying a receptor for the docking sequence borne by the catalytic components of the cellulosome.
+
+The ORF3 gene of Clostridium thermocellum encodes a polypeptide (ORF3p) which contains a receptor domain for the docking sequence borne by the catalytic subunits of the cellulosome and a triplicated domain related to some bacterial cell surface proteins. It was thus surmised that ORF3p is a surface protein. In this study, this hypothesis was confirmed. Subcellular fractionation, Western blotting (immunoblotting), and electron microscopy of immunocytochemically labeled cells indicated that ORF3p produced by C. thermocellum was located in the outer surface layer of the bacterium. This layer appeared to consist of a soft matrix shedding off particulate fragments. Nonsedimenting ORF3p derived from sonicated cells was associated with high-molecular-mass fractions (> 20 MDa), probably corresponding to fragments of the outer cell layer. The same high-molecular-mass fractions also contained the cellulosomal marker CipA. Contrary to CipA, however, ORF3p was not associated with 2- to 4-MDa fractions corresponding to individual cellulosomes, and a significant fraction of ORF3p failed to bind to cellulose. It is proposed that ORF3 and ORF3p be renamed olpA and OlpA, respectively (for outer layer protein). Images
+
+The ORF3 gene of Clostridium thermocellum encodes a polypeptide (ORF3p) which contains a receptor domain for the docking sequence borne by the catalytic subunits of the cellulosome and a triplicated domain related to some bacterial cell surface proteins. It was thus surmised that ORF3p is a surface protein. In this study, this hypothesis was confirmed. Subcellular fractionation, Western blotting (immunoblotting), and electron microscopy of immunocytochemically labeled cells indicated that ORF3p produced by C. thermocellum was located in the outer surface layer of the bacterium. This layer appeared to consist of a soft matrix shedding off particulate fragments. Nonsedimenting ORF3p derived from sonicated cells was associated with high-molecular-mass fractions (> 20 MDa), probably corresponding to fragments of the outer cell layer. The same high-molecular-mass fractions also contained the cellulosomal marker CipA. Contrary to CipA, however, ORF3p was not associated with 2- to 4-MDa fractions corresponding to individual cellulosomes, and a significant fraction of ORF3p failed to bind to cellulose. It is proposed that ORF3 and ORF3p be renamed olpA and OlpA, respectively (for outer layer protein).

@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Bacteriophage P22 Capsid as a Pluripotent Nanotechnology Tool.
+Journal: Viruses
+Year: 2023
+DOI: 10.1021/acs.biomac.0c00030
+PMID: 36851730
+PMCID: PMC6708597
+Source: PubMed
+Query label: P22 fielded: bacteriophage P22
+Query: "bacteriophage P22"[Title/Abstract]
+Claim roles: p22_specific_biology_or_risk_context
+Abstract sufficiency: sufficient_for_screening
+PDF required: False
+PDF reason: Abstract/title is enough for simple relevance, risk-context, or score-consistency screening.
+
+Abstract:
+The Salmonella enterica bacteriophage P22 is one of the most promising models for the development of virus-like particle (VLP) nanocages. It possesses an icosahedral T = 7 capsid, assembled by the combination of two structural proteins: the coat protein (gp5) and the scaffold protein (gp8). The P22 capsid has the remarkable capability of undergoing structural transition into three morphologies with differing diameters and wall-pore sizes. These varied morphologies can be explored for the design of nanoplatforms, such as for the development of cargo internalization strategies. The capsid proteic nature allows for the extensive modification of its structure, enabling the addition of non-native structures to alter the VLP properties or confer them to diverse ends. Various molecules were added to the P22 VLP through genetic, chemical, and other means to both the capsid and the scaffold protein, permitting the encapsulation or the presentation of cargo. This allows the particle to be exploited for numerous purposes-for example, as a nanocarrier, nanoreactor, and vaccine model, among other applications. Therefore, the present review intends to give an overview of the literature on this amazing particle.

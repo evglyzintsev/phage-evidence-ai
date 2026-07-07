@@ -1,0 +1,21 @@
+Evidence scope: sample_specific
+Full text source: NCBI_EFetch_PMC_XML
+Database: PubMed
+Title: An engineered T7 RNA polymerase that produces mRNA free of immunostimulatory byproducts.
+Journal: Nature biotechnology
+Year: 2023
+DOI: 10.1016/j.ymthe.2018.03.010
+PMID: 36357718
+PMCID: PMC5986714
+
+A Novel Amino Lipid Series for mRNA Delivery: Improved Endosomal Escape and Sustained Pharmacology and Safety in Non-human Primates
+
+Present address: Generation Bio, 215 First Street, Suite 150, Cambridge, MA 02142, USA
+
+The success of mRNA-based therapies depends on the availability of a safe and efficient delivery vehicle. Lipid nanoparticles have been identified as a viable option. However, there are concerns whether an acceptable tolerability profile for chronic dosing can be achieved. The efficiency and tolerability of lipid nanoparticles has been attributed to the amino lipid. Therefore, we developed a new series of amino lipids that address this concern. Clear structure-activity relationships were developed that resulted in a new amino lipid that affords efficient mRNA delivery in rodent and primate models with optimal pharmacokinetics. A 1-month toxicology evaluation in rat and non-human primate demonstrated no adverse events with the new lipid nanoparticle system. Mechanistic studies demonstrate that the improved efficiency can be attributed to increased endosomal escape. This effort has resulted in the first example of the ability to safely repeat dose mRNA-containing lipid nanoparticles in non-human primate at therapeutically relevant levels.
+
+The success of mRNA-based therapies depends on the availability of a safe and efficient delivery vehicle. Lipid nanoparticles have been identified as a viable option. However, there are concerns whether an acceptable tolerability profile for chronic dosing can be achieved. The efficiency and tolerability of lipid nanoparticles has been attributed to the amino lipid. Therefore, we developed a new series of amino lipids that address this concern. Clear structure-activity relationships were developed that resulted in a new amino lipid that affords efficient mRNA delivery in rodent and primate models with optimal pharmacokinetics. A 1-month toxicology evaluation in rat and non-human primate demonstrated no adverse events with the new lipid nanoparticle system. Mechanistic studies demonstrate that the improved efficiency can be attributed to increased endosomal escape. This effort has resulted in the first example of the ability to safely repeat dose mRNA-containing lipid nanoparticles in non-human primate at therapeutically relevant levels.
+
+Sabnis et al. describe a novel amino lipid series for lipid nanoparticle-mediated delivery of mRNA. Enhanced delivery efficiency attributed to increased endosomal escape is demonstrated. An improved tolerability profile enables the first example of safe repeat dosing of mRNA containing lipid nanoparticles in non-human primate at therapeutically relevant levels.
+
+Sabnis et al. describe a novel amino lipid series for lipid nanoparticle-mediated delivery of mRNA. Enhanced delivery efficiency attributed to increased endosomal escape is demonstrated. An improved tolerability profile enables the first example of safe repeat dosing of mRNA containing lipid nanoparticles in non-human primate at therapeutically relevant levels.

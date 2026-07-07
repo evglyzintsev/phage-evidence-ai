@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Isolation and Characterization of a Novel Temperate Escherichia coli Bacteriophage, Kapi1, Which Modifies the O-Antigen and Contributes to the Competitiveness of Its Host during Colonization of the Murine Gastrointestinal Tract.
+Journal: mBio
+Year: 2022
+DOI: 10.1007/978-1-60327-164-6_15
+PMID: 35073745
+PMCID: PMC1209586
+Source: PubMed
+Query label: P22 bacteriophage temperate
+Query: P22 bacteriophage temperate
+Claim roles: temperate_or_transduction_risk_context, host_range_or_receptor_context, genome_or_annotation_context, therapeutic_or_preclinical_context, p22_specific_biology_or_risk_context, score_risk_penalty_consistency_check
+Abstract sufficiency: insufficient_needs_pdf
+PDF required: True
+PDF reason: PDF needed for detailed validation: exact host range/strain data, methods/results, phenotypic assays, in vivo/clinical evidence, engineering details, AMR/virulence methods, or production/purity data.
+
+Abstract:
+In this study, we describe the isolation and characterization of novel bacteriophage vB_EcoP_Kapi1 (Kapi1) isolated from a strain of commensal Escherichia coli inhabiting the gastrointestinal tract of healthy mice. We show that Kapi1 is a temperate phage integrated into tRNA argW of strain MP1 and describe its genome annotation and structure. Kapi1 shows limited homology to other characterized prophages but is most similar to the seroconverting phages of Shigella flexneri and clusters taxonomically with P22-like phages. The receptor for Kapi1 is the lipopolysaccharide O-antigen, and we further show that Kapi1 alters the structure of its host's O-antigen in multiple ways. Kapi1 displays unstable lysogeny, and we find that the lysogenic state is more stable during growth in simulated intestinal fluid. Furthermore, Kapi1 lysogens have a competitive advantage over their nonlysogenic counterparts both in vitro and in vivo, suggesting a role for Kapi1 during colonization. We thus report the use of MP1 and Kapi1 as a model system to explore the molecular mechanisms of mammalian colonization by E. coli to ask what the role(s) of prophages in this context might be. IMPORTANCE Although research exploring the microbiome has exploded in recent years, our understanding of the viral component of the microbiome is lagging far behind our understanding of the bacterial component. The vast majority of intestinal bacteria carry prophages integrated into their chromosomes, but most of these bacteriophages remain uncharacterized and unexplored. Here, we isolate and characterize a novel temperate bacteriophage infecting a commensal strain of Escherichia coli. We aim to explore the interactions between bacteriophages and their hosts in the context of the gastrointestinal tract, asking what role(s) temperate bacteriophages may play in growth and survival of bacteria in the gut. Understanding the fundamental biology of gut commensal bacteria can inform the development of novel antimicrobial or probiotic strategies for intestinal infections.

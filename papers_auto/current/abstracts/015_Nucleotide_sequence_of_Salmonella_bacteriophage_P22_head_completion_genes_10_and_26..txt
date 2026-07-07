@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Nucleotide sequence of Salmonella bacteriophage P22 head completion genes 10 and 26.
+Journal: Nucleic acids research
+Year: 1993
+DOI: 10.1093/nar/21.14.3326
+PMID: 8341611
+PMCID: PMC309780
+Source: PubMed
+Query label: P22 fielded: Salmonella bacteriophage P22
+Query: "Salmonella bacteriophage P22"[Title/Abstract]
+Claim roles: genome_or_annotation_context, p22_specific_biology_or_risk_context
+Abstract sufficiency: insufficient_no_abstract
+PDF required: True
+PDF reason: No abstract available; full text or landing-page review is needed to assess relevance.
+
+Abstract:
+No abstract available.

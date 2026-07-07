@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: A scale-down cross-flow filtration technology for biopharmaceuticals and the associated theory.
+Journal: Journal of biotechnology
+Year: 2016
+DOI: 10.1016/j.jbiotec.2016.01.002
+PMID: 26795357
+PMCID: None
+Source: PubMed
+Query label: T7 fielded: Escherichia coli phage T7
+Query: "Escherichia coli phage T7"[Title/Abstract]
+Claim roles: general_relevance
+Abstract sufficiency: sufficient_for_screening
+PDF required: False
+PDF reason: Abstract/title sufficient for screening-level context.
+
+Abstract:
+Use of microfiltration (MF) and ultrafiltration (UF) in cross-flow mode has been intensifying in downstream processing for expensive biopharmaceuticals. A scale-down cross-flow module with ring channel was constructed for reducing costs and increasing throughput. Commensurate with its validation, a new scale down (or scale up) theoretical framework has been further developed to 3 operational parities: (1) ratio of initial sample volume to membrane area, (2) shear force adjacent to membrane surface, and (3) initial permeate flux. By keeping identical initial physicochemical properties, we show that these 3 operational parities are equivalent to 2 further time-dependent theoretical parities for flux and transmission respectively. Importantly, transmission sensitively reflects membrane conditions for partially transmissible molecules or particles. Computational fluid dynamics simulation was conducted to confirm nearly identical shear forces for the mini and its reference filters. Permeate fluxes in suspension containing Escherichia coli phage T7, a monoclonal antibody (MAb) or other proteins, and transmission (with phage T7) were measured. For application demonstration, diafiltration and concentration modes were applied to the MAb, and separation mode to a mixture of bovine serum albumin and lysozyme. In conclusion, the developed scale-down filter has been shown to behave identically or similarly to its reference filter.

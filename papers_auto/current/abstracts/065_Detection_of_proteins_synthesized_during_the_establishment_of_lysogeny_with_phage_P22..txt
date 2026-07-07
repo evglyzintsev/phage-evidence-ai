@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Detection of proteins synthesized during the establishment of lysogeny with phage P22.
+Journal: Virology
+Year: 1966
+DOI: 10.1016/0042-6822(66)90144-9
+PMID: 5326859
+PMCID: None
+Source: PubMed
+Query label: P22 phage lysogeny
+Query: P22 phage lysogeny
+Claim roles: temperate_or_transduction_risk_context, p22_specific_biology_or_risk_context, score_risk_penalty_consistency_check
+Abstract sufficiency: insufficient_no_abstract
+PDF required: True
+PDF reason: No abstract available; full text or landing-page review is needed to assess relevance.
+
+Abstract:
+No abstract available.

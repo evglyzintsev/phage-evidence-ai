@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Second locus of bacteriophage P22 necessary for the maintenance of lysogeny.
+Journal: Journal of virology
+Year: 1968
+DOI: 10.1128/JVI.2.10.992-998.1968
+PMID: 5723705
+PMCID: PMC375429
+Source: PubMed
+Query label: P22 bacteriophage lysogeny
+Query: P22 bacteriophage lysogeny
+Claim roles: temperate_or_transduction_risk_context, p22_specific_biology_or_risk_context, score_risk_penalty_consistency_check
+Abstract sufficiency: sufficient_for_screening
+PDF required: False
+PDF reason: Abstract/title is enough for simple relevance, risk-context, or score-consistency screening.
+
+Abstract:
+A temperature-sensitive allele of a locus of phage P22, known to be involved in establishment of lysogeny, has been isolated. This mutant, P22 ts mnt, forms stable lysogens at 30 C which are induced by heating to 43 C. This shows that this locus is involved in the maintenance of lysogeny. The ts mnt locus is about 18 recombination units away from the c region. The wild allele, mnt(+), is dominant over mnt and is responsible for a cytoplasmically diffusible product.

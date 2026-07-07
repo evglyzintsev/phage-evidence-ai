@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Regional specificity of illegitimate recombination by the translocatable ampicillin-resistance element Tn1 in the genome of phage P22.
+Journal: Genetics
+Year: 1979
+DOI: 10.1093/genetics/92.3.685
+PMID: 395016
+PMCID: PMC1214030
+Source: PubMed
+Query label: P22 fielded: P22 genome
+Query: "P22 genome"[Title/Abstract]
+Claim roles: temperate_or_transduction_risk_context, host_range_or_receptor_context, genome_or_annotation_context, p22_specific_biology_or_risk_context, score_risk_penalty_consistency_check
+Abstract sufficiency: full_text_downloaded
+PDF required: False
+PDF reason: Full text was already downloaded automatically.
+
+Abstract:
+Insertions of the translocatable ampicillin-resistance element Tn1 were selected in the genome of the temperate Salmonella phage P22 by growing the phage on hosts carrying the resistance plasmid RP4. Insertions of Tn1 into phage P22 are rare (10(-10) per phage) and nonrandomly distributed in the P22 genome. They are found mainly in the vicinity of the P22 ant gene. Insertions within the ant gene are found at many (at least 15) genetically separable sites, are found equally frequently in both orientations and cause irreversible loss of gene function. Some insertions in ant appear to be associated with an adjecent deletion. Prophage deletions were derived from P22::Tn1 phages by two methods. Low multiplicity transductants have nonrandomly distributed endpoints. One end is at or very near the site of the Tn1 insertion, and the other is in the vicinity of gene 12; however, there are many genetically distinguishable endpoints within gene 12. Prophage deletions selected as survivors of induction of a P22Ap mnt-ts lysogen have similarly nonrandom endpoints, with the Tn1-distal end frequently near the ant gene, as well as gene 12. Physical analysis of several prophage deletions suggests that the Tn1 is intact to the resolution of DNA electron microscopy and that the deletions begin at the end of the Tn1 insertion. These results suggest that illegitimate recombination associated with Tn1 shows regional specificity (i.e., preference for some large areas of the P22 genome over other areas), but that within these regions is quite nonspecific.

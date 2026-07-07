@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Genetic map of bacteriophage T3.
+Journal: Journal of virology
+Year: 1973
+DOI: 10.1128/JVI.12.2.417-419.1973
+PMID: 4747991
+PMCID: PMC356641
+Source: PubMed
+Query label: T3 fielded: bacteriophage T3
+Query: "bacteriophage T3"[Title/Abstract]
+Claim roles: general_relevance
+Abstract sufficiency: sufficient_for_screening
+PDF required: False
+PDF reason: Abstract/title sufficient for screening-level context.
+
+Abstract:
+About 200 amber mutants of phage T3 were found to lie in 14 different genes. These genes are homologous to known T7 genes. The genetic map of T3 is very similar to that of T7.

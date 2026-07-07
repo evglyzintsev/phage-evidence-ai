@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Cleavage of the lambda and P22 repressors by recA protein.
+Journal: The Journal of biological chemistry
+Year: 1982
+DOI: None
+PMID: 6461657
+PMCID: None
+Source: PubMed
+Query label: P22 fielded: P22 repressor
+Query: "P22 repressor"[Title/Abstract]
+Claim roles: temperate_or_transduction_risk_context, genome_or_annotation_context, score_risk_penalty_consistency_check
+Abstract sufficiency: sufficient_for_screening
+PDF required: False
+PDF reason: Abstract/title is enough for simple relevance, risk-context, or score-consistency screening.
+
+Abstract:
+The site of recA cleavage of the phage lambda and P22 repressors has been determined. Each repressor is cut once by the recA enzyme, lambda repressor between residues 111 and 112, and P22 repressor between residues 94 and 95. recA cleavage occurs at identical alanyl-glycyl sequences in both repressors, and in both repressors, the cleavage separates the repressor's NH2-terminal DNA-binding domain from its COOH-terminal oligomerization domain. A papain-generated proteolytic fragment of lambda repressor consisting of repressor residues 93-236 is also efficiently cleaved by recA protein. Moreover, the recA cleavage of radioactive lambda repressor can be inhibited by certain COOH-terminal proteolytic fragments of lambda repressor which do not contain the alanyl-glycyl cleavage sequence. These facts suggest that recA cleavage of lambda repressor requires an intact COOH-terminal domain but not an intact NH2-terminal domain.

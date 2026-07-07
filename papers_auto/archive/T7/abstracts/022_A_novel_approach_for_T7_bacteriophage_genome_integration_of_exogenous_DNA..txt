@@ -1,0 +1,21 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: A novel approach for T7 bacteriophage genome integration of exogenous DNA.
+Journal: Journal of biological engineering
+Year: 2020
+DOI: 10.1186/s13036-019-0224-x
+PMID: 31988659
+PMCID: PMC222365
+Source: PubMed
+Query label: T7 fielded: T7 genome
+Query: "T7 genome"[Title/Abstract]
+Claim roles: temperate_or_transduction_risk_context, host_range_or_receptor_context, genome_or_annotation_context, genetic_engineering_context
+Abstract sufficiency: full_text_downloaded
+PDF required: False
+PDF reason: Full text was already downloaded automatically.
+
+Abstract:
+BACKGROUND: The comparatively small genome, well elucidated functional genomics and rapid life cycle confer T7 bacteriophage with great advantages for bio-application. Genetic manipulation of T7 genome plays a key role in T7 related applications. As one of the important aspects in T7 phage genetic modification, gene knock-in refers to two main approaches including direct genetic manipulation in vitro and recombineering. Neither of these available methods are efficient enough to support the development of innovative applications capitalizing on T7 bio-system and thus there is room for novel strategies that address this issue. Integration mediated by the ΦC31 integrase is one of the most robust site-specific recombination systems. ΦC31 integrases with enhanced activity and specificity have been developed such that it is ideal to effectuate exogenous DNA knock-in of T7 phage with advanced ΦC31 integrase.
+METHODS: Plasmid construction was conducted by routine molecular cloning technology. The engineered T7 bacteriophages were constructed through homologous recombination with corresponding plasmids and the functional T7 phage was designated as T7∆G10G11-attB. In the integration reaction, hosts with both executive plasmids (pEXM4) and donor plasmids (pMCBK) were lysed by T7∆G10G11-attB. Progenies of T7 phages that integrated with pMCBK were isolated in restrict hosts and validated by sequencing. T7∆G10G11-attB capacity limit was explored by another integration reactions with donor plasmids that contain exogenous DNA of various lengths.
+RESULTS: T7∆G10G11-attB exhibits abortive growth in restrictive hosts, and a bacterial attachment site recognized by ΦC31 integrase (attB) was confirmed to be present in the T7∆G10G11-attB genome via sequencing. The integration reaction demonstrated that plasmids containing the corresponding phage attachment site (attP) could be integrated into the T7∆G10G11-attB genome. The candidate recombinant phage was isolated and validated to have integrated exogenous DNA. The maximum capacity of T7∆G10G11-attB was explored, and it's found that insertion of exogenous DNA sequences longer than 2 kbp long can be accommodated stably.
+CONCLUSION: We advanced and established a novel approach for gene knock-in into the T7 genome using ΦC31 integrase.

@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: P22 c2 repressor. Domain structure and function.
+Journal: The Journal of biological chemistry
+Year: 1983
+DOI: None
+PMID: 6554278
+PMCID: None
+Source: PubMed
+Query label: P22 fielded: P22 repressor
+Query: "P22 repressor"[Title/Abstract]
+Claim roles: temperate_or_transduction_risk_context, score_risk_penalty_consistency_check
+Abstract sufficiency: sufficient_for_screening
+PDF required: False
+PDF reason: Abstract/title is enough for simple relevance, risk-context, or score-consistency screening.
+
+Abstract:
+The c2 repressor of bacteriophage P22 can be digested with trypsin, chymotrypsin, or elastase to yield stable fragments. Purified NH2-terminal fragments, like intact repressor, bind specifically to P22 operator DNA and also mediate positive and negative control of transcription. COOH-terminal fragments of repressor do not bind operator DNA but do undergo a concentration-dependent oligomerization similar to that observed with intact repressor. These results suggest that P22 repressor, like the related cI repressor of phage lambda, contains two structural domains which mediate different functions of the intact molecule.

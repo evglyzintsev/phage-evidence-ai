@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Cryo-EM Elucidation of the Structure of Bacteriophage P22 Virions after Genome Release.
+Journal: Biophysical journal
+Year: 2018
+DOI: 10.1016/j.bpj.2018.01.026
+PMID: 29590587
+PMCID: PMC218467
+Source: PubMed
+Query label: P22 bacteriophage genome
+Query: P22 bacteriophage genome
+Claim roles: genome_or_annotation_context, genetic_engineering_context, p22_specific_biology_or_risk_context
+Abstract sufficiency: full_text_downloaded
+PDF required: False
+PDF reason: Full text was already downloaded automatically.
+
+Abstract:
+Genome ejection proteins are required to facilitate transport of bacteriophage P22 double-stranded DNA safely through membranes of Salmonella. The structures and locations of all proteins in the context of the mature virion are known, with the exception of three ejection proteins. Furthermore, the changes that occur to the proteins residing in the mature virion upon DNA release are not fully understood. We used cryogenic electron microscopy to obtain what is, to our knowledge, the first asymmetric reconstruction of mature bacteriophage P22 after double-stranded DNA has been extruded from the capsid-a state representative of one step during viral infection. Results of icosahedral and asymmetric reconstructions at estimated resolutions of 7.8 and 12.5 Å resolutions, respectively, are presented. The reconstruction shows tube-like protein density extending from the center of the tail assembly. The portal protein does not revert to the more contracted, procapsid state, but instead maintains an extended and splayed barrel structure. These structural details contribute to our understanding of the molecular mechanism of P22 phage infection and also set the foundation for future exploitation serving engineering purposes.

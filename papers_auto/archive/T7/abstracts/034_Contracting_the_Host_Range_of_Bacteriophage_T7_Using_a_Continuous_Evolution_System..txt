@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Contracting the Host Range of Bacteriophage T7 Using a Continuous Evolution System.
+Journal: Methods in molecular biology (Clifton, N.J.)
+Year: 2024
+DOI: 10.1073/pnas.120163297
+PMID: 38526725
+PMCID: 18686
+Source: PubMed
+Query label: T7 host range
+Query: T7 host range
+Claim roles: host_range_or_receptor_context, genome_or_annotation_context
+Abstract sufficiency: full_text_downloaded
+PDF required: False
+PDF reason: Full text was already downloaded automatically.
+
+Abstract:
+Bacteriophage T7 is an intracellular virus that recognizes its host via tail and tail fiber proteins known as receptor-binding proteins (RBPs). The RBPs attach to a specific lipopolysaccharide (LPS) displayed on the host. While there are various reports of phage host range expansion resulting from mutations in the RBP encoding genes, there is little evidence for contraction of host range. Notably, most experimental systems have not monitored changes in host range in the presence of several hosts simultaneously. Here, we use a continuous evolution system to show that T7 phages grown in the presence of five restrictive strains and one permissive host, each with a different LPS, gradually cease to recognize the restrictive strains. Remarkably, this result was obtained in experiments with six different permissive hosts. The altered specificity is due to mutations in the RBPs as determined by gene sequencing. The results of using this system demonstrate a major role for RBPs in restricting the range of futile infections, and this process can be harnessed to reduce the host range in applications such as recognition and elimination of a specific bacterial serotype by bacteriophages.

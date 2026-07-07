@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Host range mutants and semitemperate mutants of bacteriophage T3.
+Journal: Virology
+Year: 1957
+DOI: 10.1016/0042-6822(57)90008-9
+PMID: 13443213
+PMCID: None
+Source: PubMed
+Query label: T3 bacteriophage host range
+Query: T3 bacteriophage host range
+Claim roles: temperate_or_transduction_risk_context, host_range_or_receptor_context
+Abstract sufficiency: insufficient_no_abstract
+PDF required: True
+PDF reason: No abstract available; full text or landing-page review is needed to assess relevance.
+
+Abstract:
+No abstract available.

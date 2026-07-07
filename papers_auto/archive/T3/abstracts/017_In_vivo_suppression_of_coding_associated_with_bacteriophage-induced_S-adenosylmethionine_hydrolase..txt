@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: In vivo suppression of coding associated with bacteriophage-induced S-adenosylmethionine hydrolase.
+Journal: Journal of bacteriology
+Year: 1970
+DOI: 10.1128/jb.101.2.398-407.1970
+PMID: 4313052
+PMCID: PMC284920
+Source: PubMed
+Query label: T3 fielded: T3 infection
+Query: "T3 infection"[Title/Abstract]
+Claim roles: therapeutic_or_preclinical_context, production_or_safety_methods_context
+Abstract sufficiency: full_text_downloaded
+PDF required: False
+PDF reason: Full text was already downloaded automatically.
+
+Abstract:
+The methylation of ribosomal and transfer ribonucleic acid (RNA) synthesized after the induction of a hydrolase for S-adenosylmethionine by phage T3 infection is reducible to 50% of the methylation of RNA in uninfected cells. Hypomethylated ribosomal RNA is found in 70S particles that dissociate in 100 mum Mg(++) to yield only 30S and 50S subunits. By this criterion, the omitted methyl groups apparently are not required for ribosomal maturation or stability. The rate of production of alkaline phosphatase in a phosphatase amber mutant was examined after phage infection in the presence and in the absence of streptomycin to determine the effect on the translation process consequent to S-adenosyl-l-methionine (SAM) hydrolase induction. Significant increases in the rates of phosphatase production were found when ultraviolet-inactivated T3 or streptomycin was added. The effects were cumulative when the cells were treated with both bacteriophage and the drug. Ultraviolet-inactivated T7, a phage closely related to T3 but which does not produce the SAM hydrolase, did not enhance the rate of alkaline phosphatase production. We suggest that the production of SAM hydrolase affects the stability of the translation process by the observed hypomethylation or by mechanisms concerning polyamine metabolism.

@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Monitoring phage infection and lysis of surface-immobilized bacteria by QCM-D.
+Journal: Analytical and bioanalytical chemistry
+Year: 2025
+DOI: 10.5650/jos.ess21360
+PMID: 39998644
+PMCID: PMC10918834
+Source: PubMed
+Query label: T7 fielded: Escherichia coli phage T7
+Query: "Escherichia coli phage T7"[Title/Abstract]
+Claim roles: host_range_or_receptor_context, therapeutic_or_preclinical_context
+Abstract sufficiency: full_text_downloaded
+PDF required: False
+PDF reason: Full text was already downloaded automatically.
+
+Abstract:
+While being a promising approach for the treatment of infections caused by drug-resistant, pathogenic bacteria, the clinical implementation of phage therapy still faces several challenges. One of these challenges lies in the high strain-specificity of most bacteriophages, which makes it necessary to screen large phage collections against the target pathogens in order to identify suitable candidates for the formulations of personalized therapeutic phage cocktails. In this work, we evaluate the potential of quartz crystal microbalance with dissipation monitoring (QCM-D) to identify and detect phage infection and subsequent lysis of bacteria immobilized on the surfaces of the QCM-D sensors. Using lytic Escherichia coli phage T7 as a model, we show that phage infection of E. coli cells results in various unique alterations in the behaviors of the frequency (Δf) and dissipation (ΔD) signals, which are not observed during exposure of the E. coli strain to non-infectious Bacillus subtilis phage phi29 at similar concentration. To aid future phage screening campaigns, we furthermore identify a single measurement parameter, i.e., the spread between the different overtones of ΔD, that can be used to detect phage-induced lysis. For T7 infection of E. coli, this is achieved within 4 h after inoculation, including immobilization and growth of the bacteria on the sensor surface, as well as the completed phage propagation cycle. Given the commercial availability of highly automated multichannel systems and the fact that this approach does not require any sensor modifications, QCM-D has the potential to become a valuable tool for screening medium-sized phage collections against target pathogens.

@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Bacteriophage P22 SieA mediated superinfection exclusion.
+Journal: bioRxiv : the preprint server for biology
+Year: 2023
+DOI: 10.1101/2023.08.15.553423
+PMID: 37645741
+PMCID: PMC3920066
+Source: PubMed
+Query label: P22 fielded: bacteriophage P22
+Query: "bacteriophage P22"[Title/Abstract]
+Claim roles: temperate_or_transduction_risk_context, host_range_or_receptor_context, genome_or_annotation_context, p22_specific_biology_or_risk_context, score_risk_penalty_consistency_check
+Abstract sufficiency: full_text_downloaded
+PDF required: False
+PDF reason: Full text was already downloaded automatically.
+
+Abstract:
+Many temperate phages encode prophage-expressed functions that interfere with superinfection of the host bacterium by external phages. Salmonella phage P22 has four such systems that are expressed from the prophage in a lysogen that are encoded by the c2 (repressor), gtrABC, sieA, and sieB genes. Here we report that the P22-encoded SieA protein is the only phage protein required for exclusion by the SieA system, and that it is an inner membrane protein that blocks DNA injection by P22 and its relatives, but has no effect on infection by other tailed phage types. The P22 virion injects its DNA through the host cell membranes and periplasm via a conduit assembled from three "ejection proteins" after their release from the virion. Phage P22 mutants were isolated that overcome the SieA block, and they have amino acid changes in the C-terminal regions of the gene 16 and 20 encoded ejection proteins. Three different single amino acid changes in these proteins are required to obtain nearly full resistance to SieA. Hybrid P22 phages that have phage HK620 ejection protein genes are also partially resistant to SieA. There are three sequence types of extant phage-encoded SieA proteins that are less than 30% identical to one another, yet comparison of two of these types found no differences in target specificity. Our data are consistent with a model in which the inner membrane protein SieA interferes with the assembly or function of the periplasmic gp20 and membrane-bound gp16 DNA delivery conduit.

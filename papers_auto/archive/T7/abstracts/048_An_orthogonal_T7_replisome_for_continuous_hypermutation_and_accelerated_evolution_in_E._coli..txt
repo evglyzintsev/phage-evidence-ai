@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: An orthogonal T7 replisome for continuous hypermutation and accelerated evolution in E. coli.
+Journal: Science (New York, N.Y.)
+Year: 2025
+DOI: 10.1126/science.adp9583
+PMID: 40773556
+PMCID: None
+Source: PubMed
+Query label: T7 bacteriophage broad
+Query: T7 bacteriophage
+Claim roles: genome_or_annotation_context, therapeutic_or_preclinical_context, genetic_engineering_context
+Abstract sufficiency: insufficient_needs_pdf
+PDF required: True
+PDF reason: PDF needed for detailed validation: exact host range/strain data, methods/results, phenotypic assays, in vivo/clinical evidence, engineering details, AMR/virulence methods, or production/purity data.
+
+Abstract:
+Systems that perform continuous hypermutation of designated genes without compromising the integrity of the host genome can substantially accelerate the evolution of new or enhanced protein functions. We describe an orthogonal DNA replication system in Escherichia coli based on the controlled expression of the replisome of bacteriophage T7 (T7-ORACLE). The system replicates circular plasmids that enable high transformation efficiencies and seamless integration into standard molecular biology workflows. Engineering of T7 DNA polymerase yielded variant proteins with mutation rates of 1.7 × 10-5 substitutions per base in vivo-100,000-fold above the genomic mutation rate. We demonstrated continuous evolution using the T7 replisome by expanding the substrate scope of TEM-1 β-lactamase and increasing activity 5000-fold against clinically relevant monobactam and cephalosporin antibiotics in less than 1 week.

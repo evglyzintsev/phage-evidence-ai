@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Multistep diversification in spatiotemporal bacterial-phage coevolution.
+Journal: Nature communications
+Year: 2022
+DOI: 10.1093/nar/gku428
+PMID: 36577749
+PMCID: PMC4086063
+Source: PubMed
+Query label: Escherichia coli phage T7 host range
+Query: Escherichia coli phage T7 host range
+Claim roles: host_range_or_receptor_context, genome_or_annotation_context
+Abstract sufficiency: full_text_downloaded
+PDF required: False
+PDF reason: Full text was already downloaded automatically.
+
+Abstract:
+The evolutionary arms race between phages and bacteria, where bacteria evolve resistance to phages and phages retaliate with resistance-countering mutations, is a major driving force of molecular innovation and genetic diversification. Yet attempting to reproduce such ongoing retaliation dynamics in the lab has been challenging; laboratory coevolution experiments of phage and bacteria are typically performed in well-mixed environments and often lead to rapid stagnation with little genetic variability. Here, co-culturing motile E. coli with the lytic bacteriophage T7 on swimming plates, we observe complex spatiotemporal dynamics with multiple genetically diversifying adaptive cycles. Systematically quantifying over 10,000 resistance-infectivity phenotypes between evolved bacteria and phage isolates, we observe diversification into multiple coexisting ecotypes showing a complex interaction network with both host-range expansion and host-switch tradeoffs. Whole-genome sequencing of these evolved phage and bacterial isolates revealed a rich set of adaptive mutations in multiple genetic pathways including in genes not previously linked with phage-bacteria interactions. Synthetically reconstructing these new mutations, we discover phage-general and phage-specific resistance phenotypes as well as a strong synergy with the more classically known phage-resistance mutations. These results highlight the importance of spatial structure and migration for driving phage-bacteria coevolution, providing a concrete system for revealing new molecular mechanisms across diverse phage-bacterial systems.

@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Identification of multiple integration sites for Stx-phage Phi24B in the Escherichia coli genome, description of a novel integrase and evidence for a functional anti-repressor.
+Journal: Microbiology (Reading, England)
+Year: 2007
+DOI: 10.1099/mic.0.2007/011205-0
+PMID: 18048923
+PMCID: None
+Source: PubMed
+Query label: P22 phage integrase
+Query: P22 phage integrase
+Claim roles: temperate_or_transduction_risk_context, genome_or_annotation_context, production_or_safety_methods_context, amr_or_virulence_context, p22_specific_biology_or_risk_context, score_risk_penalty_consistency_check
+Abstract sufficiency: insufficient_needs_pdf
+PDF required: True
+PDF reason: PDF needed for detailed validation: exact host range/strain data, methods/results, phenotypic assays, in vivo/clinical evidence, engineering details, AMR/virulence methods, or production/purity data.
+
+Abstract:
+The key virulence factor in Shiga-toxigenic Escherichia coli is the expression of Shiga toxin (Stx), which is conferred by Stx-encoding temperate lambdoid phages (Stx-phages). It had been assumed that Stx-phages would behave similarly to lambda phage. However, contrary to the lambda superinfection immunity model, it has been demonstrated that double lysogens can be produced with the Stx-phage Phi24(B). Here, the Phi24(B) integrase gene is identified, and the preferred site of integration defined. Although an E. coli int gene was identified close to the Phi24(B) integration site, it was shown not to be involved in the phage integration event. An additional six potential integration sites were identified in the E. coli genome, and three of these were confirmed experimentally. Two of the other potential sites lie within genes predicted to be essential to E. coli and are therefore unlikely to support phage integration. A Phi24(B) gene, possessing similarity to the well-characterized P22 ant gene, was identified. RT-PCR was used to demonstrate that ant is transcribed in a Phi24(B) E. coli lysogen, and expression of an anti-repressor is the likely explanation for the absence of immunity to superinfection. Demonstration of the ability of Phi24(B) to form multiple lysogens has two potentially serious impacts. First, multiple integrated prophages will drive the evolution of bacterial pathogens as novel Stx-phages emerge following intracellular mutation/recombination events. Second, multiple copies of the stx gene may lead to an increase in toxin production and consequently increased virulence.

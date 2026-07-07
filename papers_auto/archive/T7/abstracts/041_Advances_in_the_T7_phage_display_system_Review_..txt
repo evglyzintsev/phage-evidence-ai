@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Advances in the T7 phage display system (Review).
+Journal: Molecular medicine reports
+Year: 2018
+DOI: 10.3892/mmr.2017.7994
+PMID: 29115536
+PMCID: None
+Source: PubMed
+Query label: T7 phage broad
+Query: T7 phage
+Claim roles: general_relevance
+Abstract sufficiency: sufficient_for_screening
+PDF required: False
+PDF reason: Abstract/title sufficient for screening-level context.
+
+Abstract:
+The present review describes the advantages and updated applications of the T7 phage display system in bioscience and medical science. Current phage display systems are based on various bacteriophage vectors, including M13, T7, T4 and f1. Of these, the M13 phage display is the most frequently used, however, the present review highlights the advantages of the T7 system. As a phage display platform, M13 contains single‑stranded DNA, while the T7 phage consists of double‑stranded DNA, which exhibits increased stability and is less prone to mutation during replication. Additional characteristics of the T7 phage include the following: The T7 phage does not depend on a protein secretion pathway in the lytic cycle; expressed peptides and proteins are usually located on the C‑terminal region of capsid protein gp10B, which avoids problems associated with steric hindrance; and T7 phage particles exhibit high stability under various extreme conditions, including high temperature and low pH, which facilitates effective high‑throughput affinity elutriation. Recent applications of the T7 phage display system have been instrumental in uncovering mechanisms of molecular interaction, particularly in the fields of antigen discovery, vaccine development, protein interaction, and cancer diagnosis and treatment.

@@ -1,0 +1,18 @@
+Sample: Phi29
+Sequence type: nucleotide
+Number of contigs: 1
+Genome length: 19282
+GC percent: 39.99
+Number of CDS: 24
+Total number of CDS annotated as 'hypothetical protein': 8 (33.3%)
+CheckV quality: High-quality
+Completeness: 98.48%
+Contamination: 0.0%
+No Integrases
+No recombinase
+No transposase
+No lysogeny markers
+No AMR genes found
+No virulence factor genes
+No anti-CRISPR genes
+No Defense genes found

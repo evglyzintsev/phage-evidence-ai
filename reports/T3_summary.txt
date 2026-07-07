@@ -1,0 +1,18 @@
+Sample: T3
+Sequence type: nucleotide
+Number of contigs: 1
+Genome length: 38208
+GC percent: 49.9
+Number of CDS: 43
+Total number of CDS annotated as 'hypothetical protein': 10 (23.3%)
+CheckV quality: Complete
+Completeness: 100.0%
+Contamination: 0.0%
+No Integrases
+No recombinase
+No transposase
+No lysogeny markers
+No AMR genes found
+No virulence factor genes
+No anti-CRISPR genes
+No Defense genes found

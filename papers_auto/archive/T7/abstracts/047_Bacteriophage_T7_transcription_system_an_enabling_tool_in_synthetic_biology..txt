@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Bacteriophage T7 transcription system: an enabling tool in synthetic biology.
+Journal: Biotechnology advances
+Year: 2018
+DOI: 10.1016/j.biotechadv.2018.10.001
+PMID: 30290194
+PMCID: None
+Source: PubMed
+Query label: T7 bacteriophage broad
+Query: T7 bacteriophage
+Claim roles: general_relevance
+Abstract sufficiency: sufficient_for_screening
+PDF required: False
+PDF reason: Abstract/title sufficient for screening-level context.
+
+Abstract:
+Since its discovery in the 1970s, the T7 RNA polymerase (T7 RNAP) transcription system has been applied extensively as an effective tool in molecular biology because of its robust function in various hosts, including prokaryotic, eukaryotic and cell free systems. Recently, the T7 RNAP transcription system has emerged as a critical component for synthetic biology. The present paper summarizes the advances of the T7 RNAP transcription system in synthetic biology, including the recent progress of T7 RNAP structure and its cognate promoter and terminator and its application in cell free systems, logic gates and orthogonal genetic circuits.

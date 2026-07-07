@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Architecture of viral genome-delivery molecular machines.
+Journal: Current opinion in structural biology
+Year: 2014
+DOI: 10.1016/j.sbi.2013.10.005
+PMID: 24878339
+PMCID: PMC3320033
+Source: PubMed
+Query label: P22 genome
+Query: P22 genome
+Claim roles: genome_or_annotation_context
+Abstract sufficiency: sufficient_for_screening
+PDF required: False
+PDF reason: Abstract/title is enough for simple relevance, risk-context, or score-consistency screening.
+
+Abstract:
+From the abyss of the ocean to the human gut, bacterial viruses (or bacteriophages) have colonized all ecosystems of the planet earth and evolved in sync with their bacterial hosts. Over 95% of bacteriophages have a tail that varies greatly in length and complexity. The tail complex interrupts the icosahedral capsid symmetry and provides both an entry for viral genome-packaging during replication and an exit for genome-ejection during infection. Here, we review recent progress in deciphering the structure, assembly and conformational dynamics of viral genome-delivery tail machines. We focus on the bacteriophages P22 and T7, two well-studied members of the Podoviridae family that use short, non-contractile tails to infect Gram-negative bacteria. The structure of specialized tail fibers and their putative role in host anchoring, cell-surface penetration and genome-ejection is discussed.

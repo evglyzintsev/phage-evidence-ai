@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Delayed lysis with salmonella bacteriophage p22: induction of lysis by addition of cysteine or histidine to the growth medium.
+Journal: Journal of virology
+Year: 1969
+DOI: 10.1128/JVI.4.3.214-218.1969
+PMID: 16789095
+PMCID: PMC375860
+Source: PubMed
+Query label: P22 fielded: Salmonella bacteriophage P22
+Query: "Salmonella bacteriophage P22"[Title/Abstract]
+Claim roles: p22_specific_biology_or_risk_context
+Abstract sufficiency: sufficient_for_screening
+PDF required: False
+PDF reason: Abstract/title is enough for simple relevance, risk-context, or score-consistency screening.
+
+Abstract:
+A mutant (Lys(-)) of Salmonella bacteriophage P22 showed a delay in lysis of more than 3 hr in infections in unsupplemented M9 medium. The infected cells were induced to lyse during that interval by addition of histidine or sulfhydryl compounds cysteine, mercaptoethanol, glutathione, or ergothioneine. Urocanic acid, the first intermediate in the catabolic histidine pathway, did not induce lysis, nor did histamine, imidazolelactate, or carnosine. None of the other amino acids common to protein had any inductive effect. Both the d and l forms of histidine were effective in inducing lysis, suggesting that the incorporation of the histidine into protein is not involved. Chloramphenicol inhibited lysis when added at 60 min with or without histidine, but did not inhibit the induction of lysis when added with cysteine. Bacterial cells infected with Lys(+) phage were induced to lyse prematurely when cysteine was added at 30 min but not at 20 min of infection. Iodoacetate inhibited lysis of Lys(+)-infected cells when added at 20 min but not at 30 min.

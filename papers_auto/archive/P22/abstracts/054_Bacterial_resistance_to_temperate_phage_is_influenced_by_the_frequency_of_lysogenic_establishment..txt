@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Bacterial resistance to temperate phage is influenced by the frequency of lysogenic establishment.
+Journal: iScience
+Year: 2024
+DOI: 10.1086/285289
+PMID: 38623331
+PMCID: PMC2311354
+Source: PubMed
+Query label: P22 temperate
+Query: P22 temperate
+Claim roles: temperate_or_transduction_risk_context, p22_specific_biology_or_risk_context, score_risk_penalty_consistency_check
+Abstract sufficiency: sufficient_for_screening
+PDF required: False
+PDF reason: Abstract/title is enough for simple relevance, risk-context, or score-consistency screening.
+
+Abstract:
+Temperate phages can shape bacterial community dynamics and evolution through lytic and lysogenic life cycles. In response, bacteria that resist phage infection can emerge. This study explores phage-based factors that influence bacterial resistance using a model system of temperate P22 phage and Salmonella both inside and outside the mammalian host. Phages that remained functional despite gene deletions had minimal impact on lysogeny and phage resistance except for deletions in the immI region that substantially reduced lysogeny and increased phage resistance to levels comparable to that observed with an obligately lytic P22. This immI deletion does not make the lysogen less competitive but instead increases the frequency of bacterial lysis. Thus, subtle changes in the balance between lysis and lysogeny during the initial stages of infection can significantly influence the extent of phage resistance in the bacterial population. Our work highlights the complex nature of the phage-bacteria-mammalian host triad.

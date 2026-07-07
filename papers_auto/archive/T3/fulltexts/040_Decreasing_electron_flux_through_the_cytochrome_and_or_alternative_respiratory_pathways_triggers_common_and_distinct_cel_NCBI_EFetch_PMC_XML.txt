@@ -1,0 +1,23 @@
+Evidence scope: sample_specific
+Full text source: NCBI_EFetch_PMC_XML
+Database: PubMed
+Title: Decreasing electron flux through the cytochrome and/or alternative respiratory pathways triggers common and distinct cellular responses dependent on growth conditions.
+Journal: Plant physiology
+Year: 2015
+DOI: 10.1104/pp.114.249946
+PMID: 25378695
+PMCID: PMC2685620
+
+GLK Transcription Factors Coordinate Expression of the Photosynthetic Apparatus in Arabidopsis [W] [OA]
+
+Address correspondence to jane.langdale@plants.ox.ac.uk .
+
+Chloroplasts of photosynthetic organisms harness light energy and convert it into chemical energy. In several land plants, GOLDEN2-LIKE (GLK) transcription factors are required for chloroplast development, as glk1 glk2 double mutants are pale green and deficient in the formation of the photosynthetic apparatus. We show here that glk1 glk2 double mutants of Arabidopsis thaliana accumulate abnormal levels of chlorophyll precursors and that constitutive GLK gene expression leads to increased accumulation of transcripts for antenna proteins and chlorophyll biosynthetic enzymes. To establish the primary targets of GLK gene action, an inducible expression system was used in combination with transcriptome analysis. Following induction, transcript pools were substantially enriched in genes involved in chlorophyll biosynthesis, light harvesting, and electron transport. Chromatin immunoprecipitation experiments confirmed the direct association of GLK1 protein with target gene promoters, revealing a putative regulatory cis -element. We show that GLK proteins influence photosynthetic gene expression independently of the phyB signaling pathway and that the two GLK genes are differentially responsive to plastid retrograde signals. These results suggest that GLK genes help to coregulate and synchronize the expression of a suite of nuclear photosynthetic genes and thus act to optimize photosynthetic capacity in varying environmental and developmental conditions.
+
+Chloroplasts of photosynthetic organisms harness light energy and convert it into chemical energy. In several land plants, GOLDEN2-LIKE (GLK) transcription factors are required for chloroplast development, as glk1 glk2 double mutants are pale green and deficient in the formation of the photosynthetic apparatus. We show here that glk1 glk2 double mutants of Arabidopsis thaliana accumulate abnormal levels of chlorophyll precursors and that constitutive GLK gene expression leads to increased accumulation of transcripts for antenna proteins and chlorophyll biosynthetic enzymes. To establish the primary targets of GLK gene action, an inducible expression system was used in combination with transcriptome analysis. Following induction, transcript pools were substantially enriched in genes involved in chlorophyll biosynthesis, light harvesting, and electron transport. Chromatin immunoprecipitation experiments confirmed the direct association of GLK1 protein with target gene promoters, revealing a putative regulatory cis -element. We show that GLK proteins influence photosynthetic gene expression independently of the phyB signaling pathway and that the two GLK genes are differentially responsive to plastid retrograde signals. These results suggest that GLK genes help to coregulate and synchronize the expression of a suite of nuclear photosynthetic genes and thus act to optimize photosynthetic capacity in varying environmental and developmental conditions.
+
+The author responsible for distribution of materials integral to the findings presented in this article in accordance with the policy described in the Instructions for Authors ( www.plantcell.org ) is: Jane A. Langdale ( jane.langdale@plants.ox.ac.uk ).
+
+Open Access articles can be viewed online without a subscription.
+
+www.plantcell.org/cgi/doi/10.1105/tpc.108.065250

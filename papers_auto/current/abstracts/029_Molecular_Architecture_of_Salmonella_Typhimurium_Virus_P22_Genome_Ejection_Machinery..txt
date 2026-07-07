@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Molecular Architecture of Salmonella Typhimurium Virus P22 Genome Ejection Machinery.
+Journal: Journal of molecular biology
+Year: 2023
+DOI: 10.1016/j.jmb.2023.168365
+PMID: 37952769
+PMCID: PMC2896178
+Source: PubMed
+Query label: P22 fielded: P22 genome
+Query: "P22 genome"[Title/Abstract]
+Claim roles: temperate_or_transduction_risk_context, host_range_or_receptor_context, genome_or_annotation_context, genetic_engineering_context, p22_specific_biology_or_risk_context, score_risk_penalty_consistency_check
+Abstract sufficiency: full_text_downloaded
+PDF required: False
+PDF reason: Full text was already downloaded automatically.
+
+Abstract:
+Bacteriophage P22 is a prototypical member of the Podoviridae superfamily. Since its discovery in 1952, P22 has become a paradigm for phage transduction and a model for icosahedral viral capsid assembly. Here, we describe the complete architecture of the P22 tail apparatus (gp1, gp4, gp10, gp9, and gp26) and the potential location and organization of P22 ejection proteins (gp7, gp20, and gp16), determined using cryo-EM localized reconstruction, genetic knockouts, and biochemical analysis. We found that the tail apparatus exists in two equivalent conformations, rotated by ∼6° relative to the capsid. Portal protomers make unique contacts with coat subunits in both conformations, explaining the 12:5 symmetry mismatch. The tail assembles around the hexameric tail hub (gp10), which folds into an interrupted β-propeller characterized by an apical insertion domain. The tail hub connects proximally to the dodecameric portal protein and head-to-tail adapter (gp4), distally to the trimeric tail needle (gp26), and laterally to six trimeric tailspikes (gp9) that attach asymmetrically to gp10 insertion domain. Cryo-EM analysis of P22 mutants lacking the ejection proteins gp7 or gp20 and biochemical analysis of purified recombinant proteins suggest that gp7 and gp20 form a molecular complex associated with the tail apparatus via the portal protein barrel. We identified a putative signal transduction pathway from the tailspike to the tail needle, mediated by three flexible loops in the tail hub, that explains how lipopolysaccharide (LPS) is sufficient to trigger the ejection of the P22 DNA in vitro.

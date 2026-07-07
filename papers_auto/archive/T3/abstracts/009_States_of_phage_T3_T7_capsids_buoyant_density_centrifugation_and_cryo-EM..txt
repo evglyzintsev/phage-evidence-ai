@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: States of phage T3/T7 capsids: buoyant density centrifugation and cryo-EM.
+Journal: Biophysical reviews
+Year: 2018
+DOI: 10.1093/nar/10.5.1635
+PMID: 29243090
+PMCID: PMC320555
+Source: PubMed
+Query label: T3 fielded: phage T3
+Query: "phage T3"[Title/Abstract]
+Claim roles: therapeutic_or_preclinical_context
+Abstract sufficiency: full_text_downloaded
+PDF required: False
+PDF reason: Full text was already downloaded automatically.
+
+Abstract:
+Mature double-stranded DNA bacteriophages have capsids with symmetrical shells that typically resist disruption, as they must to survive in the wild. However, flexibility and associated dynamism assist function. We describe biochemistry-oriented procedures used to find previously obscure flexibility for capsids of the related phages, T3 and T7. The primary procedures are hydration-based buoyant density ultracentrifugation and purified particle-based cryo-electron microscopy (cryo-EM). We review the buoyant density centrifugation in detail. The mature, stable T3/T7 capsid is a shell flexibility-derived conversion product of an initially assembled procapsid (capsid I). During DNA packaging, capsid I expands and loses a scaffolding protein to form capsid II. The following are observations made with capsid II. (1) The in vivo DNA packaging of wild type T3 generates capsid II that has a slight (1.4%), cryo-EM-detected hyper-expansion relative to the mature phage capsid. (2) DNA packaging in some altered conditions generates more extensive hyper-expansion of capsid II, initially detected by hydration-based preparative buoyant density centrifugation in Nycodenz density gradients. (3) Capsid contraction sometimes occurs, e.g., during quantized leakage of DNA from mature T3 capsids without a tail.

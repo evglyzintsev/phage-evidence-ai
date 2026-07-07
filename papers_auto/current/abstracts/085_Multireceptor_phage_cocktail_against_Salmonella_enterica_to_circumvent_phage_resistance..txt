@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Multireceptor phage cocktail against Salmonella enterica to circumvent phage resistance.
+Journal: microLife
+Year: 2024
+DOI: 10.3390/v2030710
+PMID: 38545601
+PMCID: PMC7527466
+Source: PubMed
+Query label: Salmonella phage P22 genome
+Query: Salmonella phage P22 genome
+Claim roles: temperate_or_transduction_risk_context, host_range_or_receptor_context, genome_or_annotation_context, phenotypic_killing_context, amr_or_virulence_context, p22_specific_biology_or_risk_context, score_risk_penalty_consistency_check
+Abstract sufficiency: full_text_downloaded
+PDF required: False
+PDF reason: Full text was already downloaded automatically.
+
+Abstract:
+Non-Typhoidal Salmonella (NTS) is one of the most common food-borne pathogens worldwide, with poultry products being the major vehicle for pathogenesis in humans. The use of bacteriophage (phage) cocktails has recently emerged as a novel approach to enhancing food safety. Here, a multireceptor Salmonella phage cocktail of five phages was developed and characterized. The cocktail targets four receptors: O-antigen, BtuB, OmpC, and rough Salmonella strains. Structural analysis indicated that all five phages belong to unique families or subfamilies. Genome analysis of four of the phages showed they were devoid of known virulence or antimicrobial resistance factors, indicating enhanced safety. The phage cocktail broad antimicrobial spectrum against Salmonella, significantly inhibiting the growth of all 66 strains from 20 serovars tested in vitro. The average bacteriophage insensitive mutant (BIM) frequency against the cocktail was 6.22 × 10-6 in S. Enteritidis, significantly lower than that of each of the individual phages. The phage cocktail reduced the load of Salmonella in inoculated chicken skin by 3.5 log10 CFU/cm2 after 48 h at 25°C and 15°C, and 2.5 log10 CFU/cm2 at 4°C. A genome-wide transduction assay was used to investigate the transduction efficiency of the selected phage in the cocktail. Only one of the four phages tested could transduce the kanamycin resistance cassette at a low frequency comparable to that of phage P22. Overall, the results support the potential of cocktails of phage that each target different host receptors to achieve complementary infection and reduce the emergence of phage resistance during biocontrol applications.

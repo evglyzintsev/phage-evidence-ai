@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Packaging specific segments of the Salmonella chromosome with locked-in Mud-P22 prophages.
+Journal: Genetics
+Year: 1988
+DOI: 10.1093/genetics/118.4.581
+PMID: 2835289
+PMCID: PMC1203313
+Source: PubMed
+Query label: Salmonella P22 temperate
+Query: Salmonella P22 temperate
+Claim roles: temperate_or_transduction_risk_context, genome_or_annotation_context, p22_specific_biology_or_risk_context, score_risk_penalty_consistency_check
+Abstract sufficiency: sufficient_for_screening
+PDF required: False
+PDF reason: Abstract/title is enough for simple relevance, risk-context, or score-consistency screening.
+
+Abstract:
+Hybrid genetic elements, Mud-P and Mud-Q (collectively, Mud-P22s), have been constructed that carry two-thirds of the temperate Salmonella phage P22 genome sandwiched between the ends of transposon Mu. Insertions of these elements in the Salmonella chromosome generate locked-in P22 prophages that cannot excise. Upon induction (as a consequence of the inactivation of P22 c2 repressor), a locked-in prophage replicates its DNA in situ, resulting in the amplification of neighboring regions of the chromosome and the processive packaging of three contiguous headsful of adjacent DNA in one direction from the P22 packaging site, pac. Phage particles in an induced lysate of a Mud-P22 lysogen contain DNA molecules corresponding to several minutes of chromosomal DNA adjacent to the site of prophage insertion and transduce nearby genetic markers with high efficiencies. Mud-P22 prophages have been introduced into an F' episome by transposition; resident Mud insertions on the Salmonella chromosome may be converted to Mud-P22 insertions by homologous recombination in P22-mediated transductional crosses.

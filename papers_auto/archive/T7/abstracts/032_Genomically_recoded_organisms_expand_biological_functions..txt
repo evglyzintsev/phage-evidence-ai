@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Genomically recoded organisms expand biological functions.
+Journal: Science (New York, N.Y.)
+Year: 2013
+DOI: 10.1126/science.1241459
+PMID: 24136966
+PMCID: PMC419646
+Source: PubMed
+Query label: T7 genome
+Query: T7 genome
+Claim roles: genome_or_annotation_context, therapeutic_or_preclinical_context
+Abstract sufficiency: full_text_downloaded
+PDF required: False
+PDF reason: Full text was already downloaded automatically.
+
+Abstract:
+We describe the construction and characterization of a genomically recoded organism (GRO). We replaced all known UAG stop codons in Escherichia coli MG1655 with synonymous UAA codons, which permitted the deletion of release factor 1 and reassignment of UAG translation function. This GRO exhibited improved properties for incorporation of nonstandard amino acids that expand the chemical diversity of proteins in vivo. The GRO also exhibited increased resistance to T7 bacteriophage, demonstrating that new genetic codes could enable increased viral resistance.

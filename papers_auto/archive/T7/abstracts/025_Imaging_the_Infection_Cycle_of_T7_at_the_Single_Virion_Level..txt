@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Imaging the Infection Cycle of T7 at the Single Virion Level.
+Journal: International journal of molecular sciences
+Year: 2022
+DOI: 10.3390/biom12040594
+PMID: 36232552
+PMCID: PMC9024611
+Source: PubMed
+Query label: T7 fielded: T7 infection
+Query: "T7 infection"[Title/Abstract]
+Claim roles: host_range_or_receptor_context, genome_or_annotation_context
+Abstract sufficiency: full_text_downloaded
+PDF required: False
+PDF reason: Full text was already downloaded automatically.
+
+Abstract:
+T7 phages are E. coli-infecting viruses that find and invade their target with high specificity and efficiency. The exact molecular mechanisms of the T7 infection cycle are yet unclear. As the infection involves mechanical events, single-particle methods are to be employed to alleviate the problems of ensemble averaging. Here we used TIRF microscopy to uncover the spatial dynamics of the target recognition and binding by individual T7 phage particles. In the initial phase, T7 virions bound reversibly to the bacterial membrane via two-dimensional diffusive exploration. Stable bacteriophage anchoring was achieved by tail-fiber complex to receptor binding which could be observed in detail by atomic force microscopy (AFM) under aqueous buffer conditions. The six anchored fibers of a given T7 phage-displayed isotropic spatial orientation. The viral infection led to the onset of an irreversible structural program in the host which occurred in three distinct steps. First, bacterial cell surface roughness, as monitored by AFM, increased progressively. Second, membrane blebs formed on the minute time scale (average ~5 min) as observed by phase-contrast microscopy. Finally, the host cell was lysed in a violent and explosive process that was followed by the quick release and dispersion of the phage progeny. DNA ejection from T7 could be evoked in vitro by photothermal excitation, which revealed that genome release is mechanically controlled to prevent premature delivery of host-lysis genes. The single-particle approach employed here thus provided an unprecedented insight into the details of the complete viral cycle.

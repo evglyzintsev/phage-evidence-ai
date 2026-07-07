@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: T7 phage factor required for managing RpoS in Escherichia coli.
+Journal: Proceedings of the National Academy of Sciences of the United States of America
+Year: 2018
+DOI: 10.1073/pnas.1800429115
+PMID: 29789383
+PMCID: PMC1681482
+Source: PubMed
+Query label: Escherichia coli phage T7 broad
+Query: Escherichia coli phage T7
+Claim roles: genome_or_annotation_context
+Abstract sufficiency: sufficient_for_screening
+PDF required: False
+PDF reason: Abstract/title is enough for simple relevance, risk-context, or score-consistency screening.
+
+Abstract:
+T7 development in Escherichia coli requires the inhibition of the housekeeping form of the bacterial RNA polymerase (RNAP), Eσ70, by two T7 proteins: Gp2 and Gp5.7. Although the biological role of Gp2 is well understood, that of Gp5.7 remains to be fully deciphered. Here, we present results from functional and structural analyses to reveal that Gp5.7 primarily serves to inhibit EσS, the predominant form of the RNAP in the stationary phase of growth, which accumulates in exponentially growing E. coli as a consequence of the buildup of guanosine pentaphosphate [(p)ppGpp] during T7 development. We further demonstrate a requirement of Gp5.7 for T7 development in E. coli cells in the stationary phase of growth. Our finding represents a paradigm for how some lytic phages have evolved distinct mechanisms to inhibit the bacterial transcription machinery to facilitate phage development in bacteria in the exponential and stationary phases of growth.

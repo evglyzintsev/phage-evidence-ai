@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Growth of Salmonella bacteriophage P22 in Escherichia coli dna(Ts) mutants.
+Journal: Journal of bacteriology
+Year: 1980
+DOI: 10.1128/jb.143.2.1042-1045.1980
+PMID: 6451611
+PMCID: PMC294414
+Source: PubMed
+Query label: P22 fielded: Salmonella bacteriophage P22
+Query: "Salmonella bacteriophage P22"[Title/Abstract]
+Claim roles: p22_specific_biology_or_risk_context
+Abstract sufficiency: sufficient_for_screening
+PDF required: False
+PDF reason: Abstract/title is enough for simple relevance, risk-context, or score-consistency screening.
+
+Abstract:
+Salmonella bacteriophage P22 grows in two deoxyribonucleic acid initiation mutants of Escherichia coli under nonpermissive conditions, dnaA and dnaC. Functional products of genes dnaE, dnaZ, lig, dnaK, and dnaG are indispensable for deoxyribonucleic acid replication of P22. In 11 E. coli dnaB mutants belonging to all phenotypic groups, phage were produced at 42 degrees C.

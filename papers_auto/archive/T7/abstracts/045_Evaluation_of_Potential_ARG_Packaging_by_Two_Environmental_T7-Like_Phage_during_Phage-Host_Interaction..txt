@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Evaluation of Potential ARG Packaging by Two Environmental T7-Like Phage during Phage-Host Interaction.
+Journal: Viruses
+Year: 2020
+DOI: 10.1016/j.molcel.2016.11.012
+PMID: 32977432
+PMCID: PMC5179492
+Source: PubMed
+Query label: T7 phage transduction
+Query: T7 phage transduction
+Claim roles: temperate_or_transduction_risk_context, genome_or_annotation_context, therapeutic_or_preclinical_context, amr_or_virulence_context
+Abstract sufficiency: full_text_downloaded
+PDF required: False
+PDF reason: Full text was already downloaded automatically.
+
+Abstract:
+The increase in antimicrobial resistance is a threat to both human and animal health. The transfer of antibiotic resistance genes (ARG) via plasmids has been studied in detail whereas the contribution of bacteriophage-mediated ARG transmission is relatively little explored. We isolated and characterized two T7-like lytic bacteriophages that infected multidrug-resistant Escherichia coli hosts. The morphology and genomic analysis indicated that both phage HZP2 and HZ2R8 were evolutionarily related and their genomes did not encode ARGs. However, ARG-like raw reads were detected in offspring sequencing data with a different abundance level implying that potential ARG packaging had occurred. PCR results demonstrated that six fragments of genes (qnrS, cmlA, tetM, blaTEM, sul3, mcr-1) were potentially packaged by phage HZP2 and four (qnrS, cmlA, blaTEM, mcr-1) by phage HZ2R8. Further quantitative results showed that ARG abundance hierarchies were similar. The gene blaTEM was the most abundant (up to 1.38 × 107 copies/mL) whereas cmlA and qnrS were the least. Moreover, the clinically important mcr-1 gene was the second most abundant ARG indicating a possibility for spread through generalized transduction. Together, our results indicated that these structurally similar phage possessed similar characteristics and potential packaging during phage-host interaction displayed an ARG preference rather than occurring randomly.

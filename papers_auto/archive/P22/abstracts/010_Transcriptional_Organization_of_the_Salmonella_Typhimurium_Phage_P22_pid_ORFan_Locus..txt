@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Transcriptional Organization of the Salmonella Typhimurium Phage P22 pid ORFan Locus.
+Journal: International journal of molecular sciences
+Year: 2022
+DOI: 10.1016/S0022-2836(67)80070-6
+PMID: 35163175
+PMCID: PMC18686
+Source: PubMed
+Query label: P22 fielded: phage P22
+Query: "phage P22"[Title/Abstract]
+Claim roles: genome_or_annotation_context, p22_specific_biology_or_risk_context
+Abstract sufficiency: sufficient_for_screening
+PDF required: False
+PDF reason: Abstract/title is enough for simple relevance, risk-context, or score-consistency screening.
+
+Abstract:
+Many phage genes lack sequence similarity to any other open reading frame (ORF) in current databases. These enigmatic ORFan genes can have a tremendous impact on phage propagation and host interactions but often remain experimentally unexplored. We previously revealed a novel interaction between phage P22 and its Salmonella Typhimurium host, instigated by the ORFan gene pid (for phage P22 encoded instigator of dgo expression) and resulting in derepression of the host dgoRKAT operon. The pid gene is highly expressed in phage carrier cells that harbor a polarly located P22 episome that segregates asymmetrically among daughter cells. Here, we discovered that the pid locus is fitted with a weak promoter, has an exceptionally long 5' untranslated region that is instructive for a secondary pid mRNA species, and has a 3' Rho-independent termination loop that is responsible for stability of the pid transcript.

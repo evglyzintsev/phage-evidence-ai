@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Dual control of lysogeny by bacteriophage P22: an antirepressor locus and its controlling elements.
+Journal: Journal of molecular biology
+Year: 1975
+DOI: 10.1016/0022-2836(75)90270-3
+PMID: 1097696
+PMCID: None
+Source: PubMed
+Query label: P22 lysogeny
+Query: P22 lysogeny
+Claim roles: temperate_or_transduction_risk_context, p22_specific_biology_or_risk_context, score_risk_penalty_consistency_check
+Abstract sufficiency: insufficient_no_abstract
+PDF required: True
+PDF reason: No abstract available; full text or landing-page review is needed to assess relevance.
+
+Abstract:
+No abstract available.

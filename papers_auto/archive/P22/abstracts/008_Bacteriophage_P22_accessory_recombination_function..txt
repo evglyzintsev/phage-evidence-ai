@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Bacteriophage P22 accessory recombination function.
+Journal: Virology
+Year: 1991
+DOI: 10.1016/0042-6822(91)90675-2
+PMID: 1827223
+PMCID: None
+Source: PubMed
+Query label: P22 fielded: bacteriophage P22
+Query: "bacteriophage P22"[Title/Abstract]
+Claim roles: genetic_engineering_context
+Abstract sufficiency: insufficient_needs_pdf
+PDF required: True
+PDF reason: PDF needed for detailed validation: exact host range/strain data, methods/results, phenotypic assays, in vivo/clinical evidence, engineering details, AMR/virulence methods, or production/purity data.
+
+Abstract:
+The accessory recombination function (arf) gene of bacteriophage P22 is located immediately upstream of the essential recombination function (erf) gene. Three mutant alleles of arf were constructed and installed in P22 in place of the wild-type allele: an out-of-frame internal deletion, an in-frame internal deletion, and an amber mutation. The deletion mutant phages are partially defective in homologous recombination and plaque formation in wild-type and recA hosts; their defects are more severe in recB and recA recB hosts. The amber mutant phage exhibits the same growth phenotypes in nonsuppressing hosts, but not in an amber-suppressor host. Plasmids that express arf complement the growth defect of arf- phages. These plasmids stimulate erf-mediated recombination; they were also found to cause a small stimulation of recA-recBCD-mediated homologous recombination of phage lambda.

@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Bacteriophage P22 to challenge Salmonella in foods.
+Journal: International journal of food microbiology
+Year: 2014
+DOI: 10.1016/j.ijfoodmicro.2014.08.037
+PMID: 25240138
+PMCID: None
+Source: PubMed
+Query label: P22 bacteriophage broad
+Query: P22 bacteriophage
+Claim roles: host_range_or_receptor_context, p22_specific_biology_or_risk_context
+Abstract sufficiency: insufficient_needs_pdf
+PDF required: True
+PDF reason: PDF needed for detailed validation: exact host range/strain data, methods/results, phenotypic assays, in vivo/clinical evidence, engineering details, AMR/virulence methods, or production/purity data.
+
+Abstract:
+In this study we considered the influence of phage addition on the fate of Salmonella enterica serovar Typhimurium in different foods. Phage P22 was applied to the following: liquid eggs, energy drinks, whole and skimmed milk, apple juice, chicken breast and chicken mince all spiked with its host, whose growth was monitored for 24 and 48 h at 4 °C. Appreciable host inactivation, generally in the order of 2 log cycles, was achieved compared to phage-free controls in all food matrices when 10(4) UFC/g host inoculum was used. Furthermore, wild food strains belonging to the serotypes Typhimurium, Enteritidis, Derby Give, Newport, Muenchen and Muenster were assayed towards phage P22. Only isolates of Salmonella Typhimurium as well as Salmonella Derby and Salmonella Enteritidis was inhibited by the presence of P22 phage. Additional challenge experiments were carried out by spiking liquid-eggs, chicken breast and chicken mince with mixes of wild Salmonella Typhimurium (at concentration of about 10(4) UFC/g) strains along with their relative phage P22. The results showed a reduction of 2-3 log cycles after 48 h at 4 °C depending on both mix of strains and the specific food. Overall, the results indicate that phages may be useful in the control of food-borne pathogens. The food matrices considered, the liquid more than the solid, do not seem to affect the phage ability of infection compared to similar tests performed in vitro.

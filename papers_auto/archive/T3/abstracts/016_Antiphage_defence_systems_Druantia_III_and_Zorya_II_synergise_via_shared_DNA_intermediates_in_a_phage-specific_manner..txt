@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Antiphage defence systems Druantia III and Zorya II synergise via shared DNA intermediates in a phage-specific manner.
+Journal: bioRxiv : the preprint server for biology
+Year: 2026
+DOI: 10.1002/pro.3943
+PMID: 42182148
+PMCID: PMC11168924
+Source: PubMed
+Query label: T3 fielded: T3 infection
+Query: "T3 infection"[Title/Abstract]
+Claim roles: general_relevance
+Abstract sufficiency: sufficient_for_screening
+PDF required: False
+PDF reason: Abstract/title sufficient for screening-level context.
+
+Abstract:
+Most bacteria encode multiple antiphage defence systems, but how these systems interact, remains poorly understood. Here, we define the mechanism of Druantia III and explore its synergy with Zorya II. Druantia III is a late-acting defence where DruH is the likely infection sensor and DruE is a helicase-nuclease effector that engages ssDNA-containing replication intermediates. Druantia III and Zorya II are each sensitive to the loss of RecD, whereas their synergy requires an intact RecBCD complex, indicating that the combined response depends on a shared DNA-processing hub. During T3 infection, Zorya apparently preserves this hub by limiting accumulation of the phage RecBCD-inhibitor Gp5.9, whereas DruE together with RecBCD promote the formation of DNA structures permissive for ZorE cleavage. During Bas37 infection, Druantia provides the dominant pathway and recruits ZorE in a non-canonical, ZorAB-independent manner. These findings show how shared DNA intermediates can connect defence systems into a coordinated antiphage response.

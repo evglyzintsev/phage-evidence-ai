@@ -1,0 +1,21 @@
+Evidence scope: sample_specific
+Full text source: NCBI_EFetch_PMC_XML
+Database: PubMed
+Title: Efficient engineering of a bacteriophage genome using the type I-E CRISPR-Cas system.
+Journal: RNA biology
+Year: 2014
+DOI: 10.1073/pnas.0804164105
+PMID: 24457913
+PMCID: PMC2453740
+
+Gene 1.7 of bacteriophage T7 confers sensitivity of phage growth to dideoxythymidine
+
+Contributed by Charles C. Richardson, May 2, 2008
+
+Author contributions: N.Q.T., L.F.R., C.C.R., and S.T. designed research; N.Q.T., L.F.R., and S.T. performed research; N.Q.T., U.Q., C.C.R., and S.T. contributed new reagents/analytic tools; N.Q.T., L.F.R., C.C.R., and S.T. analyzed data; and N.Q.T., L.F.R., C.C.R., and S.T. wrote the paper.
+
+The authors declare no conflict of interest.
+
+Bacteriophage T7 DNA polymerase efficiently incorporates dideoxynucleotides into DNA, resulting in chain termination. Dideoxythymidine (ddT) present in the medium at levels not toxic to Escherichia coli inhibits phage T7. We isolated 95 T7 phage mutants that were resistant to ddT. All contained a mutation in T7 gene 1.7 , a nonessential gene of unknown function. When gene 1.7 was expressed from a plasmid, T7 phage resistant to ddT still arose; analysis of 36 of these mutants revealed that all had a single mutation in gene 5 , which encodes T7 DNA polymerase. This mutation changes tyrosine-526 to phenylalanine, which is known to increase dramatically the ability of T7 DNA polymerase to discriminate against dideoxynucleotides. DNA synthesis in cells infected with wild-type T7 phage was inhibited by ddT, suggesting that it resulted in chain termination of DNA synthesis in the presence of gene 1.7 protein. Overexpression of gene 1.7 from a plasmid rendered E. coli cells sensitive to ddT, indicating that no other T7 proteins are required to confer sensitivity to ddT.
+
+Bacteriophage T7 DNA polymerase efficiently incorporates dideoxynucleotides into DNA, resulting in chain termination. Dideoxythymidine (ddT) present in the medium at levels not toxic to Escherichia coli inhibits phage T7. We isolated 95 T7 phage mutants that were resistant to ddT. All contained a mutation in T7 gene 1.7 , a nonessential gene of unknown function. When gene 1.7 was expressed from a plasmid, T7 phage resistant to ddT still arose; analysis of 36 of these mutants revealed that all had a single mutation in gene 5 , which encodes T7 DNA polymerase. This mutation changes tyrosine-526 to phenylalanine, which is known to increase dramatically the ability of T7 DNA polymerase to discriminate against dideoxynucleotides. DNA synthesis in cells infected with wild-type T7 phage was inhibited by ddT, suggesting that it resulted in chain termination of DNA synthesis in the presence of gene 1.7 protein. Overexpression of gene 1.7 from a plasmid rendered E. coli cells sensitive to ddT, indicating that no other T7 proteins are required to confer sensitivity to ddT.

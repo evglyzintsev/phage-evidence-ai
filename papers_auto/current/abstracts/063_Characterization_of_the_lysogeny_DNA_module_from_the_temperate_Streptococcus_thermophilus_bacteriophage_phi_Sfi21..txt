@@ -1,0 +1,18 @@
+Evidence scope: shared_general
+Database: PubMed
+Title: Characterization of the lysogeny DNA module from the temperate Streptococcus thermophilus bacteriophage phi Sfi21.
+Journal: Virology
+Year: 1997
+DOI: 10.1006/viro.1997.8603
+PMID: 9201223
+PMCID: None
+Source: PubMed
+Query label: P22 phage integrase
+Query: P22 phage integrase
+Claim roles: temperate_or_transduction_risk_context, genome_or_annotation_context, genetic_engineering_context, p22_specific_biology_or_risk_context, score_risk_penalty_consistency_check
+Abstract sufficiency: insufficient_needs_pdf
+PDF required: True
+PDF reason: PDF needed for detailed validation: exact host range/strain data, methods/results, phenotypic assays, in vivo/clinical evidence, engineering details, AMR/virulence methods, or production/purity data.
+
+Abstract:
+Phage phi Sfi21, the only temperate Streptococcus thermophilus phage from our phage collection, showed extensive DNA homology with virulent phages from lytic group I. Southern blot hybridizations demonstrated that the phi Sfi21-specific DNA was clustered in an approximately 6.6-kb-long region, the putative lysogeny module. Sequence analysis and database research identified an integrase within this module; orf 203 with homology to an anonymous orf 258 from the temperate lactococcal phage BK5-T; orf 127 and orf 122 with weak homology to the N- and C-terminal parts, respectively, of the cl-like repressor from lactococcal phages Tuc2009 and BK5-T; orf 75 with homology to a repressor protein from lambdoid phage 434 and an anti-repressor ant with homology to phage P1. The molecular arrangement of the predicted orfs in phage phi Sfi21 was very similar to that of the lactococcal phage BK5-T. The transition from phi Sfi21-specific DNA into DNA shared with virulent phages was abrupt and flanked at one side by notable DNA repeats. Sequence analysis identified a holin protein to the left of the lysogeny module. A site-specific deletion of 2.4 kb, which reproducibly transformed phi Sfi21 into a lytic phage, was localized in the lysogeny module. It was flanked at both sides by conspicuous DNA repeats. One repeat region reflected the DNA around the attP site, while the other reflected the putative genetic switch region between repressor and anti-repressor genes. S. thermophilus host Sfi1 transformed with a plasmid containing int and orf 203 showed resistance to superinfection by heterologous phages, but not by the homologous phi Sfi21. Part of the int gene could be deleted without loss of this activity, while a deletion in orf 203 resulted in loss of the phage resistance. We speculate on the possibility of a bipartite immunity system for the control of lysogeny in phi Sfi21.

@@ -1,0 +1,51 @@
+{
+  "sample": "Phi29",
+  "phage_quality_score": 1.0,
+  "quality_data_completeness": 1.0,
+  "safety_gate": {
+    "value": 1.0,
+    "reason": "no major red flags"
+  },
+  "genomic_safety_score": {
+    "value": 1.0,
+    "reasons": []
+  },
+  "genome_quality_score": {
+    "value": 1.0,
+    "reasons": []
+  },
+  "annotation_confidence_score": {
+    "value": 1.0,
+    "reasons": []
+  },
+  "host_evidence_score": {
+    "value": null,
+    "reason": "no host_metadata.json entry for this sample"
+  },
+  "core_proteins_detected": {
+    "terminase": true,
+    "portal": false,
+    "capsid_head": true,
+    "tail": true,
+    "lysis": true
+  },
+  "raw_fields": {
+    "cds_count": 24,
+    "hypothetical_pct": 33.3,
+    "genome_length": 19282,
+    "gc_percent": 39.99,
+    "n_contigs": 1,
+    "integrase": false,
+    "recombinase": false,
+    "transposase": false,
+    "lysogeny": false,
+    "amr": false,
+    "virulence": false,
+    "anti_crispr": false,
+    "defense": false,
+    "completeness": 98.48,
+    "contamination": 0.0,
+    "checkv_quality": "High-quality"
+  },
+  "note": "phage_quality_score is intrinsic to this genome only. Host matching is a separate query (host_match.py) and cocktail diversity is only meaningful inside an actual cocktail-building session (diversity_score.py) \u2014 neither is blended in here, since both are relative rather than per-genome facts."
+}

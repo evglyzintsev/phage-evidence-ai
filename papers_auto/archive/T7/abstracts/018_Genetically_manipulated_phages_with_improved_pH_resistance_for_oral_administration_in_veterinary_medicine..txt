@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Genetically manipulated phages with improved pH resistance for oral administration in veterinary medicine.
+Journal: Scientific reports
+Year: 2016
+DOI: 10.1038/srep39235
+PMID: 27976713
+PMCID: PMC2141994
+Source: PubMed
+Query label: T7 fielded: Escherichia coli phage T7
+Query: "Escherichia coli phage T7"[Title/Abstract]
+Claim roles: host_range_or_receptor_context, therapeutic_or_preclinical_context, genetic_engineering_context
+Abstract sufficiency: full_text_downloaded
+PDF required: False
+PDF reason: Full text was already downloaded automatically.
+
+Abstract:
+Orally administered phages to control zoonotic pathogens face important challenges, mainly related to the hostile conditions found in the gastrointestinal tract (GIT). These include temperature, salinity and primarily pH, which is exceptionally low in certain compartments. Phage survival under these conditions can be jeopardized and undermine treatment. Strategies like encapsulation have been attempted with relative success, but are typically complex and require several optimization steps. Here we report a simple and efficient alternative, consisting in the genetic engineering of phages to display lipids on their surfaces. Escherichia coli phage T7 was used as a model and the E. coli PhoE signal peptide was genetically fused to its major capsid protein (10 A), enabling phospholipid attachment to the phage capsid. The presence of phospholipids on the mutant phages was confirmed by High Performance Thin Layer Chromatography, Dynamic Light Scattering and phospholipase assays. The stability of phages was analysed in simulated GIT conditions, demonstrating improved stability of the mutant phages with survival rates 102-107 pfu.mL-1 higher than wild-type phages. Our work demonstrates that phage engineering can be a good strategy to improve phage tolerance to GIT conditions, having promising application for oral administration in veterinary medicine.

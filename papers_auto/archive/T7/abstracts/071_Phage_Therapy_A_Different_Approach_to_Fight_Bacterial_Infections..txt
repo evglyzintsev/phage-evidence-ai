@@ -1,0 +1,18 @@
+Evidence scope: shared_general
+Database: PubMed
+Title: Phage Therapy: A Different Approach to Fight Bacterial Infections.
+Journal: Biologics : targets & therapy
+Year: 2022
+DOI: 10.3934/microbiol.2020014
+PMID: 36225325
+PMCID: PMC7595837
+Source: PubMed
+Query label: shared safety: phage therapy quality safety requirements
+Query: phage therapy quality safety requirements
+Claim roles: host_range_or_receptor_context, therapeutic_or_preclinical_context, production_or_safety_methods_context, amr_or_virulence_context, genetic_engineering_context
+Abstract sufficiency: full_text_downloaded
+PDF required: False
+PDF reason: Full text was already downloaded automatically.
+
+Abstract:
+Phage therapy is one of the alternatives to treat infections caused by both antibiotic-sensitive and antibiotic-resistant bacteria, with no or low toxicity to patients. It was started a century ago, although rapidly growing bacterial antimicrobial resistance, resulting in high levels of morbidity, mortality, and financial cost, has initiated the revival of phage therapy. It involves the use of live lytic, bioengineered, phage-encoded biological products, in combination with chemical antibiotics to treat bacterial infections. Importantly, phages will be removed from the body within seven days of clearing an infection. They target specific bacterial strains and cause minimal disruption to the microbial balance in humans. Phages for medication must be screened for the absence of resistant genes, virulent genes, cytotoxicity, and their interaction with the host tissue and organs. Since they are immunogenic, applying a high phage titer for therapy exposes them and activates the host immune system. To date, no serious side effects have been reported with human phage therapy. In this review, we describe phage-phagocyte interaction, bacterial resistance to phages, how phages conquer bacterial resistance, the role of genetic engineering and other technologies in phage therapy, and the therapeutic application of modified phages and phage-encoded products. We also highlight the comparison of antibiotics and lytic phage therapy, the pros and cons of phage therapy, determinants of human phage therapy trials, phage quality and safety requirements, phage storage and handling, and current challenges in phage therapy.

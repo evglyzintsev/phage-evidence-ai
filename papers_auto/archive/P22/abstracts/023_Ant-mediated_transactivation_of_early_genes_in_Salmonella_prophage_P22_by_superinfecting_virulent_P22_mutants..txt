@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Ant-mediated transactivation of early genes in Salmonella prophage P22 by superinfecting virulent P22 mutants.
+Journal: Molecular & general genetics : MGG
+Year: 1978
+DOI: 10.1007/BF00333164
+PMID: 714019
+PMCID: None
+Source: PubMed
+Query label: P22 fielded: P22 prophage
+Query: "P22 prophage"[Title/Abstract]
+Claim roles: temperate_or_transduction_risk_context, p22_specific_biology_or_risk_context, score_risk_penalty_consistency_check
+Abstract sufficiency: sufficient_for_screening
+PDF required: False
+PDF reason: Abstract/title is enough for simple relevance, risk-context, or score-consistency screening.
+
+Abstract:
+The virulent mutants P22 virB vy and P22 vy mutants, both insensitive to mnt-repressor, transactivate the early genes of a P22 prophage. The transactivation of early P22 prophage genes depends strictly on the expression of gene ant ("antirepressor"-protein) by the superinfecting P22 mutant and therefore occurs by derepression.

@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: T7 Phage as an Emerging Nanobiomaterial with Genetically Tunable Target Specificity.
+Journal: Advanced science (Weinheim, Baden-Wurttemberg, Germany)
+Year: 2022
+DOI: 10.1177/1010428317695924
+PMID: 34914854
+PMCID: PMC4776075
+Source: PubMed
+Query label: T7 broad
+Query: T7
+Claim roles: host_range_or_receptor_context, genome_or_annotation_context, therapeutic_or_preclinical_context, genetic_engineering_context
+Abstract sufficiency: full_text_downloaded
+PDF required: False
+PDF reason: Full text was already downloaded automatically.
+
+Abstract:
+Bacteriophages, also known as phages, are specific antagonists against bacteria. T7 phage has drawn massive attention in precision medicine owing to its distinctive advantages, such as short replication cycle, ease in displaying peptides and proteins, high stability and cloning efficiency, facile manipulation, and convenient storage. By introducing foreign gene into phage DNA, T7 phage can present foreign peptides or proteins site-specifically on its capsid, enabling it to become a nanoparticle that can be genetically engineered to screen and display a peptide or protein capable of recognizing a specific target with high affinity. This review critically introduces the biomedical use of T7 phage, ranging from the detection of serological biomarkers and bacterial pathogens, recognition of cells or tissues with high affinity, design of gene vectors or vaccines, to targeted therapy of different challenging diseases (e.g., bacterial infection, cancer, neurodegenerative disease, inflammatory disease, and foot-mouth disease). It also discusses perspectives and challenges in exploring T7 phage, including the understanding of its interactions with human body, assembly into scaffolds for tissue regeneration, integration with genome editing, and theranostic use in clinics. As a genetically modifiable biological nanoparticle, T7 phage holds promise as biomedical imaging probes, therapeutic agents, drug and gene carriers, and detection tools.

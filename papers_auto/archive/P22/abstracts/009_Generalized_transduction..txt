@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Generalized transduction.
+Journal: Methods in molecular biology (Clifton, N.J.)
+Year: 2009
+DOI: 10.1007/978-1-60327-164-6_23
+PMID: 19066827
+PMCID: None
+Source: PubMed
+Query label: P22 fielded: phage P22
+Query: "phage P22"[Title/Abstract]
+Claim roles: temperate_or_transduction_risk_context, p22_specific_biology_or_risk_context, score_risk_penalty_consistency_check
+Abstract sufficiency: sufficient_for_screening
+PDF required: False
+PDF reason: Abstract/title is enough for simple relevance, risk-context, or score-consistency screening.
+
+Abstract:
+Transduction is the process in which bacterial DNA is transferred from one bacterial cell to another by means of a phage particle. There are two types of transduction, generalized transduction and specialized transduction. In this chapter two of the best-studied systems - Escherichia coli-phage P1, and Salmonella enterica-phage P22 - are discussed from theoretical and practical perspectives.

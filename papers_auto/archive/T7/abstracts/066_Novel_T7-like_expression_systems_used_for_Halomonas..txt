@@ -1,0 +1,18 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Novel T7-like expression systems used for Halomonas.
+Journal: Metabolic engineering
+Year: 2017
+DOI: 10.1016/j.ymben.2016.11.007
+PMID: 27889295
+PMCID: None
+Source: PubMed
+Query label: Enterobacteria phage T7 transduction
+Query: Enterobacteria phage T7 transduction
+Claim roles: host_range_or_receptor_context, genome_or_annotation_context, therapeutic_or_preclinical_context, production_or_safety_methods_context, genetic_engineering_context
+Abstract sufficiency: insufficient_needs_pdf
+PDF required: True
+PDF reason: PDF needed for detailed validation: exact host range/strain data, methods/results, phenotypic assays, in vivo/clinical evidence, engineering details, AMR/virulence methods, or production/purity data.
+
+Abstract:
+To engineer non-model organisms, suitable genetic parts must be available. However, biological parts are often host strain sensitive. It is therefore necessary to develop genetic parts that are functional regardless of host strains. Here we report several novel phage-derived expression systems used for transcriptional control in non-model bacteria. Novel T7-like RNA polymerase-promoter pairs were obtained by mining phage genomes, followed by in vivo characterization in non-model strains Halomonas spp TD01 and Pseudomonas entomophila. Three expression systems, namely, MmP1, VP4, and K1F, were developed displaying orthogonality (crosstalk<0.7%), tight regulation (3085-fold induction), and high efficiency (2.5-fold of Ptac) in Halomonas sp. TD01, a chassis strain with a high industrial value. The expression under the corresponding T7-like promoter libraries persisted with striking correlations (R2 >0.94) between Escherichia coli and Halomonas sp. TD01, implying suitability of broad-host range. Three Halomonas TD strains were then constructed based upon these expression systems that enabled interchangeable and controllable gene expression. One of the strains termed Halomonas TD-MmP1 was used to express the cell-elongation cassette (minCD genes) and polyhydroxybutyrate (PHB) biosynthetic pathway, resulting in a 100-fold increase in cell lengths and high levels of PHB production (up to 92% of cell dry weight), respectively. We envision these T7-like expression systems to benefit metabolic engineering in other non-model organisms.

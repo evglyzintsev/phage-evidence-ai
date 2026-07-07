@@ -1,0 +1,17 @@
+Evidence scope: shared_general
+Full text source: NCBI_EFetch_PMC_XML
+Database: PubMed
+Title: Dalbavancin for Treatment of Staphylococcus aureus Bacteremia: The DOTS Randomized Clinical Trial.
+Journal: JAMA
+Year: 2025
+DOI: 10.1128/JCM.44.2.595-597.2006
+PMID: 40802264
+PMCID: PMC1392688
+
+Emergence of a Clinical Daptomycin-Resistant Staphylococcus aureus Isolate during Treatment of Methicillin-Resistant Staphylococcus aureus Bacteremia and Osteomyelitis
+
+Corresponding author. Mailing address: Division of Infectious Diseases, Brigham & Women's Hospital, 75 Francis Street, PBB-A4, Boston, MA 02115. Phone: (617) 732-8881. Fax: (617) 732-6829. E-mail: fmarty@partners.org .
+
+The emergence of a clinically daptomycin-resistant Staphylococcus aureus isolate occurred during treatment of methicillin-resistant S. aureus bacteremia and probable vertebral osteomyelitis. The breakthrough isolate was indistinguishable from pretreatment daptomycin-susceptible isolates by pulsed-field gel electrophoresis. Daptomycin nonsusceptibility was confirmed by MIC and time-kill curve analyses.
+
+The emergence of a clinically daptomycin-resistant Staphylococcus aureus isolate occurred during treatment of methicillin-resistant S. aureus bacteremia and probable vertebral osteomyelitis. The breakthrough isolate was indistinguishable from pretreatment daptomycin-susceptible isolates by pulsed-field gel electrophoresis. Daptomycin nonsusceptibility was confirmed by MIC and time-kill curve analyses.
