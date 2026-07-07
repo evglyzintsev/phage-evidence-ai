@@ -1,6 +1,9 @@
 import sys
+import json
+import tempfile
 import unittest
 from pathlib import Path
+from concurrent.futures import Future
 from unittest.mock import patch
 
 
@@ -113,6 +116,120 @@ class FetchPapersGatingTests(unittest.TestCase):
         self.assertNotIn("host_range_or_receptor_context", roles)
         self.assertNotIn("temperate_or_transduction_risk_context", roles)
         self.assertTrue(all("query" not in reason.lower() for reason in reasons))
+
+    def test_query_plan_loading_tags_targeted_queries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = Path(tmp) / "plan.json"
+            plan.write_text(json.dumps({
+                "sample": "T3",
+                "iteration": 2,
+                "requests": [{
+                    "claim_id": "T3_THERAPEUTIC_READINESS",
+                    "claim_type": "therapeutic_interpretation",
+                    "priority": "high",
+                    "reason": "missing therapeutic evidence",
+                    "needed_evidence_types": ["time_kill", "CFU_reduction"],
+                    "suggested_queries": ['"Bacteriophage T3" "time-kill"', '"Bacteriophage T3" "CFU reduction"'],
+                }],
+            }), encoding="utf-8")
+
+            queries = fetch_papers.load_query_plan(plan, max_queries_per_claim=2)
+
+        self.assertEqual(len(queries), 2)
+        self.assertEqual(queries[0]["triggered_by_claim_id"], "T3_THERAPEUTIC_READINESS")
+        self.assertEqual(queries[0]["triggered_by_claim_type"], "therapeutic_interpretation")
+        self.assertEqual(queries[0]["query_iteration"], 2)
+        self.assertIn("time_kill", queries[0]["evidence_need"])
+
+    def test_literature_search_cache_reuses_same_query_settings(self):
+        class FakeResponse:
+            status_code = 200
+
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"resultList": {"result": [{"title": "Cached T7 record"}]}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                patch.object(fetch_papers, "LITERATURE_CACHE_DIR", Path(tmp)),
+                patch.object(fetch_papers, "LITERATURE_CACHE_ENABLED", True),
+                patch.object(fetch_papers, "LITERATURE_REFRESH_CACHE", False),
+                patch.object(fetch_papers.requests, "get", return_value=FakeResponse()) as get,
+            ):
+                first = fetch_papers.search_europe_pmc('"bacteriophage T7"', page_size=3)
+                second = fetch_papers.search_europe_pmc('"bacteriophage T7"', page_size=3)
+
+        self.assertEqual(first, second)
+        self.assertEqual(get.call_count, 1)
+
+    def test_discover_report_score_files_finds_score_json_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            (reports / "T7_score.json").write_text("{}", encoding="utf-8")
+            (reports / "P22_score.json").write_text("{}", encoding="utf-8")
+            (reports / "notes.json").write_text("{}", encoding="utf-8")
+
+            found = fetch_papers.discover_report_score_files(reports)
+
+        self.assertEqual([p.name for p in found], ["P22_score.json", "T7_score.json"])
+
+    def test_fetch_all_reports_dispatches_each_score_to_separate_batch_dir(self):
+        submitted = []
+
+        class ImmediateExecutor:
+            def __init__(self, max_workers):
+                self.max_workers = max_workers
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def submit(self, fn, job):
+                submitted.append(job)
+                future = Future()
+                sample = Path(job[4]).name
+                future.set_result({
+                    "sample": sample,
+                    "score_file": job[0],
+                    "auto_evidence_dir": job[4],
+                    "archive_dir": f"/archive/{sample}",
+                    "accepted_count": 1,
+                    "rejected_count": 0,
+                    "missing_full_text_count": 0,
+                    "abstract_sufficient_count": 1,
+                    "pdf_required_count": 0,
+                    "pdf_required_top_count": 0,
+                })
+                return future
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            reports = base / "reports"
+            reports.mkdir()
+            (reports / "T7_score.json").write_text(json.dumps({"sample": "T7"}), encoding="utf-8")
+            (reports / "P22_score.json").write_text(json.dumps({"sample": "P22"}), encoding="utf-8")
+            batch_runs = base / "batch_runs"
+
+            with patch.object(fetch_papers, "BATCH_RUNS_DIR", batch_runs), patch.object(fetch_papers, "ProcessPoolExecutor", ImmediateExecutor):
+                summary = fetch_papers.fetch_all_reports(
+                    reports_dir=reports,
+                    max_results_per_query=2,
+                    reset=True,
+                    top_missing=3,
+                    workers=8,
+                )
+
+            summary_json = json.loads((batch_runs / "batch_summary.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(summary["workers"], 2)
+        self.assertEqual(summary["completed_count"], 2)
+        self.assertEqual(summary_json["failed_count"], 0)
+        self.assertEqual(len(submitted), 2)
+        self.assertEqual({Path(job[4]).name for job in submitted}, {"P22", "T7"})
 
 
 if __name__ == "__main__":
