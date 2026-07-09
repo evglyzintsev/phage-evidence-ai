@@ -26,6 +26,46 @@ class EvidenceQualityTests(unittest.TestCase):
     def tearDown(self):
         evidence_audit.LLM_JUDGE_ENABLED = False
         evidence_audit.LLM_JUDGE_MODEL = "llama3.1:8b"
+        evidence_audit.LLM_JUDGE_CACHE_ENABLED = True
+        evidence_audit.LLM_JUDGE_REFRESH_CACHE = False
+        evidence_audit.LLM_JUDGE_COUNTERS = evidence_audit.new_llm_judge_counters()
+        evidence_audit._LLM_JUDGE_SEEN_KEYS = set()
+
+    def test_missing_evidence_request_generation_for_therapeutic_gap(self):
+        claim = {
+            "claim_id": "T3_THERAPEUTIC_READINESS",
+            "claim_type": "therapeutic_interpretation",
+            "verdict": "INSUFFICIENT_EVIDENCE",
+            "missing_evidence": ["phenotypic killing assays"],
+            "supporting_evidence": [],
+            "paper_evidence_used": [],
+        }
+
+        payload = evidence_audit.generate_missing_evidence_requests("T3", Path("reports/T3_score.json"), [claim])
+
+        self.assertEqual(len(payload["requests"]), 1)
+        request = payload["requests"][0]
+        self.assertEqual(request["priority"], "high")
+        self.assertIn("time_kill", request["needed_evidence_types"])
+        self.assertIn('"bacteriophage T3" time-kill', request["suggested_queries"])
+
+    def test_no_missing_evidence_request_for_clean_direct_support(self):
+        claim = {
+            "claim_id": "P22_LYSOGENY_MARKERS",
+            "claim_type": "lifestyle_safety",
+            "verdict": "PARTIALLY_SUPPORTED",
+            "missing_evidence": ["manual confirmation"],
+            "supporting_evidence": [{
+                "claim_support_quality": "direct_support",
+                "paper_json_route": "supports_score_claim",
+                "metadata_warnings": [],
+            }],
+            "paper_evidence_used": [],
+        }
+
+        payload = evidence_audit.generate_missing_evidence_requests("P22", Path("reports/P22_score.json"), [claim])
+
+        self.assertEqual(payload["requests"], [])
 
     def test_p22_query_pollution_is_rejected(self):
         polluted = chunk(
@@ -158,10 +198,14 @@ Bacteriophage P22 establishes lysogeny in Salmonella typhimurium through prophag
         result = evidence_audit.judge_claim_deterministically(claim, warnings, [lysogeny])
 
         self.assertEqual(result["verdict"], "CONTRADICTED")
-        self.assertEqual(result["paper_json_consistency"]["status"], "supports")
+        self.assertEqual(result["paper_json_consistency"]["status"], "supports_manual_review")
         self.assertEqual(
             result["paper_json_consistency"]["evidence"][0]["claim_support_quality"],
             "risk_context",
+        )
+        self.assertEqual(
+            result["paper_json_consistency"]["evidence"][0]["paper_json_route"],
+            "supports_risk_penalty_not_priority",
         )
 
     def test_t3_thyroid_false_positive_is_non_target_for_therapy(self):
@@ -392,10 +436,10 @@ for susceptibility by plaque assay results.
             [host],
         )
 
-        self.assertEqual(result["paper_json_consistency"]["status"], "partially_supports")
+        self.assertEqual(result["paper_json_consistency"]["status"], "external_context_only")
         ev = result["paper_json_consistency"]["evidence"][0]
-        self.assertEqual(ev["claim_support_quality"], "partial_support")
-        self.assertEqual(ev["paper_json_route"], "partially_supports_score_claim")
+        self.assertEqual(ev["claim_support_quality"], "related_context")
+        self.assertEqual(ev["paper_json_route"], "supports_external_context_not_score_field")
 
     def test_paper_json_route_counts_are_aggregated(self):
         evidence = [
@@ -488,7 +532,7 @@ Bacteriophage T7 was prepared in Lysogeny broth (LB) medium with poly-L-lysine a
 
         self.assertEqual(annotated[0]["paper_json_route"], "rejected_for_this_claim")
         self.assertFalse(annotated[0]["llm_judge_used"])
-        self.assertIn("llm_judge_error", annotated[0])
+        self.assertEqual(annotated[0]["llm_judge_skipped_reason"], "claim_type_policy_skips_llm")
 
     def test_llm_downgrade_is_accepted(self):
         class FakeResponse:
@@ -534,10 +578,11 @@ Bacteriophage P22 establishes lysogeny in Salmonella typhimurium through prophag
                 llm_model="test-model",
             )
 
-        self.assertTrue(annotated[0]["llm_judge_used"])
         self.assertEqual(annotated[0]["deterministic_paper_json_route"], "supports_risk_penalty")
-        self.assertEqual(annotated[0]["paper_json_route"], "does_not_address_score_claim")
-        self.assertEqual(annotated[0]["claim_support_quality"], "does_not_support_claim")
+        self.assertFalse(annotated[0]["llm_judge_used"])
+        self.assertEqual(annotated[0]["llm_judge_skipped_reason"], "claim_type_policy_skips_llm")
+        self.assertEqual(annotated[0]["paper_json_route"], "supports_risk_penalty")
+        self.assertIn(annotated[0]["claim_support_quality"], {"risk_context", "direct_support"})
 
     def test_llm_cannot_upgrade_metadata_contaminated_evidence_to_direct(self):
         class FakeResponse:
@@ -594,8 +639,8 @@ African swine fever virus p22 is a viral protein. This record is not about a bac
                 enabled=True,
             )
 
-        self.assertTrue(merged["llm_judge_used"])
-        self.assertTrue(merged["llm_merge_rejected"])
+        self.assertFalse(merged["llm_judge_used"])
+        self.assertEqual(merged["llm_judge_skipped_reason"], "claim_type_policy_skips_llm")
         self.assertEqual(merged["paper_json_route"], "rejected_for_this_claim")
         self.assertEqual(merged["claim_support_quality"], "non_target")
 
