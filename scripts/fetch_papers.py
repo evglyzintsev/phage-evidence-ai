@@ -1,5 +1,5 @@
 import argparse
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 import csv
 import hashlib
 import json
@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import time
+import threading
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from urllib.parse import quote, urlparse
@@ -70,6 +71,72 @@ USER_AGENT = "phage-evidence-ai/1.0-html"
 NCBI_MIN_REQUEST_INTERVAL_SECONDS = 0.34
 NCBI_MAX_RATE_LIMIT_RETRIES = 3
 _ncbi_last_request_at = 0.0
+_HTTP_SESSION = None
+_HTTP_SESSION_INITIALIZATION_COUNT = 0
+_FULLTEXT_ROUTE_CACHE_LOCK = threading.Lock()
+_NCBI_REQUEST_LOCK = threading.Lock()
+FULLTEXT_ROUTE_CACHE_SCHEMA_VERSION = "2026-07-21.fulltext-route-cache-v1"
+MAX_FULLTEXT_ROUTES_PER_RECORD = 3
+FULLTEXT_RECORD_WORKERS = 4
+
+
+def get_http_session():
+    """Reuse one connection pool for metadata and full-text retrieval."""
+    global _HTTP_SESSION, _HTTP_SESSION_INITIALIZATION_COUNT
+    if _HTTP_SESSION is None:
+        session = requests.Session()
+        session.headers.update({"User-Agent": USER_AGENT})
+        _HTTP_SESSION = session
+        _HTTP_SESSION_INITIALIZATION_COUNT += 1
+    return _HTTP_SESSION
+
+
+def fulltext_route_cache_path():
+    return PAPERS_CACHE_DIR / "fulltext_route_cache.json"
+
+
+def load_fulltext_route_cache():
+    path = fulltext_route_cache_path()
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        payload = {}
+    if payload.get("schema_version") != FULLTEXT_ROUTE_CACHE_SCHEMA_VERSION:
+        payload = {"schema_version": FULLTEXT_ROUTE_CACHE_SCHEMA_VERSION, "routes": {}}
+    payload.setdefault("routes", {})
+    return payload
+
+
+def fulltext_route_cache_key(record: dict, route_type: str, url: str):
+    paper_id = evidence_registry.canonical_paper_id(record)
+    normalized_url = str(url or "").strip()
+    return hashlib.sha256(f"{paper_id}|{route_type}|{normalized_url}".encode("utf-8")).hexdigest()
+
+
+def cached_fulltext_route(record: dict, route_type: str, url: str):
+    with _FULLTEXT_ROUTE_CACHE_LOCK:
+        return dict(load_fulltext_route_cache().get("routes", {}).get(
+            fulltext_route_cache_key(record, route_type, url),
+            {},
+        ))
+
+
+def store_fulltext_route(record: dict, route_type: str, url: str, fate: dict):
+    with _FULLTEXT_ROUTE_CACHE_LOCK:
+        payload = load_fulltext_route_cache()
+        payload["routes"][fulltext_route_cache_key(record, route_type, url)] = {
+            "paper_id": evidence_registry.canonical_paper_id(record),
+            "route_type": route_type,
+            "url": url,
+            "terminal_technical_fate": fate.get("terminal_technical_fate"),
+            "ok": bool(fate.get("ok")),
+            "message": fate.get("message"),
+            "local_path": fate.get("local_path"),
+            "updated_at_epoch": time.time(),
+        }
+        path = fulltext_route_cache_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
 # ============================================================
@@ -122,6 +189,23 @@ def title_text(record: dict):
 
 def has_any(text: str, keywords):
     return any(keyword in text for keyword in keywords)
+
+
+LIFESTYLE_DIRECTNESS_TERMS = (
+    "strictly lytic", "obligately lytic", "virulent phage",
+    "no known lysogenic cycle", "temperate", "lysogenic", "lysogeny",
+    "prophage", "integrase", "repressor", "carrier state", "pseudolysogeny",
+)
+TRANSDUCTION_DIRECTNESS_TERMS = (
+    "generalized transduction", "specialized transduction",
+    "horizontal gene transfer", "host dna packaging", "packaging error",
+    "transducing particle", "gene mobilization", "transduction",
+)
+AMR_VIRULENCE_DIRECTNESS_TERMS = (
+    "amr", "antibiotic resistance", "antimicrobial resistance",
+    "resistance determinant", "virulence factor", "virulence gene", "toxin",
+    "pathogenicity determinant", "undesirable gene",
+)
 
 
 # ============================================================
@@ -274,10 +358,9 @@ def bootstrap_candidate_identity(sample: str, auto_dir: Path, score_payload=None
     def ncbi_json(endpoint, params, operation):
         calls.append({"operation": operation, "database": params.get("db"), "executed": False})
         try:
-            response = requests.get(
+            response = ncbi_get(
                 endpoint,
                 params={**params, "tool": "phage-evidence-ai", "email": "noreply@example.invalid"},
-                headers={"User-Agent": USER_AGENT},
                 timeout=20,
             )
             response.raise_for_status()
@@ -674,7 +757,7 @@ def search_europe_pmc(query: str, page_size: int = 8):
         "sort": "relevance",
     }
 
-    response = requests.get(
+    response = get_http_session().get(
         EUROPE_PMC_SEARCH,
         params=params,
         timeout=30,
@@ -746,16 +829,17 @@ def ncbi_get(endpoint: str, *, params: dict, timeout: int):
     """
     global _ncbi_last_request_at
     for attempt in range(NCBI_MAX_RATE_LIMIT_RETRIES):
-        wait_seconds = NCBI_MIN_REQUEST_INTERVAL_SECONDS - (time.monotonic() - _ncbi_last_request_at)
-        if wait_seconds > 0:
-            time.sleep(wait_seconds)
-        response = requests.get(
-            endpoint,
-            params=params,
-            timeout=timeout,
-            headers={"User-Agent": USER_AGENT},
-        )
-        _ncbi_last_request_at = time.monotonic()
+        with _NCBI_REQUEST_LOCK:
+            wait_seconds = NCBI_MIN_REQUEST_INTERVAL_SECONDS - (time.monotonic() - _ncbi_last_request_at)
+            if wait_seconds > 0:
+                time.sleep(wait_seconds)
+            response = get_http_session().get(
+                endpoint,
+                params=params,
+                timeout=timeout,
+                headers={"User-Agent": USER_AGENT},
+            )
+            _ncbi_last_request_at = time.monotonic()
         if getattr(response, "status_code", None) != 429 or attempt + 1 == NCBI_MAX_RATE_LIMIT_RETRIES:
             response.raise_for_status()
             return response
@@ -1015,11 +1099,10 @@ def fetch_pmc_fulltext(record: dict):
     numeric = pmcid_numeric(pmcid)
     if numeric:
         try:
-            response = requests.get(
+            response = ncbi_get(
                 NCBI_EFETCH,
                 params={"db": "pmc", "id": numeric, "retmode": "xml"},
                 timeout=45,
-                headers={"User-Agent": USER_AGENT},
             )
             attempts.append({"source": "NCBI EFetch PMC XML", "status": response.status_code})
             if response.status_code == 200 and response.content:
@@ -1035,7 +1118,7 @@ def fetch_pmc_fulltext(record: dict):
     # 2) NCBI BioC JSON for PMC OA articles.
     try:
         url = f"{PMC_BIOC_API}/{pmcid}/unicode"
-        response = requests.get(url, timeout=45, headers={"User-Agent": USER_AGENT})
+        response = ncbi_get(url, params={}, timeout=45)
         attempts.append({"source": "PMC BioC JSON", "status": response.status_code})
         if response.status_code == 200 and response.text.strip():
             data = response.json()
@@ -1090,7 +1173,7 @@ def query_openalex_locations(record: dict):
             metadata["queried"] = True
             url = f"{OPENALEX_WORKS_API}/doi:{quote(doi, safe='')}"
             params = {"mailto": mailto} if mailto else {}
-            response = requests.get(url, params=params, headers=headers, timeout=30)
+            response = get_http_session().get(url, params=params, headers=headers, timeout=30)
             metadata["results"].append({"mode": "doi", "status": response.status_code})
             if response.status_code == 200:
                 work = response.json()
@@ -1101,7 +1184,7 @@ def query_openalex_locations(record: dict):
             params = {"search": record.get("title"), "per-page": 3}
             if mailto:
                 params["mailto"] = mailto
-            response = requests.get(OPENALEX_WORKS_API, params=params, headers=headers, timeout=30)
+            response = get_http_session().get(OPENALEX_WORKS_API, params=params, headers=headers, timeout=30)
             metadata["results"].append({"mode": "title", "status": response.status_code})
             if response.status_code == 200:
                 data = response.json()
@@ -1140,7 +1223,7 @@ def query_unpaywall_locations(record: dict):
     try:
         metadata["queried"] = True
         url = f"{UNPAYWALL_API}/{quote(doi)}"
-        response = requests.get(
+        response = get_http_session().get(
             url,
             params={"email": email},
             timeout=30,
@@ -1377,7 +1460,7 @@ def fetch_html_fulltext(url: str, record: dict):
         return None, f"skipped untrusted/non-whitelisted HTML domain: {url_domain(url)}"
 
     try:
-        response = requests.get(
+        response = get_http_session().get(
             url,
             headers={"User-Agent": USER_AGENT},
             timeout=45,
@@ -1420,6 +1503,31 @@ def pmc_pdf_url(pmcid: str):
     return f"https://pmc.ncbi.nlm.nih.gov/articles/{pmcid}/pdf/"
 
 
+def fulltext_url_type(url: str):
+    """Classify a discovered location before making a content request."""
+    value = str(url or "").strip()
+    parsed = urlparse(value)
+    path = parsed.path.lower()
+    if path.endswith(".pdf") or "/pdf/" in path or "format=pdf" in parsed.query.lower():
+        return "pdf"
+    if is_probably_trusted_article_html_url(value):
+        return "html"
+    return "landing_page"
+
+
+def typed_fulltext_url_candidates(urls):
+    typed = []
+    seen = set()
+    priority = {"pdf": 0, "html": 1, "landing_page": 2}
+    for position, url in enumerate(urls or []):
+        value = str(url or "").strip()
+        if not value or value in seen:
+            continue
+        seen.add(value)
+        typed.append({"url": value, "route_type": fulltext_url_type(value), "position": position})
+    return sorted(typed, key=lambda item: (priority[item["route_type"]], item["position"]))
+
+
 def query_unpaywall_for_pdf(doi: str):
     email = os.environ.get("UNPAYWALL_EMAIL")
 
@@ -1430,7 +1538,7 @@ def query_unpaywall_for_pdf(doi: str):
     params = {"email": email}
 
     try:
-        response = requests.get(
+        response = get_http_session().get(
             url,
             params=params,
             timeout=30,
@@ -1461,7 +1569,7 @@ def download_pdf(url: str, out_path: Path):
     headers = {"User-Agent": USER_AGENT}
 
     try:
-        response = requests.get(
+        response = get_http_session().get(
             url,
             headers=headers,
             timeout=60,
@@ -1598,11 +1706,11 @@ def infer_claim_roles(record: dict, sample: str, score_json: dict):
     roles = []
     reasons = []
 
-    risk_terms = [
-        "temperate", "lysogeny", "lysogenic", "lysogen", "integrase",
-        "prophage", "repressor", "transduction", "generalized transduction",
-        "horizontal gene transfer"
-    ]
+    risk_terms = list(dict.fromkeys(
+        LIFESTYLE_DIRECTNESS_TERMS
+        + TRANSDUCTION_DIRECTNESS_TERMS
+        + AMR_VIRULENCE_DIRECTNESS_TERMS
+    ))
     host_terms = [
         "host range", "host-range", "receptor", "tailspike", "adsorption",
         "specificity", "efficiency of plating", "eop", "susceptibility",
@@ -1625,10 +1733,7 @@ def infer_claim_roles(record: dict, sample: str, score_json: dict):
         "endotoxin", "purity", "sterility", "production", "manufacturing",
         "toxicity", "adverse", "pharmacokinetic", "pharmacodynamics"
     ]
-    amr_virulence_terms = [
-        "antibiotic resistance", "antimicrobial resistance", "virulence gene",
-        "virulence factor", "amr", "resistance gene"
-    ]
+    amr_virulence_terms = list(AMR_VIRULENCE_DIRECTNESS_TERMS)
     engineering_terms = [
         "engineered", "engineering", "genetically modified", "deletion mutant",
         "deleted", "knockout", "remove lysogeny", "lytic derivative"
@@ -1895,12 +2000,24 @@ def pre_pdf_screen_record(record: dict, sample: str):
     source_is_tool_component = any(term in text for term in tool_component_terms)
     source_is_engineered_derivative = title_is_engineered_derivative(title, sample)
     source_is_component_or_family = source_is_family_background or source_is_tool_component
-    identity_pass = bool(
+    exact_title_identity_pass = bool(
         record.get("evidence_scope") == "sample_specific"
         and text_has_identity
         and title_has_identity
         and not source_is_component_or_family
+        and not source_is_engineered_derivative
     )
+    ambiguous_exact_candidate = bool(
+        record.get("evidence_scope") == "sample_specific"
+        and text_has_identity
+        and not title_has_identity
+        and not source_is_component_or_family
+        and not source_is_engineered_derivative
+    )
+    # Ambiguous records that still name the candidate are retained for the
+    # deterministic/LLM judgment stage. They are not promoted to exact
+    # identity and cannot resolve a claim until judgment confirms identity.
+    identity_pass = exact_title_identity_pass or ambiguous_exact_candidate
 
     roles = set(record.get("claim_roles") or [])
     claim_type = str(record.get("triggered_by_claim_type") or "").lower()
@@ -1921,7 +2038,11 @@ def pre_pdf_screen_record(record: dict, sample: str):
         domain_pass = bool(roles & therapy_roles)
     elif claim_type in {"ranking_claim", "pairwise_separator"}:
         domain_pass = bool(roles & (host_roles | therapy_roles))
-    elif claim_type in {"lifestyle_safety", "amr_virulence", "manual_review"}:
+    elif claim_type in {
+        "lifestyle_safety", "temperate_lifestyle_risk", "temperate_lifestyle_risk_absence",
+        "amr_virulence", "amr_virulence_absence", "transduction_safety",
+        "transduction_safety_absence", "manual_review", "material_score_component",
+    }:
         domain_pass = bool(roles & risk_roles)
     else:
         domain_pass = bool(roles & (host_roles | therapy_roles | risk_roles))
@@ -1937,15 +2058,20 @@ def pre_pdf_screen_record(record: dict, sample: str):
             "endotoxin", "purity", "sterility", "toxicity",
         ),
         "risk": (
-            "lysogeny", "lysogenic", "integrase", "prophage", "transduction",
-            "antimicrobial resistance", "virulence gene",
+            LIFESTYLE_DIRECTNESS_TERMS
+            + TRANSDUCTION_DIRECTNESS_TERMS
+            + AMR_VIRULENCE_DIRECTNESS_TERMS
         ),
     }
     if claim_type == "host_evidence":
         direct_terms = direct_terms_by_claim["host"]
     elif claim_type in {"therapeutic_interpretation", "therapeutic_readiness"}:
         direct_terms = direct_terms_by_claim["therapy"]
-    elif claim_type in {"lifestyle_safety", "amr_virulence", "manual_review"}:
+    elif claim_type in {
+        "lifestyle_safety", "temperate_lifestyle_risk", "temperate_lifestyle_risk_absence",
+        "amr_virulence", "amr_virulence_absence", "transduction_safety",
+        "transduction_safety_absence", "manual_review", "material_score_component",
+    }:
         direct_terms = direct_terms_by_claim["risk"]
     else:
         direct_terms = direct_terms_by_claim["host"] + direct_terms_by_claim["therapy"] + direct_terms_by_claim["risk"]
@@ -1981,9 +2107,13 @@ def pre_pdf_screen_record(record: dict, sample: str):
             "tool/component" if source_is_tool_component else
             "related_phage" if source_is_family_background else
             "engineered_or_recombinant_derivative" if source_is_engineered_derivative else
-            "exact_canonical_name" if identity_pass else
+            "exact_canonical_name" if exact_title_identity_pass else
+            "ambiguous_exact_candidate" if ambiguous_exact_candidate else
             "ambiguous"
         ),
+        "exact_identity_pass": exact_title_identity_pass,
+        "ambiguous_identity_judgment_candidate": ambiguous_exact_candidate,
+        "llm_judgment_candidate": ambiguous_exact_candidate,
         "domain_pass": domain_pass,
         "directness_pass": directness_pass,
         "source_is_component_or_family": source_is_component_or_family,
@@ -2368,17 +2498,57 @@ def try_download_for_record(record: dict, raw_europe_pmc_record: dict | None, re
     record["full_text_downloaded"] = False
     record["full_text_available"] = False
     record["full_text_kind"] = None
+    route_metrics = {
+        "route_cap": MAX_FULLTEXT_ROUTES_PER_RECORD,
+        "routes_attempted": 0,
+        "retrieval_requests": 0,
+        "duplicate_requests_avoided": 0,
+        "terminal_fates": [],
+    }
+    record["fulltext_route_metrics"] = route_metrics
 
     if not record.get("pdf_required"):
         record["download_attempts"].append({
             "ok": True,
             "message": "Skipped full-text/PDF/HTML download because abstract/title is sufficient for current screening role.",
             "manual_pdf_needed": False,
+            "terminal_technical_fate": "not_required_abstract_sufficient",
         })
         return record
 
     # 1) Try PMC XML/BioC full text. This is often better than PDF for text mining.
-    fulltext_result, fulltext_message = fetch_pmc_fulltext(record)
+    structured_cache_url = f"pmcid:{normalize_pmcid(record.get('pmcid')) or 'none'}"
+    structured_cached = cached_fulltext_route(record, "structured_text", structured_cache_url)
+    cached_path = Path(structured_cached.get("local_path") or "") if structured_cached.get("local_path") else None
+    if structured_cached.get("ok") and cached_path and cached_path.exists():
+        record.update({
+            "full_text_downloaded": True,
+            "full_text_available": True,
+            "full_text_kind": "structured_text",
+            "local_fulltext_path": str(cached_path),
+            "pdf_required": False,
+            "abstract_sufficiency": "full_text_downloaded",
+            "pdf_reason": "Structured full text was reused from the persistent route cache.",
+        })
+        route_metrics["duplicate_requests_avoided"] += 1
+        route_metrics["terminal_fates"].append("cache_hit_success")
+        record["fulltext_attempts"].append({
+            "source": "persistent full-text route cache",
+            "ok": True,
+            "message": "Structured full text reused.",
+            "terminal_technical_fate": "cache_hit_success",
+            "cache_hit": True,
+        })
+        return record
+    if structured_cached and not structured_cached.get("ok"):
+        route_metrics["duplicate_requests_avoided"] += 1
+        route_metrics["terminal_fates"].append("cache_hit_terminal_failure")
+        fulltext_result, fulltext_message = None, structured_cached.get("message") or "cached terminal failure"
+    else:
+        if record.get("pmcid"):
+            route_metrics["routes_attempted"] += 1
+            route_metrics["retrieval_requests"] += 1
+        fulltext_result, fulltext_message = fetch_pmc_fulltext(record)
     if fulltext_result:
         source_label, text = fulltext_result
         # A successful structured-text retrieval is a real full-text attempt.
@@ -2388,6 +2558,7 @@ def try_download_for_record(record: dict, raw_europe_pmc_record: dict | None, re
             "source": source_label,
             "ok": True,
             "message": "Structured full text obtained.",
+            "terminal_technical_fate": "obtained_structured_text",
         })
         path = save_fulltext(record, record_index, text, source_label)
         if path:
@@ -2399,9 +2570,27 @@ def try_download_for_record(record: dict, raw_europe_pmc_record: dict | None, re
             record["pdf_required"] = False
             record["abstract_sufficiency"] = "full_text_downloaded"
             record["pdf_reason"] = "Structured full text was downloaded automatically; no manual PDF needed."
+            route_metrics["terminal_fates"].append("obtained_structured_text")
+            store_fulltext_route(record, "structured_text", structured_cache_url, {
+                "ok": True,
+                "message": "Structured full text obtained.",
+                "terminal_technical_fate": "obtained_structured_text",
+                "local_path": str(path),
+            })
             return record
     else:
-        record["fulltext_attempts"].append({"source": "PMC full text", "ok": False, "message": fulltext_message})
+        fate = "not_available" if record.get("pmcid") else "not_applicable_no_pmcid"
+        record["fulltext_attempts"].append({
+            "source": "PMC full text", "ok": False, "message": fulltext_message,
+            "terminal_technical_fate": fate,
+        })
+        route_metrics["terminal_fates"].append(fate)
+        if not structured_cached:
+            store_fulltext_route(record, "structured_text", structured_cache_url, {
+                "ok": False,
+                "message": fulltext_message,
+                "terminal_technical_fate": fate,
+            })
 
     # 2) Collect candidate URLs from multiple legal/OA sources.
     candidate_urls = []
@@ -2419,29 +2608,47 @@ def try_download_for_record(record: dict, raw_europe_pmc_record: dict | None, re
     # OpenAlex locations include OA URLs, PDFs, and landing pages.
     candidate_urls.extend(query_openalex_locations(record))
 
-    seen_urls = set()
-    unique_urls = []
-    for url in candidate_urls:
-        if url and url not in seen_urls:
-            unique_urls.append(url)
-            seen_urls.add(url)
+    typed_urls = typed_fulltext_url_candidates(candidate_urls)
 
     # 3) First try direct PDFs from candidate URLs.
     downloaded = False
     download_attempts = record.get("download_attempts", [])
 
-    for pdf_url in unique_urls[:8]:
+    remaining_routes = max(0, MAX_FULLTEXT_ROUTES_PER_RECORD - route_metrics["routes_attempted"])
+    for candidate in [item for item in typed_urls if item["route_type"] == "pdf"][:remaining_routes]:
+        pdf_url = candidate["url"]
         pdf_name = f"{record_index:03d}_{safe_filename(record.get('title'))}.pdf"
         pdf_path = AUTO_DIR / "pdfs" / pdf_name
-
-        ok, message = download_pdf(pdf_url, pdf_path)
+        cached = cached_fulltext_route(record, "pdf", pdf_url)
+        cached_pdf = Path(cached.get("local_path") or "") if cached.get("local_path") else None
+        if cached.get("ok") and cached_pdf and cached_pdf.exists():
+            ok, message = True, "reused cached PDF"
+            pdf_path = cached_pdf
+            route_metrics["duplicate_requests_avoided"] += 1
+            terminal_fate = "cache_hit_success"
+        elif cached and not cached.get("ok"):
+            ok, message = False, cached.get("message") or "cached terminal failure"
+            route_metrics["duplicate_requests_avoided"] += 1
+            terminal_fate = "cache_hit_terminal_failure"
+        else:
+            route_metrics["routes_attempted"] += 1
+            route_metrics["retrieval_requests"] += 1
+            ok, message = download_pdf(pdf_url, pdf_path)
+            terminal_fate = "obtained_pdf" if ok else "pdf_route_failed"
+            store_fulltext_route(record, "pdf", pdf_url, {
+                "ok": ok, "message": message, "terminal_technical_fate": terminal_fate,
+                "local_path": str(pdf_path) if ok else None,
+            })
 
         download_attempts.append({
             "url": pdf_url,
+            "route_type": "pdf",
             "ok": ok,
             "message": message,
-            "local_pdf_path": str(pdf_path) if ok else None
+            "local_pdf_path": str(pdf_path) if ok else None,
+            "terminal_technical_fate": terminal_fate,
         })
+        route_metrics["terminal_fates"].append(terminal_fate)
 
         if ok:
             print(f"    PDF downloaded: {pdf_path.name}")
@@ -2466,13 +2673,47 @@ def try_download_for_record(record: dict, raw_europe_pmc_record: dict | None, re
     #    We do this after direct PDF attempts, and only for trusted/open article-like domains.
     html_attempts = record.get("html_fulltext_attempts", [])
 
-    for html_url in unique_urls[:10]:
-        html_result, html_message = fetch_html_fulltext(html_url, record)
+    remaining_routes = max(0, MAX_FULLTEXT_ROUTES_PER_RECORD - route_metrics["routes_attempted"])
+    for candidate in [item for item in typed_urls if item["route_type"] == "html"][:remaining_routes]:
+        html_url = candidate["url"]
+        cached = cached_fulltext_route(record, "html", html_url)
+        cached_html = Path(cached.get("local_path") or "") if cached.get("local_path") else None
+        if cached.get("ok") and cached_html and cached_html.exists():
+            record.update({
+                "full_text_downloaded": True,
+                "full_text_available": True,
+                "full_text_kind": "html_full_text",
+                "local_fulltext_path": str(cached_html),
+                "pdf_required": False,
+                "abstract_sufficiency": "full_text_downloaded",
+                "pdf_reason": "HTML full text was reused from the persistent route cache.",
+            })
+            route_metrics["duplicate_requests_avoided"] += 1
+            route_metrics["terminal_fates"].append("cache_hit_success")
+            html_attempts.append({
+                "url": html_url, "route_type": "html", "ok": True,
+                "message": "reused cached HTML full text",
+                "terminal_technical_fate": "cache_hit_success", "cache_hit": True,
+            })
+            record["html_fulltext_attempts"] = html_attempts
+            return record
+        if cached and not cached.get("ok"):
+            html_result, html_message = None, cached.get("message") or "cached terminal failure"
+            route_metrics["duplicate_requests_avoided"] += 1
+            terminal_fate = "cache_hit_terminal_failure"
+        else:
+            route_metrics["routes_attempted"] += 1
+            route_metrics["retrieval_requests"] += 1
+            html_result, html_message = fetch_html_fulltext(html_url, record)
+            terminal_fate = "obtained_html" if html_result else "html_route_failed"
         html_attempts.append({
             "url": html_url,
+            "route_type": "html",
             "ok": bool(html_result),
             "message": html_message,
+            "terminal_technical_fate": terminal_fate,
         })
+        route_metrics["terminal_fates"].append(terminal_fate)
 
         if html_result:
             source_label, text = html_result
@@ -2487,11 +2728,29 @@ def try_download_for_record(record: dict, raw_europe_pmc_record: dict | None, re
                 record["abstract_sufficiency"] = "full_text_downloaded"
                 record["pdf_reason"] = "HTML article full text was extracted automatically; no manual PDF needed."
                 record["html_fulltext_attempts"] = html_attempts
+                store_fulltext_route(record, "html", html_url, {
+                    "ok": True, "message": html_message,
+                    "terminal_technical_fate": "obtained_html", "local_path": str(path),
+                })
                 return record
+        elif not cached:
+            store_fulltext_route(record, "html", html_url, {
+                "ok": False, "message": html_message,
+                "terminal_technical_fate": terminal_fate,
+            })
 
     record["html_fulltext_attempts"] = html_attempts
+    for candidate in [item for item in typed_urls if item["route_type"] == "landing_page"]:
+        record["html_fulltext_attempts"].append({
+            "url": candidate["url"],
+            "route_type": "landing_page",
+            "ok": False,
+            "message": "Landing page was not requested as a PDF or untrusted HTML route.",
+            "terminal_technical_fate": "skipped_landing_page_not_fulltext_route",
+        })
 
     # If we reached here, full text is still missing and manual PDF may be needed.
+    record["fulltext_terminal_fate"] = "terminal_fulltext_unavailable"
     return record
 
 
@@ -2508,7 +2767,9 @@ def process_pending_fulltext_actions(metadata_path: Path):
     ensure_dirs(AUTO_DIR)
     attempted = 0
     obtained = 0
+    retrieval_metrics = {}
     try:
+        eligible = []
         for index, record in enumerate(records, start=1):
             screen = record.get("pre_pdf_screen") or {}
             attempts = (
@@ -2522,11 +2783,20 @@ def process_pending_fulltext_actions(metadata_path: Path):
             if not screen.get("selected_for_expensive_fulltext") or attempts or already_obtained:
                 continue
             record["pdf_required"] = True
-            records[index - 1] = try_download_for_record(record, None, index)
-            attempted += 1
-            if records[index - 1].get("full_text_downloaded"):
-                obtained += 1
+            record["_record_index"] = index
+            eligible.append(record)
+        counters = new_pre_pdf_counters()
+        retrieval_metrics = retrieve_fulltexts_concurrently(
+            eligible,
+            str(payload.get("sample") or "unknown_candidate"),
+            {},
+            counters,
+            max_workers=FULLTEXT_RECORD_WORKERS,
+        )
+        attempted = len(eligible)
+        obtained = int(retrieval_metrics.get("obtained") or 0)
         payload["records"] = records
+        payload["pending_fulltext_retrieval"] = retrieval_metrics
         metadata_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     finally:
         AUTO_DIR = previous_auto_dir
@@ -2538,7 +2808,12 @@ def process_pending_fulltext_actions(metadata_path: Path):
             or record.get("html_fulltext_attempts") or record.get("full_text_downloaded")
         )
     )
-    return {"attempted": attempted, "obtained": obtained, "remaining": remaining}
+    return {
+        "attempted": attempted,
+        "obtained": obtained,
+        "remaining": remaining,
+        "fulltext_retrieval": retrieval_metrics,
+    }
 
 # ============================================================
 # Main fetch logic
@@ -2556,6 +2831,7 @@ def process_record(
     missing_full_text,
     screening_counters=None,
     metadata_registry=None,
+    defer_fulltext=False,
 ):
     process_started = time.time()
     screening_counters = screening_counters if screening_counters is not None else new_pre_pdf_counters()
@@ -2703,17 +2979,29 @@ def process_record(
         f"{record.get('title')}"
     )
 
-    download_started = time.time()
-    record = try_download_for_record(
-        record=record,
-        raw_europe_pmc_record=raw_record,
-        record_index=record_index
-    )
-    record["download_elapsed_seconds"] = round(time.time() - download_started, 3)
-    if record.get("full_text_downloaded"):
-        screening_counters["fulltexts_downloaded"] += 1
-    if record.get("full_text_kind") == "pdf":
-        screening_counters["pdfs_downloaded"] += 1
+    record["_record_index"] = record_index
+    if raw_record is not None:
+        record["_raw_europe_pmc_record"] = raw_record
+    if defer_fulltext:
+        record.setdefault("download_attempts", [])
+        record.setdefault("fulltext_attempts", [])
+        record.setdefault("html_fulltext_attempts", [])
+        record["full_text_downloaded"] = False
+        record["full_text_available"] = False
+        record["full_text_kind"] = None
+        record["fulltext_deferred_to_bounded_worker_pool"] = bool(record.get("pdf_required"))
+    else:
+        download_started = time.time()
+        record = try_download_for_record(
+            record=record,
+            raw_europe_pmc_record=raw_record,
+            record_index=record_index
+        )
+        record["download_elapsed_seconds"] = round(time.time() - download_started, 3)
+        if record.get("full_text_downloaded"):
+            screening_counters["fulltexts_downloaded"] += 1
+        if record.get("full_text_kind") == "pdf":
+            screening_counters["pdfs_downloaded"] += 1
 
     # Reclassify after automatic PDF download, because downloaded PDFs mean manual download is not needed.
     record = classify_abstract_sufficiency(record, sample, score_json)
@@ -2731,7 +3019,7 @@ def process_record(
     except Exception as exc:
         record["paper_registry_error"] = str(exc)
 
-    if "_raw_europe_pmc_record" in record:
+    if not defer_fulltext and "_raw_europe_pmc_record" in record:
         record.pop("_raw_europe_pmc_record", None)
 
     if not record.get("full_text_downloaded"):
@@ -2785,6 +3073,7 @@ def process_query_records(
             missing_full_text,
             screening_counters,
             metadata_registry,
+            defer_fulltext=True,
         )
 
     new_rows = accepted_records[accepted_before:] + rejected_records[rejected_before:]
@@ -2814,6 +3103,56 @@ def process_query_records(
         "duplicate_record_count": duplicate_record_count,
         "cached_source_ids": cached_source_ids,
         "cached_source_id_count": len(cached_source_ids),
+    }
+
+
+def retrieve_fulltexts_concurrently(records, sample, score_json, screening_counters, max_workers=FULLTEXT_RECORD_WORKERS):
+    """Drain selected full-text work with bounded record-level concurrency."""
+    candidates = [
+        record for record in records or []
+        if record.get("pdf_required")
+        and (record.get("pre_pdf_screen") or {}).get("selected_for_expensive_fulltext")
+        and not record.get("full_text_downloaded")
+    ]
+    workers = max(1, min(int(max_workers or FULLTEXT_RECORD_WORKERS), 6, len(candidates) or 1))
+    started = time.perf_counter()
+
+    def retrieve(record):
+        item_started = time.perf_counter()
+        result = try_download_for_record(
+            record,
+            record.get("_raw_europe_pmc_record"),
+            int(record.get("_record_index") or 1),
+        )
+        result["download_elapsed_seconds"] = round(time.perf_counter() - item_started, 3)
+        return result
+
+    if candidates:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(retrieve, record) for record in candidates]
+            for future in as_completed(futures):
+                future.result()
+
+    for record in records or []:
+        classify_abstract_sufficiency(record, sample, score_json)
+        record.pop("_raw_europe_pmc_record", None)
+        record.pop("_record_index", None)
+    obtained = sum(1 for record in candidates if record.get("full_text_downloaded"))
+    pdfs = sum(1 for record in candidates if record.get("full_text_kind") == "pdf")
+    screening_counters["fulltexts_downloaded"] += obtained
+    screening_counters["pdfs_downloaded"] += pdfs
+    route_metrics = [record.get("fulltext_route_metrics") or {} for record in candidates]
+    return {
+        "candidate_records": len(candidates),
+        "workers": workers if candidates else 0,
+        "obtained": obtained,
+        "retrieval_requests": sum(int(row.get("retrieval_requests") or 0) for row in route_metrics),
+        "duplicate_requests_avoided": sum(int(row.get("duplicate_requests_avoided") or 0) for row in route_metrics),
+        "routes_attempted": sum(int(row.get("routes_attempted") or 0) for row in route_metrics),
+        "success_rate": round(obtained / len(candidates), 3) if candidates else 0.0,
+        "elapsed_seconds": round(time.perf_counter() - started, 3),
+        "http_session_initializations": _HTTP_SESSION_INITIALIZATION_COUNT,
+        "max_routes_per_record": MAX_FULLTEXT_ROUTES_PER_RECORD,
     }
 
 
@@ -3159,6 +3498,18 @@ def fetch_for_score(
             epmc_log["novelty_stop"] = True
             pubmed_log["novelty_stop"] = True
 
+    fulltext_retrieval_metrics = retrieve_fulltexts_concurrently(
+        accepted_records,
+        sample,
+        score_json,
+        screening_counters,
+        max_workers=FULLTEXT_RECORD_WORKERS,
+    )
+    missing_full_text[:] = [
+        record for record in missing_full_text
+        if not record.get("full_text_downloaded")
+    ]
+
     for r in missing_full_text:
         classify_abstract_sufficiency(r, sample, score_json)
         relevance_score(r, sample)
@@ -3235,6 +3586,7 @@ def fetch_for_score(
             "cache_dir": str(PAPERS_CACHE_DIR),
             "stats": dict(EVIDENCE_REGISTRY_STATS),
         },
+        "fulltext_retrieval": fulltext_retrieval_metrics,
         "pre_pdf_counters": dict(screening_counters),
         "fresh_record_fate_counts": fresh_record_fate_counts,
         "metadata_integrity": {

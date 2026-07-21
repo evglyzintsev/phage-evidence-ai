@@ -6058,6 +6058,9 @@ def build_rag_execution_plan(args, score_files):
         "rag_requested": rag_requested,
         "rag_enabled": bool(rag_requested and not cached_report_only),
         "rag_execution_required": rag_execution_required,
+        "core_score_consistency_mode": not broad_profile,
+        "core_mode_rag_model_calls": 0 if not rag_execution_required else None,
+        "material_score_embedding_consumers": [],
         "rag_executed": False,
         "rag_consuming_stages": [
             stage["stage"] for stage in stage_plan if stage.get("consumes_rag") and stage.get("scheduled")
@@ -6318,6 +6321,32 @@ def run_audit_integrity_phase(args):
         "errors": errors,
         "artifacts_dir": str(artifacts_dir),
     }
+
+
+def write_verification_sidecar(outputs_dir: Path, verification: dict, *, report_generation_count: int, verifier_count: int):
+    """Record verifier outcome without mutating or regenerating canonical output."""
+    outputs_dir = Path(outputs_dir)
+    report_json = outputs_dir / "ranking_validation_report.json"
+    markdown = outputs_dir / "ranking_validation_report.md"
+    payload = {
+        "schema_version": "2026-07-21.single-pass-verification-v1",
+        "generated_at_utc": utc_now(),
+        "passed": bool(verification.get("passed")),
+        "strict": bool(verification.get("strict")),
+        "skipped": bool(verification.get("skipped")),
+        "error_count": int(verification.get("error_count") or 0),
+        "errors": list(verification.get("errors") or []),
+        "report_json": str(report_json),
+        "report_json_sha256": sha256_file(report_json) if report_json.exists() else None,
+        "report_markdown": str(markdown),
+        "report_markdown_sha256": sha256_file(markdown) if markdown.exists() else None,
+        "report_generation_count": int(report_generation_count),
+        "verifier_count": int(verifier_count),
+        "canonical_report_regenerated_after_verification": False,
+    }
+    path = outputs_dir / "audit_integrity_verification.json"
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    return {**payload, "path": str(path)}
 
 
 def sync_honesty_operation_status(markdown_text: str, operation_ledger: dict):
@@ -7473,7 +7502,7 @@ def run_pipeline(args):
         summary,
         timing_rows,
         started,
-        "report_generation_pending",
+        "canonical_state_finalized_for_report",
     )
 
     summary["last_valid_report_snapshot"] = snapshot_last_valid_report(outputs_dir)
@@ -7488,34 +7517,6 @@ def run_pipeline(args):
         "seconds": compare_seconds,
         "skipped": bool(summary["phases"]["compare"].get("skipped")),
     })
-    write_pipeline_state(
-        outputs_dir,
-        summary,
-        timing_rows,
-        started,
-        "integrity_verification_pending",
-    )
-    verify_report_requested = (
-        not getattr(args, "skip_compare", False)
-        and (
-            getattr(args, "verify_audit_integrity", False)
-            or getattr(args, "strict_audit_integrity", False)
-        )
-    )
-    if verify_report_requested:
-        summary["phases"]["compare"]["refreshed_after_timing_state"] = True
-        refresh_start = time.time()
-        run_compare_phase(args)
-        refresh_seconds = round(time.time() - refresh_start, 3)
-        summary["phases"]["compare"]["timing_state_refresh_seconds"] = refresh_seconds
-        summary["report_generation_runtime_seconds"] = round(summary.get("report_generation_runtime_seconds", 0.0) + refresh_seconds, 3)
-        timing_rows.append({
-            "sample": None,
-            "stage": "compare_scores_timing_state_refresh",
-            "seconds": refresh_seconds,
-            "skipped": False,
-        })
-
     verifier_start = time.time()
     summary["phases"]["audit_integrity_verification"] = run_audit_integrity_phase(args)
     verifier_seconds = round(time.time() - verifier_start, 3)
@@ -7527,96 +7528,25 @@ def run_pipeline(args):
         "seconds": verifier_seconds,
         "skipped": bool(summary["phases"]["audit_integrity_verification"].get("skipped")),
     })
-
-    if verify_report_requested:
-        write_pipeline_state(
-            outputs_dir,
-            summary,
-            timing_rows,
-            started,
-            "final_report_refresh_pending",
-        )
-
-        summary["phases"]["compare"]["refreshed_after_verifier_timing"] = True
-        verifier_refresh_start = time.time()
-        run_compare_phase(args)
-        verifier_refresh_seconds = round(time.time() - verifier_refresh_start, 3)
-        summary["phases"]["compare"]["verifier_state_refresh_seconds"] = verifier_refresh_seconds
-        summary["report_generation_runtime_seconds"] = round(
-            summary.get("report_generation_runtime_seconds", 0.0) + verifier_refresh_seconds,
-            3,
-        )
-        timing_rows.append({
-            "sample": None,
-            "stage": "compare_scores_verifier_state_refresh",
-            "seconds": verifier_refresh_seconds,
-            "skipped": False,
-        })
-
-        write_pipeline_state(
-            outputs_dir,
-            summary,
-            timing_rows,
-            started,
-            "final_integrity_verification_pending",
-        )
-
-        # Regenerate once more so the user-facing report and strict verifier see
-        # the report-generation time spent refreshing after verifier timing.
-        run_compare_phase(args)
-        refreshed_verifier_start = time.time()
-        refreshed_verification = run_audit_integrity_phase(args)
-        refreshed_verifier_seconds = round(time.time() - refreshed_verifier_start, 3)
-        refreshed_verification["seconds"] = refreshed_verifier_seconds
-        refreshed_verification["report_status_update"] = write_report_verification_status(
-            outputs_dir,
-            validated=bool(refreshed_verification.get("passed")),
-            errors=refreshed_verification.get("errors") or [],
-            strict=bool(getattr(args, "strict_audit_integrity", False)),
-        )
-        # Verify the exact artifacts published by the status update. This
-        # catches stale descriptions or manifest hashes introduced after the
-        # pre-publication verification pass.
-        post_publication_verification = run_audit_integrity_phase(args)
-        refreshed_verification["post_publication_verification"] = post_publication_verification
-        if not post_publication_verification.get("passed"):
-            refreshed_verification["passed"] = False
-            refreshed_verification["errors"] = post_publication_verification.get("errors") or []
-            refreshed_verification["error_count"] = len(refreshed_verification["errors"])
-            refreshed_verification["report_status_update"] = write_report_verification_status(
-                outputs_dir,
-                validated=False,
-                errors=refreshed_verification["errors"],
-                strict=bool(getattr(args, "strict_audit_integrity", False)),
-            )
-            publication = isolate_invalid_report_and_restore_last_valid(
-                outputs_dir,
-                summary.get("last_valid_report_snapshot"),
-                refreshed_verification.get("errors") or [],
-            )
-            refreshed_verification["publication"] = publication
-            preserved_last_valid_client_output = publication.get("publication_state") == "last_valid_preserved"
-            # The primary customer path now contains the prior valid snapshot;
-            # keep this run failed so restoration cannot masquerade as success.
-            refreshed_verification["passed"] = False
-            refreshed_verification["post_publication_verification"] = {
-                "skipped": True,
-                "passed": False,
-                "reason": "invalid draft isolated; last-valid customer artifact preserved",
-            }
-        summary["phases"]["audit_integrity_verification_refreshed_report"] = refreshed_verification
-        timing_rows.append({
-            "sample": None,
-            "stage": "audit_integrity_verification_refreshed_report",
-            "seconds": refreshed_verifier_seconds,
-            "skipped": bool(refreshed_verification.get("skipped")),
-        })
-
-    final_verification = (
-        summary.get("phases", {}).get("audit_integrity_verification_refreshed_report")
-        or summary.get("phases", {}).get("audit_integrity_verification")
-        or {}
+    final_verification = summary["phases"]["audit_integrity_verification"]
+    report_generation_count = 0 if summary["phases"]["compare"].get("skipped") else 1
+    verifier_count = 0 if final_verification.get("skipped") else 1
+    summary["report_generation_count"] = report_generation_count
+    summary["verifier_count"] = verifier_count
+    summary["phases"]["verification_sidecar"] = write_verification_sidecar(
+        outputs_dir,
+        final_verification,
+        report_generation_count=report_generation_count,
+        verifier_count=verifier_count,
     )
+    if verifier_count and not final_verification.get("passed"):
+        publication = isolate_invalid_report_and_restore_last_valid(
+            outputs_dir,
+            summary.get("last_valid_report_snapshot"),
+            final_verification.get("errors") or [],
+        )
+        final_verification["publication"] = publication
+        preserved_last_valid_client_output = publication.get("publication_state") == "last_valid_preserved"
     integrity_valid = bool(
         getattr(args, "strict_audit_integrity", False)
         and not final_verification.get("skipped")

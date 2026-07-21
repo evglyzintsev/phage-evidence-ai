@@ -382,21 +382,39 @@ def execute_database_request(request, artifact_dir):
             )
         screen = execute_independent_sequence_screen(fasta_text, accession, request, artifact_dir)
 
+    semantic_domain = str(request.get("semantic_domain") or request.get("evidence_domain") or "")
+    claim_type = str(request.get("claim_type") or "")
+    amr_domain = semantic_domain == "amr_virulence" or claim_type in {"amr_virulence", "amr_virulence_absence"}
+    lifestyle_domain = semantic_domain == "lysogeny_lifestyle" or claim_type in {
+        "lifestyle_safety", "temperate_lifestyle_risk", "temperate_lifestyle_risk_absence",
+    }
+    transduction_domain = semantic_domain == "transduction_safety" or claim_type in {
+        "transduction_safety", "transduction_safety_absence",
+    }
     if not accession:
         terminal_reason = "blocked_exact_accession_required"
         terminal_detail = "exact_candidate_accession_not_resolved_from_input_or_nuccore_search"
     elif not genbank_text:
         terminal_reason = "terminal_unresolved"
         terminal_detail = "authoritative_genome_database_lookup_failed"
-    elif screen.get("status") == "completed":
+    elif amr_domain and screen.get("status") == "completed":
         terminal_reason = "independent_sequence_screen_completed"
         terminal_detail = "independent_sequence_screen_completed"
-    else:
+    elif amr_domain:
         # Annotation lookup completed.  It is deliberately insufficient for
         # absence claims without a configured independent sequence-screening
         # tool and is recorded as an honest terminal capability boundary.
         terminal_reason = "terminal_unresolved"
         terminal_detail = "independent_sequence_screen_executor_not_configured"
+    elif lifestyle_domain:
+        terminal_reason = "authoritative_annotation_retrieved"
+        terminal_detail = "lifecycle_annotation_retrieved"
+    elif transduction_domain:
+        terminal_reason = "authoritative_annotation_retrieved"
+        terminal_detail = "packaging_transfer_annotation_retrieved"
+    else:
+        terminal_reason = "authoritative_annotation_retrieved"
+        terminal_detail = "authoritative_annotation_retrieved"
 
     backend_requests = [
         {
@@ -439,6 +457,9 @@ def execute_database_request(request, artifact_dir):
         "status": "executed" if any(call.get("executed") for call in calls) else "failed",
         "accession": accession,
         "identity_status": identity.get("status"),
+        "semantic_domain": semantic_domain,
+        "claim_direction": request.get("claim_direction"),
+        "annotation_summary": annotations,
         "terminal_reason": terminal_reason,
         "terminal_detail": terminal_detail,
         "artifact_path": str(path),
@@ -474,8 +495,14 @@ def execute_database_request(request, artifact_dir):
         "action_result_trace": action_trace,
         "records_found": int(bool(accession)),
         "records_accepted": 0,
-        "records_after_identity_filter": 0,
-        "records_after_domain_filter": 0,
-        "records_after_directness_filter": 0,
+        "records_after_identity_filter": int(bool(accession and genbank_text)),
+        "records_after_domain_filter": int(bool(accession and annotations)),
+        "records_after_directness_filter": int(bool(
+            annotations and (
+                (amr_domain and (annotations.get("annotation_term_hits") or {}).get("amr_or_virulence_annotations"))
+                or (lifestyle_domain and (annotations.get("annotation_term_hits") or {}).get("lifestyle_marker_annotations"))
+                or (transduction_domain and (annotations.get("annotation_term_hits") or {}).get("transduction_related_annotations"))
+            )
+        )),
         "terminal_reason": terminal_reason,
     }

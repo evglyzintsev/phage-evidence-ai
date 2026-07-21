@@ -5638,6 +5638,15 @@ def build_pairwise_ranking_matrix(sorted_phages, pairwise):
                 "validated_relation": OPERATIONAL_SOFT_TIE if same_tier and same_score and not separator_found else comp.get("validated_relation"),
                 "reason": comp.get("explanation"),
                 "reason_codes": reason_codes_for_pair(a, b, comp),
+                "candidate_audits_completed_first": True,
+                "dedicated_search_eligible": bool(j == i + 1 and not separator_found),
+                "pairwise_scheduling_reason": (
+                    "adjacent_candidates_whose_order_could_change"
+                    if j == i + 1 and not separator_found else
+                    "separator_already_available"
+                    if separator_found else
+                    "non_adjacent_pair_deferred_after_candidate_level_audits"
+                ),
             }
             row["pair_specific_evidence_plan"] = pair_specific_evidence_plan(row)
             rows.append(row)
@@ -7403,19 +7412,16 @@ def build_pairwise_schedule_artifact(final):
     for index, row in enumerate(final.get("pairwise_ranking_matrix") or [], start=1):
         pair = row.get("pair", [])
         relation = relation_by_pair.get(frozenset(str(item) for item in pair), {})
-        adjacent = index == 1
-        priority = 1 if adjacent else 2
-        if is_operational_soft_tie(row.get("validated_relation")):
-            priority = min(priority, 1)
+        eligible = row.get("dedicated_search_eligible") is True
+        priority = 1 if eligible else 3
         if row.get("direct_separator_found"):
-            priority = min(priority, 1)
+            priority = 2
         rows.append({
             "pair": pair,
             "priority": priority,
             "reason": (
-                "adjacent or same-tier/same-score ranking-critical pair"
-                if priority == 1
-                else "secondary ranking-critical pair"
+                row.get("pairwise_scheduling_reason")
+                or ("adjacent candidates whose order could change" if eligible else "non-adjacent pair deferred")
             ),
             "scheduling_mode": "ranking-critical",
             "skipped": not bool(relation.get("pairwise_audit_attempted")),
@@ -7425,6 +7431,7 @@ def build_pairwise_schedule_artifact(final):
             "pairwise_route_state": relation.get("pairwise_route_state") or (
                 "attempted" if relation.get("pairwise_search_attempted") else "deferred"
             ),
+            "dedicated_search_eligible": eligible,
             "query_slot_ids": list(relation.get("query_slot_ids") or []),
             "logical_query_ids": list(relation.get("logical_query_ids") or []),
             "backend_request_ids": list(relation.get("backend_request_ids") or []),
@@ -13038,6 +13045,7 @@ def build_product_validation_summary(phages, pairwise_matrix, ranking_validation
 
     for row in pairwise_matrix:
         pair = " / ".join(row.get("pair", []))
+        dedicated_search_eligible = row.get("dedicated_search_eligible") is True
         if is_operational_soft_tie(row.get("validated_relation")):
             separator_status = (row.get("pair_specific_evidence_plan") or {}).get("separator_search_status")
             if separator_status == "sufficient_for_research_grade":
@@ -13077,6 +13085,7 @@ def build_product_validation_summary(phages, pairwise_matrix, ranking_validation
                 reason="bounded search found no validated separator, but below customer-grade threshold",
                 next_needed=soft_tie_next,
                 report_mode=report_mode,
+                ranking_critical=dedicated_search_eligible,
             ))
         rows.append(product_summary_row(
             f"{pair} exact order",
@@ -13089,9 +13098,10 @@ def build_product_validation_summary(phages, pairwise_matrix, ranking_validation
                     "would_change_decision": True,
                 }
                 for index, evidence_type in enumerate((row.get("pair_specific_evidence_plan") or {}).get("possible_separator_evidence_needed", []))
-            ],
+            ] if dedicated_search_eligible else [],
             reason="bounded search found no validated separator" if row.get("external_separator_status") == "not_found" else None,
             report_mode=report_mode,
+            ranking_critical=dedicated_search_eligible,
         ))
 
     exact_status = ranking_validation.get("exact_order_status")
@@ -16705,6 +16715,78 @@ def independent_sequence_screen_evidence_rows(candidate, leaf_claim_id, query_li
     return rows
 
 
+def authoritative_annotation_evidence_rows(candidate, leaf_claim_id, query_lineage, claim_spec_row=None):
+    """Consume positive exact-reference annotation hits for the matching domain.
+
+    Annotation silence never supports an absence claim. A declared matching
+    feature can support reported presence or contradict reported absence.
+    """
+    spec = claim_spec_row or {}
+    semantic_domain = spec.get("semantic_domain") or canonical_leaf_registry_key(leaf_claim_id)
+    claim_direction = spec.get("claim_direction")
+    hit_field = {
+        "amr_virulence": "amr_or_virulence_annotations",
+        "lysogeny_lifestyle": "lifestyle_marker_annotations",
+        "transduction_safety": "transduction_related_annotations",
+    }.get(semantic_domain)
+    if not hit_field:
+        return []
+    rows = []
+    for query in query_lineage or []:
+        for action in query.get("action_result_trace") or []:
+            if not isinstance(action, dict) or action.get("source_type") != "authoritative_genome_annotation_database":
+                continue
+            annotation = action.get("annotation_summary") or {}
+            hits = list((annotation.get("annotation_term_hits") or {}).get(hit_field) or [])
+            accession = action.get("accession")
+            if not hits or not accession:
+                continue
+            verdict = "contradicts" if claim_direction == "absence" else "supports"
+            route = "contradicts_score_claim" if verdict == "contradicts" else "supports_score_claim"
+            finding = (
+                f"Authoritative annotation for canonical reference accession {accession} "
+                f"declares matching {semantic_domain} features: {', '.join(hits)}."
+            )
+            evidence_id = "annotation-record-" + hashlib.sha256(
+                f"{leaf_claim_id}|{accession}|{semantic_domain}|{'|'.join(hits)}".encode("utf-8")
+            ).hexdigest()[:20]
+            rows.append({
+                "evidence_id": evidence_id,
+                "canonical_evidence_id": evidence_id,
+                "candidate_id": candidate,
+                "claim_id": leaf_claim_id,
+                "leaf_claim_id": leaf_claim_id,
+                "claim_type": query.get("claim_type") or semantic_domain,
+                "evidence_domain": semantic_domain,
+                "evidence_source_type": "authoritative_genome_annotation_database",
+                "source": "NCBI GenBank/nuccore",
+                "source_title": f"NCBI GenBank annotation for {candidate}",
+                "snippet_or_finding": finding,
+                "evidence_text": finding,
+                "claim_relevance": "contradicts" if verdict == "contradicts" else "direct",
+                "verdict": "contradicted" if verdict == "contradicts" else "directly_supported",
+                "effect_direction": verdict,
+                "paper_json_route": route,
+                "deterministic_paper_json_route": route,
+                "deterministic_route_reason": "matching positive feature declaration in authoritative exact-reference annotation",
+                "identity_tier": "canonical_reference_entity",
+                "identity_match": "canonical_reference_entity",
+                "candidate_identity_tier": "exact_natural_candidate",
+                "identity_precision": "exact_candidate",
+                "identity_confidence": 0.95,
+                "identity_basis": "canonical_reference_accession",
+                "evidence_scope": "canonical_reference_entity",
+                "canonical_reference_accession": accession,
+                "exact_delfi_input_identity_proven": False,
+                "exact_delfi_input_hash": None,
+                "accession": accession,
+                "strict_evidence_validated": True,
+                "proof_strength": "strong",
+                "snippet_source_type": "database_record",
+            })
+    return rows
+
+
 def score_evidence_claim_links(candidate, leaf_claim_id, evidence_rows, terminal_state):
     """Create the only records that may count as consumed score evidence."""
     links = []
@@ -17046,6 +17128,9 @@ def score_leaf_route(candidate, leaf_claim_id, evidence_rows, query_lineage, led
     evidence_rows = score_leaf_evidence_rows(candidate, leaf_claim_id, evidence_rows)
     lineage = [row for row in query_lineage if row.get("leaf_claim_id") == leaf_claim_id]
     evidence_rows.extend(independent_sequence_screen_evidence_rows(candidate, leaf_claim_id, lineage))
+    evidence_rows.extend(authoritative_annotation_evidence_rows(
+        candidate, leaf_claim_id, lineage, claim_spec_row=claim_spec_row,
+    ))
     current_lineage = [row for row in lineage if query_utils.canonical_query_scope(row) == "current_run"]
     current_executed_lineage = [
         row for row in current_lineage

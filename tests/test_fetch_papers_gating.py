@@ -140,6 +140,7 @@ class FetchPapersGatingTests(unittest.TestCase):
             "source": "PMC XML",
             "ok": True,
             "message": "Structured full text obtained.",
+            "terminal_technical_fate": "obtained_structured_text",
         }])
 
     def test_structured_fulltext_with_wrong_article_title_is_rejected(self):
@@ -282,7 +283,7 @@ class FetchPapersGatingTests(unittest.TestCase):
             + counters["fresh_records_direct_candidates"],
         )
 
-    def test_engineered_derivative_is_bounded_fulltext_candidate_not_wrong_identity(self):
+    def test_engineered_derivative_is_not_accepted_as_exact_candidate(self):
         rec = record(
             "Bacteriophage T7-derived host-range variants",
             "The T7-derived variants use altered receptor-binding proteins.",
@@ -293,14 +294,13 @@ class FetchPapersGatingTests(unittest.TestCase):
 
         counters, accepted, rejected, download_calls = self.run_pre_pdf_records([rec])
 
-        self.assertEqual(download_calls, 1)
-        self.assertEqual(len(accepted), 1)
-        self.assertEqual(len(rejected), 0)
-        screen = accepted[0]["pre_pdf_screen"]
+        self.assertEqual(download_calls, 0)
+        self.assertEqual(len(accepted), 0)
+        self.assertEqual(len(rejected), 1)
+        screen = rejected[0]["pre_pdf_screen"]
         self.assertEqual(screen["candidate_identity_tier"], "engineered_or_recombinant_derivative")
-        self.assertTrue(screen["metadata_identity_pass"])
-        self.assertEqual(counters["pdfs_skipped_identity_not_exact"], 0)
-        self.assertEqual(counters["fresh_records_direct_candidates"], 1)
+        self.assertFalse(screen["metadata_identity_pass"])
+        self.assertEqual(counters["pdfs_skipped_identity_not_exact"], 1)
 
     def test_tool_component_identity_has_its_own_fate(self):
         rec = record(
@@ -319,7 +319,7 @@ class FetchPapersGatingTests(unittest.TestCase):
         self.assertEqual(counters["fresh_records_tool_component"], 1)
         self.assertEqual(counters["pdfs_skipped_tool_component"], 1)
 
-    def test_abstract_only_name_match_is_not_strong_enough_for_download(self):
+    def test_abstract_only_name_match_is_retained_as_judgment_candidate(self):
         rec = record(
             "Learning from antibodies: phage host-range principles",
             "The paper discusses bacteriophage T7 host range and receptor specificity.",
@@ -330,10 +330,11 @@ class FetchPapersGatingTests(unittest.TestCase):
 
         counters, accepted, rejected, download_calls = self.run_pre_pdf_records([rec])
 
-        self.assertEqual(download_calls, 0)
-        self.assertEqual(len(accepted), 0)
-        self.assertEqual(len(rejected), 1)
-        self.assertEqual(counters["fresh_records_wrong_identity"], 1)
+        self.assertEqual(download_calls, 1)
+        self.assertEqual(len(accepted), 1)
+        self.assertEqual(len(rejected), 0)
+        self.assertTrue(accepted[0]["pre_pdf_screen"]["llm_judgment_candidate"])
+        self.assertFalse(accepted[0]["pre_pdf_screen"]["exact_identity_pass"])
 
     def test_zero_expected_confidence_gain_does_not_trigger_download(self):
         rec = record(
@@ -512,13 +513,14 @@ class FetchPapersGatingTests(unittest.TestCase):
                 patch.object(fetch_papers, "LITERATURE_CACHE_DIR", Path(tmp)),
                 patch.object(fetch_papers, "LITERATURE_CACHE_ENABLED", True),
                 patch.object(fetch_papers, "LITERATURE_REFRESH_CACHE", False),
-                patch.object(fetch_papers.requests, "get", return_value=FakeResponse()) as get,
+                patch.object(fetch_papers, "get_http_session") as session_factory,
             ):
+                session_factory.return_value.get.return_value = FakeResponse()
                 first = fetch_papers.search_europe_pmc('"bacteriophage T7"', page_size=3)
                 second = fetch_papers.search_europe_pmc('"bacteriophage T7"', page_size=3)
 
         self.assertEqual(first, second)
-        self.assertEqual(get.call_count, 1)
+        self.assertEqual(session_factory.return_value.get.call_count, 1)
 
     def test_discover_report_score_files_finds_score_json_only(self):
         with tempfile.TemporaryDirectory() as tmp:

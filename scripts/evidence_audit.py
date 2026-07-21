@@ -1953,8 +1953,8 @@ def infer_literature_consistency(score_json: dict, chunks):
 
     return {
         "status": status,
-        "judgment_status": item.get("judgment_status") or status,
-        "attempt_statuses": list(item.get("llm_attempt_statuses") or []),
+        "judgment_status": status,
+        "attempt_statuses": [],
         "summary": " ".join(notes),
         "supporting_risk_evidence": supporting_risk,
         "contradicting_evidence": contradicting,
