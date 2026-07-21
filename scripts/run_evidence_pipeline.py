@@ -1,0 +1,8006 @@
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import time
+import uuid
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+import compare_scores
+import evidence_audit
+import fetch_papers
+import genome_database
+import query_utils
+import reference_identity
+import verify_audit_integrity
+
+
+BASE_DIR = Path.home() / "phage-evidence-ai"
+REPORTS_DIR = BASE_DIR / "reports"
+OUTPUTS_DIR = BASE_DIR / "outputs"
+QWEN8_JUDGE_MODEL = "qwen3:8b"
+RUN_MANIFEST_VERSION = "2026-07-07.layered-v1"
+EVIDENCE_NEED_PLAN_VERSION = "2026-07-07.score-first-v1"
+FETCH_ATTEMPT_MANIFEST_VERSION = "2026-07-08.fetch-attempt-v1"
+DEFAULT_MIN_GENOMIC_SAFETY_SCORE = compare_scores.MIN_RANKING_GENOMIC_SAFETY_SCORE
+DEFAULT_FETCH_RETRY_AFTER_DAYS = 14
+PIPELINE_MODES = ("validate", "research", "evidence-improve", "deep-research")
+CLAIM_CLASSIFIER_VERSION = "2026-07-08.claim-classifier-v1"
+EVIDENCE_ROUTING_VERSION = "2026-07-08.evidence-routing-v1"
+FETCH_CAUTION_TERMS = {
+    "integrase",
+    "lysogeny",
+    "lysogenic",
+    "temperate",
+    "amr",
+    "antimicrobial resistance",
+    "antibiotic resistance",
+    "virulence",
+    "toxin",
+    "transduction",
+    "host-range limitation",
+    "host range limitation",
+    "narrow host range",
+}
+FETCH_CACHE_SUCCESS_STATUSES = {
+    "resolved",
+    "partially_resolved",
+    "manual_review_required",
+}
+FETCH_CACHE_TERMINAL_STATUSES = {
+    "no_useful_records",
+    "no_useful_attached_records",
+    "duplicate_only",
+    "exhausted",
+}
+
+EVIDENCE_ACTION_TYPES = {
+    "keyword_literature_search",
+    "exact_identifier_or_title_lookup",
+    "alias_accession_resolution",
+    "fulltext_retrieval",
+    "backward_citation_chain",
+    "forward_citation_chain",
+    "authoritative_database_lookup",
+    "experimental_assay_required",
+    "structured_provenance_read",
+    "manual_review_required",
+}
+EVIDENCE_ACTION_EXECUTORS = {
+    "keyword_literature_search": "literature_query_backend",
+    "exact_identifier_or_title_lookup": "literature_query_backend",
+    "alias_accession_resolution": "identifier_resolution_backend",
+    "fulltext_retrieval": "fulltext_fetcher",
+    "backward_citation_chain": "citation_chain_backend",
+    "forward_citation_chain": "citation_chain_backend",
+    "authoritative_database_lookup": "authoritative_genome_database_executor",
+    "experimental_assay_required": "experimental_validation_required",
+    "structured_provenance_read": "local_provenance_reader",
+    "manual_review_required": "manual_review_queue",
+}
+
+
+EXECUTION_POLICY_SCHEMA_VERSION = "2026-07-18.execution-policy-v2"
+
+
+@dataclass(frozen=True)
+class ExecutionPolicy:
+    """Immutable, normalized run contract shared by scheduling and reporting."""
+
+    schema_version: str
+    run_profile: str
+    mode: str
+    report_audience: str
+    ranking_first: bool
+    required_leaf_first: bool
+    fetch_ranking_critical_only: bool
+    include_optional_separator_evidence: bool
+    cached_report_only: bool
+    iterative_fetch_enabled: bool
+    use_rag: bool
+    embedding_model_revision: str
+    embedding_cache_reuse_policy: str
+    full_clean_rebuild: bool
+
+    def to_dict(self):
+        return asdict(self)
+
+
+def build_execution_policy(args):
+    """Freeze the normalized CLI configuration after mode expansion.
+
+    The policy deliberately separates required-leaf-first scheduling from the
+    breadth of a profile: the full profile may request optional evidence, but
+    it must never stop prioritising the required score leaves.
+    """
+    run_profile = getattr(args, "run_profile", "ranking-reliability")
+    if run_profile not in {"ranking-reliability", "full-phage-literature-profile"}:
+        raise ValueError(f"Unsupported run profile for execution policy: {run_profile}")
+    mode = getattr(args, "mode", "research")
+    if mode not in PIPELINE_MODES:
+        raise ValueError(f"Unsupported pipeline mode for execution policy: {mode}")
+    report_audience = getattr(args, "report_audience", "client")
+    if report_audience not in {"client", "developer"}:
+        raise ValueError(f"Unsupported report audience for execution policy: {report_audience}")
+    if getattr(args, "cached_report_only", False) and (
+        getattr(args, "force_fetch", False)
+        or getattr(args, "full_clean_rebuild", False)
+        or getattr(args, "fetch_missing_ranking_critical", False)
+    ):
+        raise ValueError("cached report-only execution cannot request fresh evidence work")
+    ranking_first = bool(getattr(args, "ranking_first", True))
+    use_rag = bool(getattr(args, "use_rag", False))
+    embedding_model_revision = str(
+        getattr(args, "embedding_model_revision", evidence_audit.EMBED_MODEL_REVISION) or ""
+    ).strip()
+    if use_rag and embedding_model_revision.lower() in {"", "unspecified"}:
+        raise ValueError(
+            "--use-rag requires an explicit --embedding-model-revision so cached vectors "
+            "remain reproducible when local model weights change"
+        )
+    return ExecutionPolicy(
+        schema_version=EXECUTION_POLICY_SCHEMA_VERSION,
+        run_profile=run_profile,
+        mode=mode,
+        report_audience=report_audience,
+        ranking_first=ranking_first,
+        required_leaf_first=True,
+        fetch_ranking_critical_only=bool(getattr(args, "fetch_ranking_critical_only", False)),
+        include_optional_separator_evidence=bool(getattr(args, "include_optional_separator_evidence", False)),
+        cached_report_only=bool(getattr(args, "cached_report_only", False)),
+        iterative_fetch_enabled=bool(getattr(args, "enable_iterative_fetch", False)),
+        use_rag=use_rag,
+        embedding_model_revision=embedding_model_revision,
+        embedding_cache_reuse_policy=(
+            "recompute_without_embedding_cache_reuse"
+            if getattr(args, "no_embedding_cache_reuse", False)
+            else "reuse_valid_keyed_vectors"
+        ),
+        full_clean_rebuild=bool(getattr(args, "full_clean_rebuild", False)),
+    )
+
+
+def execution_policy_for(args):
+    policy = getattr(args, "execution_policy", None)
+    if isinstance(policy, ExecutionPolicy):
+        return policy
+    return build_execution_policy(args)
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def sample_from_score(score_file: Path) -> str:
+    return fetch_papers.score_sample_name(score_file)
+
+
+def genomic_safety_score_from_file(score_file: Path):
+    try:
+        payload = json.loads(Path(score_file).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return compare_scores.get_score_value(payload.get("genomic_safety_score"))
+
+
+def normalize_query_text(query: str) -> str:
+    return " ".join(str(query or "").lower().split())
+
+
+def query_hash(query: str) -> str:
+    return hashlib.sha256(normalize_query_text(query).encode("utf-8")).hexdigest()
+
+
+def evidence_request_id(sample: str, request: dict) -> str:
+    if request.get("evidence_request_id"):
+        return request["evidence_request_id"]
+    payload = {
+        "sample": sample,
+        "claim_id": request.get("claim_id"),
+        "claim_type": request.get("claim_type"),
+        "needed_evidence_types": request.get("needed_evidence_types", []),
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def cheap_score_arithmetic_check(payload: dict):
+    raw = payload.get("raw_fields") or {}
+    reported = compare_scores.get_score_value(payload.get("genomic_safety_score"))
+    if reported is None:
+        return {
+            "status": "cannot_recompute",
+            "passed": False,
+            "reason": "missing_genomic_safety_score",
+            "recomputed_genomic_safety_score": None,
+        }
+    hard_fields = ["integrase", "lysogeny", "recombinase", "transposase", "amr", "virulence"]
+    if any(field not in raw for field in hard_fields):
+        return {
+            "status": "cannot_recompute",
+            "passed": False,
+            "reason": "missing_hard_safety_raw_fields",
+            "recomputed_genomic_safety_score": None,
+        }
+    recomputed, penalty_reasons = evidence_audit.recompute_genomic_safety_from_raw(raw)
+    if recomputed is None:
+        return {
+            "status": "cannot_recompute",
+            "passed": False,
+            "reason": "known_penalty_formula_unavailable",
+            "recomputed_genomic_safety_score": None,
+        }
+    passed = abs(float(reported) - float(recomputed)) <= 0.011
+    return {
+        "status": "verified" if passed else "mismatch",
+        "passed": passed,
+        "reason": "cheap_known_penalty_formula",
+        "reported_genomic_safety_score": reported,
+        "recomputed_genomic_safety_score": recomputed,
+        "penalty_reasons": penalty_reasons,
+    }
+
+
+def cheap_eligibility_audit(score_file: Path, min_genomic_safety_score=DEFAULT_MIN_GENOMIC_SAFETY_SCORE):
+    sample = sample_from_score(score_file)
+    result = {
+        "sample": sample,
+        "score_file": str(score_file),
+        "genomic_safety_score": None,
+        "threshold": min_genomic_safety_score,
+        "parseable": False,
+        "hard_safety_fields_exist": False,
+        "cheap_score_sanity_check_passed": False,
+        "exclusion_reason": None,
+        "eligible": False,
+    }
+    try:
+        payload = json.loads(Path(score_file).read_text(encoding="utf-8"))
+        result["parseable"] = True
+    except Exception as exc:
+        result["exclusion_reason"] = f"unparseable_score_json: {exc}"
+        return result
+
+    sample = payload.get("sample") or sample
+    raw = payload.get("raw_fields") or {}
+    hard_fields = ["integrase", "lysogeny", "recombinase", "transposase", "amr", "virulence"]
+    missing_hard_fields = [field for field in hard_fields if field not in raw]
+    score = compare_scores.get_score_value(payload.get("genomic_safety_score"))
+    arithmetic = cheap_score_arithmetic_check(payload)
+    result.update({
+        "sample": sample,
+        "genomic_safety_score": score,
+        "hard_safety_fields_exist": not missing_hard_fields,
+        "missing_hard_safety_fields": missing_hard_fields,
+        "score_arithmetic": arithmetic,
+        "cheap_score_sanity_check_passed": bool(arithmetic.get("passed")),
+    })
+    if score is None:
+        result["exclusion_reason"] = "missing_genomic_safety_score"
+    elif missing_hard_fields:
+        result["exclusion_reason"] = "missing_hard_safety_fields"
+    elif score < min_genomic_safety_score:
+        result["exclusion_reason"] = "below_minimum_genomic_safety_score"
+    elif arithmetic.get("status") == "mismatch":
+        result["exclusion_reason"] = "cheap_score_arithmetic_mismatch"
+    else:
+        result["eligible"] = True
+        result["exclusion_reason"] = None
+    return result
+
+
+def score_file_in_customer_scope(score_file: Path, min_genomic_safety_score=DEFAULT_MIN_GENOMIC_SAFETY_SCORE):
+    score = genomic_safety_score_from_file(score_file)
+    return score is not None and score >= min_genomic_safety_score
+
+
+def filter_score_files_for_customer_scope(score_files, min_genomic_safety_score=DEFAULT_MIN_GENOMIC_SAFETY_SCORE):
+    included = []
+    excluded = []
+    eligibility_audits = []
+
+    for score_file in score_files:
+        eligibility = cheap_eligibility_audit(score_file, min_genomic_safety_score)
+        eligibility_audits.append(eligibility)
+        if eligibility.get("eligible"):
+            included.append(score_file)
+            continue
+        excluded.append({
+            "sample": eligibility.get("sample"),
+            "score_file": str(score_file),
+            "genomic_safety_score": eligibility.get("genomic_safety_score"),
+            "threshold": min_genomic_safety_score,
+            "minimum_genomic_safety_score": min_genomic_safety_score,
+            "reason": eligibility.get("exclusion_reason"),
+            "cheap_score_sanity_check_passed": eligibility.get("cheap_score_sanity_check_passed"),
+            "hard_safety_fields_exist": eligibility.get("hard_safety_fields_exist"),
+        })
+
+    return {
+        "minimum_genomic_safety_score": min_genomic_safety_score,
+        "scope_rule": "cheap eligibility audit runs for every discovered score JSON before customer-scope exclusion",
+        "included_score_files": [str(p) for p in included],
+        "included_samples": [sample_from_score(p) for p in included],
+        "excluded": excluded,
+        "eligibility_audits": eligibility_audits,
+        "included_count": len(included),
+        "excluded_count": len(excluded),
+    }, included
+
+
+def audit_output_paths(outputs_dir: Path, sample: str):
+    safe = evidence_audit.safe_filename(sample)
+    return {
+        "backend_json": str(outputs_dir / f"{safe}_evidence_audit_backend.json"),
+        "markdown": str(outputs_dir / f"{safe}_evidence_audit.md"),
+        "short_description": str(outputs_dir / f"{safe}_short_description.txt"),
+    }
+
+
+def evidence_processing_backlog(outputs_dir: Path, targeted_fetch_phase: dict):
+    """Return exact-record work that must finish before the next query plan.
+
+    The controller used to regard a directness survivor as a reason to search
+    again even when its full text or claim judgment had not reached the audit
+    backend.  That both wastes fetch budget and permits the score linker to
+    race ahead of the scientific judgment.
+    """
+    pending = []
+    outputs_dir = Path(outputs_dir)
+    for completed in (targeted_fetch_phase or {}).get("completed") or []:
+        sample = completed.get("sample")
+        metadata_path = Path(completed.get("archive_dir") or completed.get("auto_evidence_dir") or "") / "metadata.json"
+        if not metadata_path.exists() or not sample:
+            continue
+        metadata = load_json_file(metadata_path) or {}
+        backend = load_json_file(Path(audit_output_paths(outputs_dir, sample)["backend_json"])) or {}
+        judged_titles = set()
+        for claim in backend.get("claim_audits") or []:
+            for item in (claim.get("paper_evidence_used") or []):
+                title = str(item.get("source_title") or item.get("title") or "").strip().lower()
+                route = str(item.get("llm_paper_json_route") or item.get("deterministic_paper_json_route") or item.get("paper_json_route") or "")
+                if title and route in {
+                    "supports_score_claim", "weakens_score_claim", "contradicts_score_claim",
+                    "does_not_address_score_claim", "rejected_for_this_claim",
+                }:
+                    judged_titles.add(title)
+        for record in metadata.get("records") or []:
+            screen = record.get("pre_pdf_screen") or {}
+            if not screen.get("metadata_identity_pass"):
+                continue
+            title = str(record.get("title") or "").strip().lower()
+            attempts = (
+                record.get("download_attempts") or record.get("fulltext_attempts")
+                or record.get("html_fulltext_attempts") or []
+            )
+            obtained = bool(record.get("full_text_downloaded") or record.get("local_fulltext_path") or record.get("local_pdf_path"))
+            if screen.get("selected_for_expensive_fulltext") and not (attempts or obtained):
+                pending.append({
+                    "sample": sample,
+                    "record_title": record.get("title"),
+                    "claim_id": record.get("triggered_by_claim_id"),
+                    "state": "fulltext_attempt_pending",
+                })
+            elif screen.get("directness_pass") and title and title not in judged_titles:
+                pending.append({
+                    "sample": sample,
+                    "record_title": record.get("title"),
+                    "claim_id": record.get("triggered_by_claim_id"),
+                    "state": "claim_judgment_pending",
+                })
+    return {
+        "pending": pending,
+        "clear_for_replan": not pending,
+        "policy": "process_exact_identity_records_then_fulltexts_then_passages_then_judgments_before_next_query_plan",
+    }
+
+
+def sha256_file(path: Path):
+    path = Path(path)
+    if not path.exists() or not path.is_file():
+        return None
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def hash_existing_files(paths):
+    digest = hashlib.sha256()
+    found = []
+    for path in sorted(Path(p) for p in paths if Path(p).exists()):
+        if not path.is_file():
+            continue
+        file_hash = sha256_file(path)
+        found.append({"path": str(path), "sha256": file_hash})
+        digest.update(str(path).encode("utf-8"))
+        digest.update(str(file_hash).encode("utf-8"))
+    return {
+        "combined_sha256": digest.hexdigest() if found else None,
+        "files": found,
+    }
+
+
+def manual_papers_fingerprint(base_dir: Path):
+    papers_dir = base_dir / "papers"
+    if not papers_dir.exists():
+        return {"combined_sha256": None, "files": []}
+    return hash_existing_files(
+        p for p in papers_dir.rglob("*")
+        if p.is_file() and p.suffix.lower() in {".pdf", ".txt"}
+    )
+
+
+def metadata_file_for_sample(base_dir: Path, sample: str):
+    safe = evidence_audit.safe_filename(sample)
+    candidates = [
+        base_dir / "papers_auto" / "archive" / safe / "metadata.json",
+        base_dir / "papers_auto" / "batch_runs" / safe / "metadata.json",
+        base_dir / "papers_auto" / "current" / "metadata.json",
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return candidates[0]
+
+
+def audit_settings_fingerprint(args, use_llm_judge: bool, llm_judge_model: str):
+    payload = {
+        "manifest_version": RUN_MANIFEST_VERSION,
+        "embed_model": args.embed_model,
+        "embedding_model_revision": getattr(args, "embedding_model_revision", evidence_audit.EMBED_MODEL_REVISION),
+        "embedding_batch_size": int(getattr(args, "embedding_batch_size", evidence_audit.EMBEDDING_BATCH_SIZE) or 1),
+        "top_k": args.top_k,
+        "ignore_manual_papers": args.ignore_manual_papers,
+        "use_rag": args.use_rag,
+        "use_llm_judge": use_llm_judge,
+        "llm_judge_model": llm_judge_model,
+        "judge_finalists_only": bool(getattr(args, "judge_finalists_only", True)),
+        "allow_non_finalist_llm_debug_judging": bool(getattr(args, "allow_non_finalist_llm_debug_judging", False)),
+        "llm_timeout": getattr(args, "llm_timeout", evidence_audit.LLM_JUDGE_TIMEOUT_SECONDS),
+        "llm_judge_max_candidates": getattr(args, "llm_judge_max_candidates", evidence_audit.LLM_JUDGE_MAX_CANDIDATES),
+        "llm_judge_max_candidates_by_claim_type": {
+            "safety": getattr(args, "llm_judge_max_candidates_safety", None),
+            "pipeline": getattr(args, "llm_judge_max_candidates_pipeline", None),
+            "host": getattr(args, "llm_judge_max_candidates_host", None),
+            "therapy": getattr(args, "llm_judge_max_candidates_therapy", None),
+            "ranking": getattr(args, "llm_judge_max_candidates_ranking", None),
+            "contradiction": getattr(args, "llm_judge_max_candidates_contradiction", None),
+        },
+        "verify_metadata_online": args.verify_metadata_online,
+        "evidence_policy_version": getattr(evidence_audit.evidence_policy, "POLICY_VERSION", None),
+        "audit_schema_version": getattr(evidence_audit, "AUDIT_SCHEMA_VERSION", None),
+        "claim_classifier_version": CLAIM_CLASSIFIER_VERSION,
+        "evidence_routing_version": EVIDENCE_ROUTING_VERSION,
+        "llm_judge_prompt_version": getattr(evidence_audit, "LLM_JUDGE_PROMPT_VERSION", None) if use_llm_judge else None,
+        "min_genomic_safety_score": getattr(args, "min_genomic_safety_score", DEFAULT_MIN_GENOMIC_SAFETY_SCORE),
+    }
+    raw = json.dumps(payload, sort_keys=True)
+    return {
+        "settings": payload,
+        "sha256": hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+    }
+
+
+def build_run_manifest(args, score_file: Path, sample: str, use_llm_judge: bool, llm_judge_model: str):
+    base_dir = Path(args.reports_dir).resolve().parent
+    metadata_file = metadata_file_for_sample(base_dir, sample)
+    settings = audit_settings_fingerprint(args, use_llm_judge, llm_judge_model)
+    return {
+        "manifest_version": RUN_MANIFEST_VERSION,
+        "sample": sample,
+        "score_file": str(score_file),
+        "score_sha256": sha256_file(score_file),
+        "auto_evidence_metadata_file": str(metadata_file) if metadata_file.exists() else None,
+        "auto_evidence_metadata_sha256": sha256_file(metadata_file),
+        "manual_papers": manual_papers_fingerprint(base_dir),
+        "settings": settings["settings"],
+        "settings_sha256": settings["sha256"],
+    }
+
+
+def manifest_path_for_sample(outputs_dir: Path, sample: str):
+    return outputs_dir / f"{evidence_audit.safe_filename(sample)}_run_manifest.json"
+
+
+def audit_can_skip(outputs_dir: Path, sample: str, manifest: dict):
+    manifest_path = manifest_path_for_sample(outputs_dir, sample)
+    backend_path = Path(audit_output_paths(outputs_dir, sample)["backend_json"])
+    if not manifest_path.exists() or not backend_path.exists():
+        return False
+    try:
+        previous = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    comparable = dict(previous)
+    comparable.pop("generated_at_utc", None)
+    comparable.pop("audit_outputs", None)
+    return comparable == manifest
+
+
+def write_run_manifest(outputs_dir: Path, sample: str, manifest: dict):
+    payload = {
+        **manifest,
+        "generated_at_utc": utc_now(),
+        "audit_outputs": audit_output_paths(outputs_dir, sample),
+    }
+    path = manifest_path_for_sample(outputs_dir, sample)
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def audit_backend_counters(outputs_dir: Path, sample: str):
+    path = Path(audit_output_paths(outputs_dir, sample)["backend_json"])
+    if not path.exists():
+        return {}
+    try:
+        backend = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    requests_out = backend.get("iterative_evidence_requests", {}).get("requests", [])
+    return {
+        "llm_judge": backend.get("performance_counters", {}).get("llm_judge", {}),
+        "missing_evidence_request_count": len(requests_out),
+    }
+
+
+def load_json_file(path: Path):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def audit_backend_is_current(outputs_dir: Path, sample: str, manifest: dict):
+    backend_path = Path(audit_output_paths(outputs_dir, sample)["backend_json"])
+    return backend_path.exists() and audit_can_skip(outputs_dir, sample, manifest)
+
+
+def regenerate_report_outputs_from_backend(outputs_dir: Path, sample: str):
+    backend_path = Path(audit_output_paths(outputs_dir, sample)["backend_json"])
+    if not backend_path.exists():
+        return {"regenerated": False, "reason": "backend_missing"}
+    try:
+        backend = json.loads(backend_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {"regenerated": False, "reason": f"backend_unreadable: {exc}"}
+    if backend.get("audit_mode") == "plan_only":
+        return {"regenerated": False, "reason": "plan_only_backend_has_no_final_report"}
+    required_fields = {"phage_id", "claim_audits", "classification", "evidence_validation", "human_readable"}
+    missing = sorted(field for field in required_fields if field not in backend)
+    if missing:
+        return {
+            "regenerated": False,
+            "reason": "backend_missing_markdown_fields",
+            "missing_fields": missing,
+        }
+
+    try:
+        evidence_validation = backend.get("evidence_validation") or {}
+        signature = evidence_validation.get("candidate_evidence_signature")
+        refs = evidence_validation.get("evidence_references") or []
+        score_audit = backend.get("score_audit") or {}
+        if not signature:
+            signature = evidence_audit.build_candidate_evidence_signature(
+                backend.get("phage_id") or sample,
+                refs,
+                score_audit,
+            )
+            evidence_validation["candidate_evidence_signature"] = signature
+            backend["evidence_validation"] = evidence_validation
+        description = evidence_audit.generate_short_description(
+            sample=backend.get("phage_id") or sample,
+            score_json=backend.get("genomic_prediction") or {},
+            validation_profile=evidence_validation.get("validation_profile") or {},
+            classification=backend.get("classification") or {},
+            warnings=backend.get("internal_consistency_warnings") or [],
+            refs=refs,
+            score_audit=score_audit,
+            candidate_evidence_signature=signature,
+        )
+        backend.setdefault("human_readable", {})["text_description"] = description
+        backend_path.write_text(json.dumps(backend, indent=2, ensure_ascii=False), encoding="utf-8")
+    except Exception as exc:
+        return {
+            "regenerated": False,
+            "reason": f"description_regeneration_failed: {exc}",
+        }
+
+    outputs = audit_output_paths(outputs_dir, sample)
+    md_path = Path(outputs["markdown"])
+    txt_path = Path(outputs["short_description"])
+    try:
+        evidence_audit.write_markdown_report(md_path, backend)
+    except Exception as exc:
+        return {
+            "regenerated": False,
+            "reason": f"markdown_renderer_failed: {exc}",
+        }
+    description = backend.get("human_readable", {}).get("text_description")
+    if description is not None:
+        txt_path.write_text(str(description), encoding="utf-8")
+    return {
+        "regenerated": True,
+        "markdown": str(md_path),
+        "short_description": str(txt_path),
+    }
+
+
+def _request_identity(sample: str, request: dict):
+    if request.get("evidence_request_id"):
+        return ("evidence_request_id", request.get("evidence_request_id"))
+    return (
+        "claim",
+        sample,
+        request.get("claim_id"),
+        request.get("claim_type"),
+        tuple(request.get("needed_evidence_types", []) or []),
+    )
+
+
+def audit_request_consistency(outputs_dir: Path, sample: str):
+    safe = evidence_audit.safe_filename(sample)
+    plan_backend = load_json_file(outputs_dir / f"{safe}_plan_only_audit_backend.json") or {}
+    full_backend = load_json_file(Path(audit_output_paths(outputs_dir, sample)["backend_json"])) or {}
+    plan_requests = (
+        plan_backend.get("iterative_evidence_requests", {}).get("requests", [])
+        if isinstance(plan_backend, dict)
+        else []
+    )
+    full_requests = (
+        full_backend.get("iterative_evidence_requests", {}).get("requests", [])
+        if isinstance(full_backend, dict)
+        else []
+    )
+    full_keys = {_request_identity(sample, request) for request in full_requests}
+    removed = []
+    for request in plan_requests:
+        if _request_identity(sample, request) in full_keys:
+            continue
+        removed.append({
+            "claim_id": request.get("claim_id"),
+            "evidence_request_id": request.get("evidence_request_id"),
+            "claim_type": request.get("claim_type"),
+            "priority": request.get("priority"),
+            "reason": (
+                "removed_after_full_source_audit; plan_only is conservative and full audit "
+                "can resolve, downgrade, or de-duplicate provisional evidence requests"
+            ),
+        })
+    return {
+        "plan_only_request_count": len(plan_requests),
+        "full_audit_request_count": len(full_requests),
+        "requests_removed_after_full_audit": removed,
+    }
+
+
+def request_path_for_sample(outputs_dir: Path, sample: str):
+    return outputs_dir / f"{evidence_audit.safe_filename(sample)}_missing_evidence_requests.json"
+
+
+def targeted_query_plan_path(outputs_dir: Path, sample: str):
+    return outputs_dir / f"{evidence_audit.safe_filename(sample)}_targeted_fetch_plan.json"
+
+
+def load_missing_evidence_requests(outputs_dir: Path, sample: str):
+    path = request_path_for_sample(outputs_dir, sample)
+    if not path.exists():
+        return path, {"sample": sample, "requests": []}
+    try:
+        return path, json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return path, {"sample": sample, "requests": [], "load_error": str(exc)}
+
+
+def _contains_any_text(values, terms):
+    haystack = " ".join(str(value or "") for value in values).lower()
+    return any(term in haystack for term in terms)
+
+
+def classify_request_gap_type(request: dict):
+    claim_type = request.get("claim_type")
+    needed = request.get("needed_evidence_types", []) or []
+    reason = request.get("reason", "")
+    claim_id = request.get("claim_id", "")
+    text_values = [claim_type, reason, claim_id, " ".join(map(str, needed))]
+
+    manual_terms = {
+        "manual review",
+        "hypothetical protein",
+        "hypothetical proteins",
+        "borderline",
+    }
+    pipeline_metadata_terms = {
+        "amr database",
+        "database name",
+        "database names",
+        "database version",
+        "database versions",
+        "search threshold",
+        "search thresholds",
+        "annotation provenance",
+        "annotation tool",
+        "annotation tool versions",
+        "pipeline provenance",
+    }
+    non_fetchable_metadata_terms = {
+        "metadata json",
+        "metadata.json",
+        "host metadata json",
+        "annotation provenance",
+    }
+
+    if request.get("request_type"):
+        return request["request_type"]
+    if _contains_any_text(text_values, manual_terms):
+        return "manual_review_gap"
+    if (
+        claim_type in {"genome_quality", "lifestyle_safety", "amr_virulence", "annotation_completeness", "core_phage_biology"}
+        or _contains_any_text(text_values, pipeline_metadata_terms)
+    ):
+        return "pipeline_provenance_gap"
+    if _contains_any_text(text_values, non_fetchable_metadata_terms):
+        return "non_fetchable_metadata_gap"
+    if (
+        claim_type in {"host_evidence", "therapeutic_interpretation", "ranking_claim"}
+        and request.get("priority") == "high"
+        and request.get("suggested_queries")
+    ):
+        return "fetchable_literature_gap"
+    return "non_fetchable_metadata_gap"
+
+
+def required_route_for_request(request: dict) -> str:
+    claim_type = request.get("claim_type")
+    request_type = request.get("request_type") or classify_request_gap_type(request)
+    if request_type == "manual_review_gap":
+        return "manual_review"
+    # Required score leaves execute both evidence channels.  This request is
+    # the literature action; build_evidence_need_plan independently emits the
+    # authoritative database action using the same leaf identity.
+    if request.get("database_evidence_required") and request.get("required_leaf_execution"):
+        return "external_literature_route"
+    if claim_type in {"host_evidence"}:
+        return "external_experimental_route"
+    if claim_type in {"therapeutic_interpretation"}:
+        return "external_experimental_route"
+    if claim_type in {"ranking_claim"}:
+        return "external_literature_route"
+    if claim_type in {"amr_virulence", "amr_virulence_absence", "transduction_safety", "transduction_safety_absence"}:
+        return "external_database_route"
+    if claim_type in {"lifestyle_safety", "temperate_lifestyle_risk", "temperate_lifestyle_risk_absence"}:
+        return "external_literature_route"
+    if request_type == "pipeline_provenance_gap":
+        return "internal_provenance_route"
+    return "external_literature_route"
+
+
+EXECUTOR_REGISTRY = {
+    "external_literature_route": {
+        "executor": "pubmed_europe_pmc_literature_fetcher",
+        "available": True,
+        "execution_kind": "literature",
+    },
+    "external_database_route": {
+        "executor": "authoritative_genome_database_executor",
+        "available": True,
+        "execution_kind": "database",
+    },
+    "external_experimental_route": {
+        "executor": "non_executable_experimental_requirement",
+        "available": False,
+        "execution_kind": "experimental",
+    },
+    "internal_provenance_route": {
+        "executor": "local_provenance_reader",
+        "available": False,
+        "execution_kind": "provenance",
+    },
+    "manual_review_route": {
+        "executor": "manual_review_queue",
+        "available": False,
+        "execution_kind": "manual_review",
+    },
+}
+
+
+def executor_for_route(route_type: str) -> dict:
+    return dict(EXECUTOR_REGISTRY.get(route_type) or {
+        "executor": "unregistered_route",
+        "available": False,
+        "execution_kind": "blocked",
+    })
+
+
+def blocked_route_reason(route_type: str) -> str:
+    return {
+        "external_database_route": "authoritative_database_lookup_required",
+        "external_experimental_route": "experimental_evidence_required",
+        "internal_provenance_route": "blocked_missing_provenance_executor",
+        "manual_review_route": "manual_review_required",
+    }.get(route_type, "blocked_missing_route_executor")
+
+
+def planner_stop_reason_for_request(request: dict) -> str | None:
+    if request.get("fetch_allowed"):
+        return None
+    request_type = request.get("request_type") or classify_request_gap_type(request)
+    if request_type == "pipeline_provenance_gap":
+        return "requires_structured_provenance_not_literature"
+    if request_type == "manual_review_gap":
+        return "manual_review_required"
+    if request_type == "non_fetchable_metadata_gap":
+        return "non_ranking_or_metadata_gap_not_fetchable"
+    return f"{request_type}_not_fetchable"
+
+
+def arg_or_default(args, name: str, default):
+    value = getattr(args, name, None)
+    return default if value is None else value
+
+
+OPTIONAL_SEPARATOR_CLAIM_TYPES = {"host_evidence", "therapeutic_interpretation"}
+SCORE_CRITICAL_CLAIM_TYPES = {
+    "amr_virulence",
+    "amr_virulence_absence",
+    "temperate_lifestyle_risk",
+    "temperate_lifestyle_risk_absence",
+    "lifestyle_safety",
+    "transduction_safety",
+    "transduction_safety_absence",
+    "hard_safety",
+    "genome_quality",
+    "annotation_completeness",
+    "score_reliability",
+    "score_provenance",
+}
+
+
+def precision_literature_mode_enabled(args) -> bool:
+    return bool(
+        getattr(args, "attempt_literature_90_for_targetable_claims", False)
+        or getattr(args, "precision_profile", "standard") == "literature-90"
+    )
+
+
+def configure_effective_literature_iteration(args):
+    effective_literature_90 = bool(
+        precision_literature_mode_enabled(args)
+        or getattr(args, "fetch_missing_ranking_critical", False)
+    )
+    args.effective_precision_profile = (
+        "literature-90"
+        if effective_literature_90 else
+        getattr(args, "requested_precision_profile", getattr(args, "precision_profile", "standard"))
+    )
+    if not effective_literature_90:
+        args.iterative_fetch_disabled_reason = None
+        return
+    if getattr(args, "disable_iterative_fetch", False):
+        args.enable_iterative_fetch = False
+        args.iterative = False
+        args.iterative_fetch_disabled_reason = "explicitly_disabled_by_cli"
+        return
+    args.enable_iterative_fetch = True
+    args.iterative_fetch_disabled_reason = None
+    # The registered score-search ladder contains eight materially distinct
+    # strategies.  A 0.90 run must be able to execute all eight before it can
+    # describe direct evidence as exhausted; two/four iteration defaults made
+    # that target mechanically unreachable.
+    args.base_max_targeted_iterations = max(3, int(getattr(args, "max_targeted_iterations", 2) or 2))
+    args.adaptive_max_targeted_iterations = max(8, args.base_max_targeted_iterations)
+    args.adaptive_extension_enabled = True
+    args.base_max_records_per_iteration = 8
+    args.adaptive_max_records_per_iteration = 20
+    args.base_max_fulltexts_per_claim = 4
+    args.adaptive_max_fulltexts_per_claim = 20
+    args.base_max_live_llm_per_claim = 3
+    args.adaptive_max_live_llm_per_claim = 12
+    # These are controller guards, not confidence inputs.  They ensure a
+    # requested 0.90 validation attempt has enough capacity to execute the
+    # registered strategies, retrieve decisive full text, and replan rather
+    # than calling a small per-leaf cap scientific exhaustion.
+    args.max_total_improvement_seconds = max(
+        1800, int(getattr(args, "max_total_improvement_seconds", 180) or 180)
+    )
+    args.max_backend_queries_total = max(
+        600, int(getattr(args, "max_backend_queries_total", 0) or 0)
+    )
+    args.max_llm_query_replans_per_claim = max(
+        3, int(getattr(args, "max_llm_query_replans_per_claim", 1) or 1)
+    )
+    if getattr(args, "max_fetch_iterations_per_claim", None) is None:
+        args.max_fetch_iterations_per_claim = 3
+    if getattr(args, "max_queries_per_iteration", None) is None:
+        args.max_queries_per_iteration = 2
+    if getattr(args, "max_records_per_iteration", None) is None:
+        args.max_records_per_iteration = 8
+    if getattr(args, "max_fulltexts_per_claim", None) is None:
+        args.max_fulltexts_per_claim = 4
+    if getattr(args, "max_live_llm_per_claim", None) is None:
+        args.max_live_llm_per_claim = 3
+
+
+def independent_sequence_screen_configuration(args):
+    """Return the explicit native AMRFinderPlus screen contract for a run."""
+    return {
+        "amrfinder_executable": getattr(args, "amrfinder_executable", None),
+        "amrfinder_database": getattr(args, "amrfinder_database", None),
+        "timeout_seconds": getattr(args, "independent_screen_timeout", 300),
+    }
+
+
+def request_has_direct_separator_intent(request: dict) -> bool:
+    if request.get("direct_separator_target") or request.get("pairwise_separator_target"):
+        return True
+    text = " ".join(
+        str(request.get(field) or "")
+        for field in (
+            "claim_id",
+            "claim",
+            "claim_type",
+            "evidence_type",
+            "request_type",
+            "reason",
+            "why_needed",
+            "why_ranking_critical",
+        )
+    ).lower()
+    return any(token in text for token in ("direct separator", "pairwise separator", "exact order", "soft-tie", "soft tie"))
+
+
+def optional_separator_gap_for_request(request: dict) -> bool:
+    claim_type = request.get("claim_type")
+    return claim_type in OPTIONAL_SEPARATOR_CLAIM_TYPES and not request_has_direct_separator_intent(request)
+
+
+def request_is_score_critical(request: dict) -> bool:
+    claim_type = str(request.get("claim_type") or "").lower()
+    leaf_claim_id = str(request.get("leaf_claim_id") or "").upper()
+    claim_id = str(request.get("claim_id") or "").upper()
+    return bool(
+        request.get("score_critical")
+        or claim_type in SCORE_CRITICAL_CLAIM_TYPES
+        or any(token in leaf_claim_id or token in claim_id for token in (
+            "AMR_VIRULENCE", "LYSOGENY_MARKERS", "TRANSDUCTION_SAFETY",
+        ))
+    )
+
+
+def request_budget_priority(request: dict) -> int:
+    """Lower values are protected first when a global budget is tight."""
+    if request_is_score_critical(request):
+        return 0
+    if request.get("ranking_critical") and not request.get("optional_separator"):
+        return 1
+    if request.get("optional_separator"):
+        return 2
+    return 3
+
+
+def apply_runtime_fetch_policy(args, request: dict) -> dict:
+    request = dict(request)
+    optional_gap = optional_separator_gap_for_request(request)
+    explicit_user_requested = bool(
+        getattr(args, "include_optional_separator_evidence", False)
+        or precision_literature_mode_enabled(args)
+        or request.get("explicit_user_requested")
+    )
+    request["optional_separator_gap"] = optional_gap
+    request["explicit_user_requested"] = explicit_user_requested
+    request.setdefault("fetched", False)
+    request.setdefault("why_fetched", None)
+    if optional_gap and not explicit_user_requested:
+        request["fetch_allowed"] = False
+        request["targetable_by_literature"] = False
+        request["fetch_exclusion_reason"] = "optional_separator_gap_requires_include_optional_separator_evidence"
+        request["stop_reason"] = "optional_separator_gap_not_targeted"
+        request["why_not_fetched"] = "optional_separator_gap_not_targeted"
+    return request
+
+
+def add_speed_budget_to_request(args, request: dict) -> dict:
+    request = dict(request)
+    request = apply_runtime_fetch_policy(args, request)
+    claim_type = request.get("claim_type")
+    request_type = request.get("request_type") or classify_request_gap_type(request)
+    score_critical = request_is_score_critical(request)
+    ranking_critical = bool(
+        request.get("ranking_critical", request.get("priority") == "high")
+        or score_critical
+    )
+    targetable_by_literature = bool(request.get("fetch_allowed"))
+    targetable_by_structured_provenance = request_type == "pipeline_provenance_gap"
+    product_interpretation_relevant = claim_type in {
+        "host_evidence",
+        "therapeutic_interpretation",
+        "ranking_claim",
+        "lifestyle_safety",
+        "amr_virulence",
+    }
+    could_change_ranking = ranking_critical and (score_critical or claim_type in {
+        "ranking_claim",
+        "host_evidence",
+        "therapeutic_interpretation",
+        "lifestyle_safety",
+        "amr_virulence",
+        "transduction_safety",
+    })
+    max_queries = int(arg_or_default(args, "max_queries_per_pair", arg_or_default(args, "max_queries_per_claim", 2)) or 0) if claim_type == "ranking_claim" else int(arg_or_default(args, "max_queries_per_claim", 2) or 0)
+    max_records = int(arg_or_default(args, "max_records_per_pair", arg_or_default(args, "max_records_per_claim", arg_or_default(args, "max_sources_per_claim", 5))) or 0) if claim_type == "ranking_claim" else int(arg_or_default(args, "max_records_per_claim", arg_or_default(args, "max_sources_per_claim", 5)) or 0)
+    max_seconds = int(arg_or_default(args, "max_seconds_per_pair", arg_or_default(args, "max_seconds_per_claim", 30)) or 0) if claim_type == "ranking_claim" else int(arg_or_default(args, "max_seconds_per_claim", 30) or 0)
+    max_llm = int(arg_or_default(args, "max_llm_judgments_per_pair", arg_or_default(args, "max_llm_judgments_per_claim", arg_or_default(args, "max_llm_calls_per_claim", 1))) or 0) if claim_type == "ranking_claim" else int(arg_or_default(args, "max_llm_judgments_per_claim", arg_or_default(args, "max_llm_calls_per_claim", 1)) or 0)
+    expected_gain = (
+        float(getattr(args, "min_expected_confidence_gain", 0.05) or 0.0)
+        if targetable_by_literature and could_change_ranking
+        else 0.0
+    )
+    request.update({
+        "score_critical": score_critical,
+        "budget_priority": request_budget_priority({**request, "ranking_critical": ranking_critical, "score_critical": score_critical, "optional_separator": optional_separator_gap_for_request(request)}),
+        "ranking_critical": ranking_critical,
+        "optional_separator": optional_separator_gap_for_request(request),
+        "product_interpretation_relevant": product_interpretation_relevant,
+        "literature_targetable": targetable_by_literature,
+        "structured_provenance_required": targetable_by_structured_provenance,
+        "target_confidence": float(getattr(args, "literature_target_confidence", getattr(args, "customer_grade_target_confidence", 0.90)) or 0.90),
+        "could_change_ranking": could_change_ranking,
+        "required_evidence_route": required_route_for_request(request),
+        "targetable_by_literature": targetable_by_literature,
+        "targetable_by_structured_provenance": targetable_by_structured_provenance,
+        "expected_confidence_gain": round(expected_gain, 3),
+        "max_queries": max_queries,
+        "max_records": max_records,
+        "max_seconds": max_seconds,
+        "max_llm_judgments": max_llm,
+        "stop_reason": request.get("stop_reason") or planner_stop_reason_for_request(request),
+    })
+    if not targetable_by_literature:
+        request.setdefault("why_not_fetched", request["stop_reason"])
+    if max_llm <= 0 or not bool(getattr(args, "judge_finalists_only", True)):
+        request.setdefault(
+            "why_not_judged",
+            "llm_budget_zero" if max_llm <= 0 else "judge_finalists_only_disabled",
+        )
+    return request
+
+
+def canonical_evidence_domain_for_request(request: dict) -> str:
+    claim_type = str(request.get("claim_type") or "").lower()
+    claim_text = " ".join(
+        str(request.get(key) or "").lower()
+        for key in ("claim_id", "leaf_claim_id", "primary_leaf_claim_id", "required_domain")
+    )
+    if claim_type in {"amr_virulence", "amr_virulence_absence"} or "amr_virulence" in claim_text:
+        return "amr_virulence"
+    if claim_type in {
+        "lifestyle_safety", "temperate_lifestyle_risk", "temperate_lifestyle_risk_absence",
+    } or "lysogeny" in claim_text or "temperate_lifestyle" in claim_text:
+        return "lysogeny_lifestyle"
+    if claim_type in {"transduction_safety", "transduction_safety_absence"} or "transduction" in claim_text:
+        return "transduction_safety"
+    if claim_type == "host_evidence":
+        return "host_range"
+    if claim_type == "therapeutic_interpretation":
+        return "therapeutic_efficacy"
+    if claim_type == "ranking_claim":
+        return "ranking_separator"
+    return "genomic_score"
+
+
+def database_query_for_request(request: dict) -> str:
+    """Describe a database action without presenting it as a literature query."""
+    candidate = str(request.get("candidate_id") or "unknown_candidate").strip()
+    domain = str(request.get("evidence_domain") or "genomic_score").strip()
+    return f"{candidate} authoritative genome annotation lookup for {domain}"
+
+
+def database_request_for_execution(request: dict, iteration: int, run_id=None) -> dict:
+    """Materialize one bounded NCBI action for an external-database leaf."""
+    request = {
+        **request,
+        "query_iteration": int(iteration or 1),
+        "query_source": "authoritative_database_executor",
+        "suggested_queries": [{
+            "query": database_query_for_request(request),
+            "europe_pmc_query": database_query_for_request(request),
+            "pubmed_query": database_query_for_request(request),
+            "action_type": "authoritative_database_lookup",
+            "proposal_source": "deterministic",
+        }],
+    }
+    return canonicalize_request_query_slots(request, int(iteration or 1), run_id=run_id)
+
+
+def annotate_request_fetchability(sample: str, request: dict):
+    request = dict(request)
+    request["evidence_request_id"] = evidence_request_id(sample, request)
+    evidence_domain = canonical_evidence_domain_for_request(request)
+    request["evidence_domain"] = evidence_domain
+    request["required_section_domain"] = evidence_domain
+    source_contract = compare_scores.leaf_source_contract(
+        request.get("leaf_claim_id") or request.get("claim_id"),
+        request.get("claim_type"),
+    )
+    request.update({
+        "leaf_registry_key": source_contract.get("leaf_registry_key"),
+        "required_evidence_source_types": source_contract.get("required_evidence_source_types") or [],
+        "source_types_attempted": list(request.get("source_types_attempted") or []),
+        "resolving_source_obtained": bool(request.get("resolving_source_obtained")),
+        "target_reachable_under_current_plan": request.get("target_reachable_under_current_plan", True),
+        "confidence_ceiling_under_current_evidence": request.get("confidence_ceiling_under_current_evidence"),
+        "next_required_source_type": request.get("next_required_source_type") or (source_contract.get("required_evidence_source_types") or [None])[0],
+    })
+    request_type = classify_request_gap_type(request)
+    request["request_type"] = request_type
+    required_route = required_route_for_request(request)
+    executor = executor_for_route(required_route)
+    request["required_evidence_route"] = required_route
+    request["executor_name"] = executor["executor"]
+    request["executor_available"] = bool(executor["available"])
+    request["execution_kind"] = executor["execution_kind"]
+    request["fetch_allowed"] = bool(
+        request_type == "fetchable_literature_gap"
+        and required_route == "external_literature_route"
+        and executor["available"]
+    )
+    if not request["fetch_allowed"]:
+        request.setdefault(
+            "fetch_exclusion_reason",
+            blocked_route_reason(required_route)
+            if required_route != "external_literature_route"
+            else f"{request_type}_is_not_a_literature_fetch_gap",
+        )
+        request.setdefault("stop_reason", request["fetch_exclusion_reason"])
+    return request
+
+
+def policy_fetchable_requests(request_payload: dict):
+    requests = []
+    for request in request_payload.get("requests", []) or []:
+        if request.get("status", "open") not in {"open", "persistent_missing"}:
+            continue
+        request = annotate_request_fetchability(request_payload.get("sample"), request)
+        if request.get("request_type") != "fetchable_literature_gap":
+            continue
+        if request.get("fetch_allowed") is not True:
+            continue
+        if request.get("priority") != "high":
+            continue
+        if not request.get("suggested_queries"):
+            continue
+        requests.append(request)
+    return requests
+
+
+def request_type_counts(requests):
+    counts = {
+        "fetchable_literature_gap": 0,
+        "pipeline_provenance_gap": 0,
+        "manual_review_gap": 0,
+        "non_fetchable_metadata_gap": 0,
+    }
+    for request in requests or []:
+        rtype = request.get("request_type") or classify_request_gap_type(request)
+        counts[rtype] = counts.get(rtype, 0) + 1
+    return counts
+
+
+def fetch_attempt_manifest_path(outputs_dir: Path):
+    return outputs_dir / "fetch_attempt_manifest.json"
+
+
+def load_fetch_attempt_manifest(outputs_dir: Path):
+    path = fetch_attempt_manifest_path(outputs_dir)
+    if not path.exists():
+        return {
+            "manifest_version": FETCH_ATTEMPT_MANIFEST_VERSION,
+            "generated_at_utc": utc_now(),
+            "attempts": [],
+        }
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload.setdefault("attempts", [])
+        return payload
+    except Exception:
+        return {
+            "manifest_version": FETCH_ATTEMPT_MANIFEST_VERSION,
+            "generated_at_utc": utc_now(),
+            "attempts": [],
+            "load_error": f"Could not parse {path}",
+        }
+
+
+def write_fetch_attempt_manifest(outputs_dir: Path, manifest: dict):
+    manifest = dict(manifest)
+    manifest["manifest_version"] = FETCH_ATTEMPT_MANIFEST_VERSION
+    manifest["generated_at_utc"] = utc_now()
+    path = fetch_attempt_manifest_path(outputs_dir)
+    path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def recent_cacheable_fetch_attempt(attempt: dict, retry_after_days: int):
+    if attempt.get("status") not in (FETCH_CACHE_SUCCESS_STATUSES | FETCH_CACHE_TERMINAL_STATUSES):
+        return False
+    timestamp = attempt.get("timestamp")
+    if not timestamp:
+        return False
+    try:
+        attempted_at = datetime.fromisoformat(str(timestamp).replace("Z", "+00:00"))
+    except Exception:
+        return False
+    age_days = (datetime.now(timezone.utc) - attempted_at).total_seconds() / 86400
+    return age_days < int(attempt.get("retry_after_days") or retry_after_days)
+
+
+def should_skip_fetch_query(
+    manifest: dict,
+    sample: str,
+    claim_id: str,
+    evidence_request_id: str,
+    qhash: str,
+    source: str,
+    retry_after_days: int,
+):
+    for attempt in manifest.get("attempts", []) or []:
+        if attempt.get("sample") != sample:
+            continue
+        if attempt.get("claim_id") != claim_id:
+            continue
+        if evidence_request_id and attempt.get("evidence_request_id") != evidence_request_id:
+            continue
+        if attempt.get("query_hash") != qhash:
+            continue
+        if attempt.get("source") not in {source, "all_sources"}:
+            continue
+        if recent_cacheable_fetch_attempt(attempt, retry_after_days):
+            return True, attempt
+    return False, None
+
+
+def filter_request_queries_by_attempt_manifest(args, outputs_dir: Path, sample: str, requests):
+    manifest = load_fetch_attempt_manifest(outputs_dir)
+    retry_after_days = int(getattr(args, "fetch_retry_after_days", DEFAULT_FETCH_RETRY_AFTER_DAYS) or DEFAULT_FETCH_RETRY_AFTER_DAYS)
+    def parse_timestamp(value):
+        if not value:
+            return None
+        try:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            return None
+
+    current_run_started_at = parse_timestamp(getattr(args, "current_run_started_at_utc", None))
+
+    def current_run_duplicate(attempts, query_text):
+        for attempt in attempts:
+            if not attempt.get("executed", True):
+                continue
+            attempted_at = parse_timestamp(attempt.get("timestamp"))
+            if current_run_started_at and (attempted_at is None or attempted_at < current_run_started_at):
+                continue
+            if query_utils.semantic_query_duplicate(attempt.get("normalized_query") or attempt.get("query"), query_text):
+                return attempt
+        return None
+
+    filtered = []
+    skipped = []
+    for request in requests:
+        kept_queries = []
+        for query_index, query in enumerate(request.get("suggested_queries", []) or [], start=1):
+            if isinstance(query, dict):
+                epmc_query = str(query.get("europe_pmc_query") or query.get("query") or "").strip()
+                pubmed_query = str(query.get("pubmed_query") or epmc_query).strip()
+            else:
+                epmc_query = str(query or "").strip()
+                pubmed_query = epmc_query
+            epmc_hash = query_hash(epmc_query)
+            pubmed_hash = query_hash(pubmed_query)
+            current_attempts = [
+                attempt for attempt in manifest.get("attempts", []) or []
+                if attempt.get("sample") == sample
+                and attempt.get("claim_id") == request.get("claim_id")
+                and (
+                    not request.get("evidence_request_id")
+                    or attempt.get("evidence_request_id") == request.get("evidence_request_id")
+                )
+            ]
+            current_epmc_attempt = current_run_duplicate(
+                [attempt for attempt in current_attempts if attempt.get("source") in {"Europe PMC", "all_sources"}],
+                epmc_query,
+            )
+            current_pubmed_attempt = current_run_duplicate(
+                [attempt for attempt in current_attempts if attempt.get("source") in {"PubMed", "all_sources"}],
+                pubmed_query,
+            )
+            skip_epmc, epmc_attempt = should_skip_fetch_query(
+                manifest,
+                sample,
+                request.get("claim_id"),
+                request.get("evidence_request_id"),
+                epmc_hash,
+                "Europe PMC",
+                retry_after_days,
+            )
+            skip_pubmed, pubmed_attempt = should_skip_fetch_query(
+                manifest,
+                sample,
+                request.get("claim_id"),
+                request.get("evidence_request_id"),
+                pubmed_hash,
+                "PubMed",
+                retry_after_days,
+            )
+            if getattr(args, "force_fetch", False):
+                # Full-clean/fresh mode ignores prior-run retry windows, but
+                # still rejects exact or semantic duplicates from this run.
+                skip_epmc = False
+                skip_pubmed = False
+                epmc_attempt = None
+                pubmed_attempt = None
+            if (current_epmc_attempt or skip_epmc) and (current_pubmed_attempt or skip_pubmed):
+                skipped.append({
+                    "sample": sample,
+                    "claim_id": request.get("claim_id"),
+                    "leaf_claim_id": request.get("leaf_claim_id") or request.get("claim_id"),
+                    "evidence_request_id": request.get("evidence_request_id"),
+                    "normalized_query": normalize_query_text(epmc_query),
+                    "query_hash": epmc_hash,
+                    "logical_query_id": query_utils.logical_query_id({
+                        "triggered_by_claim_id": request.get("claim_id"),
+                        "evidence_request_id": request.get("evidence_request_id"),
+                        "query_iteration": request.get("query_iteration", 1),
+                        "europe_pmc_query": epmc_query,
+                        "pubmed_query": pubmed_query,
+                    }),
+                    "query_text": epmc_query,
+                    "slot_position": query_index,
+                    "slot_id": canonical_query_slot_id(
+                        request,
+                        int(request.get("query_iteration") or 1),
+                        query_index,
+                        epmc_query,
+                    ),
+                    "reason": (
+                        "duplicate_current_run_query"
+                        if current_epmc_attempt or current_pubmed_attempt else
+                        "recent_successful_fetch_attempt"
+                        if (epmc_attempt or pubmed_attempt or {}).get("status") in FETCH_CACHE_SUCCESS_STATUSES
+                        else "recent_nonproductive_fetch_attempt"
+                    ),
+                    "previous_attempts": [current_epmc_attempt or epmc_attempt, current_pubmed_attempt or pubmed_attempt],
+                })
+                continue
+            kept_queries.append(query)
+        if kept_queries:
+            updated = dict(request)
+            updated["suggested_queries"] = kept_queries
+            filtered.append(updated)
+    return filtered, skipped
+
+
+def canonical_query_slot_id(request: dict, iteration: int, position: int, query: str) -> str:
+    """Identify one planned logical query without relying on mutable list order."""
+    claim_id = str(request.get("claim_id") or "unscoped_claim")
+    route = str(request.get("required_evidence_route") or request.get("route_name") or "literature")
+    normalized_hash = hashlib.sha256(
+        query_utils.normalize_query_text(query).encode("utf-8")
+    ).hexdigest()[:12]
+    return f"{claim_id}::{route}::iteration-{int(iteration or 1)}::position-{int(position or 1)}::{normalized_hash}"
+
+
+def canonical_leaf_claim_id(request: dict, query: str = "") -> str | None:
+    """Keep score evidence split by externally testable leaf, including transduction risk."""
+    explicit = request.get("leaf_claim_id")
+    if explicit:
+        return explicit
+    claim_id = str(request.get("claim_id") or "")
+    sample = claim_id.split(" ", 1)[0].split("_", 1)[0] or "unscoped_claim"
+    if "TRANSDUCTION_SAFETY" in claim_id.upper():
+        return f"{sample}_TRANSDUCTION_SAFETY"
+    if "AMR_VIRULENCE" in claim_id.upper():
+        return f"{sample}_AMR_VIRULENCE"
+    if "LYSOGENY_MARKERS" in claim_id.upper() or "lifestyle" in claim_id.lower() or "temperate" in claim_id.lower():
+        return f"{sample}_LYSOGENY_MARKERS"
+    return claim_id or None
+
+
+def ensure_independent_score_leaf_requests(sample: str, score_payload: dict, requests: list[dict]):
+    """Materialize every score leaf before route filtering or budget trimming.
+
+    A compound safety request is never allowed to stand in for AMR, lysogeny,
+    or transduction.  Each leaf gets its own literature-search request, while
+    the planner schedules the authoritative database action independently.
+    This keeps the two evidence channels visible and prevents a database-only
+    AMR/transduction request from being mistaken for literature coverage.
+    """
+    if not isinstance((score_payload or {}).get("safety_gate"), dict):
+        return list(requests or [])
+    result = list(requests or [])
+    specs = (
+        ("AMR_VIRULENCE", "amr_virulence", [
+            f'"bacteriophage {sample}" complete genome',
+            f'"bacteriophage {sample}" (antibiotic resistance OR virulence OR toxin)',
+        ]),
+        ("LYSOGENY_MARKERS", "temperate_lifestyle_risk", [
+            f'"bacteriophage {sample}" lytic lifecycle',
+            f'"bacteriophage {sample}" (lysogeny OR integrase OR prophage)',
+        ]),
+        ("TRANSDUCTION_SAFETY", "transduction_safety", [
+            f'"bacteriophage {sample}" DNA packaging',
+            f'"bacteriophage {sample}" (generalized transduction OR lateral gene transfer)',
+        ]),
+    )
+    for suffix, claim_type, suggested_queries in specs:
+        leaf_claim_id = f"{sample}_{suffix}"
+        existing = next(
+            (
+                request for request in result
+                if str(request.get("leaf_claim_id") or request.get("claim_id") or "").upper() == leaf_claim_id.upper()
+            ),
+            None,
+        )
+        if existing is not None:
+            # Audit-generated request files from older runs marked AMR and
+            # transduction as database-only.  Promote the *same leaf* to the
+            # literature channel here; build_evidence_need_plan below still
+            # schedules its independent database action.
+            existing.update({
+                "claim_id": existing.get("claim_id") or leaf_claim_id,
+                "leaf_claim_id": leaf_claim_id,
+                "claim_type": claim_type,
+                "request_type": "fetchable_literature_gap",
+                "priority": "high",
+                "ranking_critical": True,
+                "score_critical": True,
+                "status": existing.get("status") or "open",
+                "suggested_queries": suggested_queries,
+                "reason": "required_independent_score_leaf_literature_and_database_execution_contract",
+                "required_leaf_execution": True,
+                "database_evidence_required": True,
+            })
+            continue
+        result.append({
+            "claim_id": leaf_claim_id,
+            "leaf_claim_id": leaf_claim_id,
+            "claim_type": claim_type,
+            "request_type": "fetchable_literature_gap",
+            "priority": "high",
+            "ranking_critical": True,
+            "score_critical": True,
+            "status": "open",
+            "suggested_queries": suggested_queries,
+            "reason": "required_independent_score_leaf_literature_and_database_execution_contract",
+            "required_leaf_execution": True,
+            "database_evidence_required": True,
+        })
+    return result
+
+
+def canonical_candidate_id(request: dict) -> str:
+    """Return the candidate namespace used for query-wide deduplication."""
+    explicit = request.get("candidate_id") or request.get("sample")
+    if explicit:
+        return str(explicit)
+    claim_id = str(request.get("claim_id") or "unscoped_candidate")
+    return claim_id.split(" ", 1)[0].split("_", 1)[0] or "unscoped_candidate"
+
+
+def canonical_action_type(query: dict) -> str:
+    """Use an explicit retrieval action, never words embedded in a query."""
+    if not isinstance(query, dict):
+        return "keyword_literature_search"
+    action = query.get("action_type") or query.get("retrieval_action")
+    return action if action in EVIDENCE_ACTION_TYPES else "keyword_literature_search"
+
+
+def canonical_action_trace(query: dict, query_text: str) -> list[dict]:
+    """Materialize one executor/result trace for every planned retrieval action."""
+    requested = query.get("action_sequence") if isinstance(query, dict) else None
+    actions = []
+    if isinstance(requested, list):
+        for item in requested:
+            action = item.get("action_type") if isinstance(item, dict) else item
+            if action in EVIDENCE_ACTION_TYPES and action not in actions:
+                actions.append(action)
+    if not actions:
+        actions = [canonical_action_type(query)]
+    traces = []
+    for position, action in enumerate(actions, start=1):
+        action_id = "evidence-action-" + hashlib.sha256(
+            f"{query.get('slot_id') or ''}|{query_text}|{position}|{action}".encode("utf-8")
+        ).hexdigest()[:20]
+        traces.append({
+            "action_id": action_id,
+            "action_type": action,
+            "executor": EVIDENCE_ACTION_EXECUTORS[action],
+            "result_status": query.get("action_result_status") or "planned",
+            "result_record_ids": list(query.get("action_result_record_ids") or []),
+            "query_or_identifier": query_text,
+        })
+    return traces
+
+
+def canonical_strategy_class(query: dict, request: dict) -> str:
+    """Classify search method, never biological claim ownership."""
+    explicit = query.get("strategy_class") if isinstance(query, dict) else None
+    if explicit:
+        normalized_explicit = str(explicit).strip().lower()
+        if normalized_explicit in {
+            "local_provenance_plus_exact_database_or_literature",
+            "metadata_or_structured_provenance",
+        } or "provenance" in normalized_explicit:
+            return "deterministic_refinement" if any(
+                query.get(field) for field in ("refinement_reason", "query_diff_reason", "refinement_trigger")
+            ) else "deterministic_base_search"
+    if explicit:
+        return str(explicit)
+    proposal_source = str((query or {}).get("proposal_source") or "").lower()
+    if proposal_source in {"live_llm", "live_llm_query_replanner"}:
+        return "live_llm_replanner"
+    if proposal_source in {"cached_llm", "cached_llm_query_replanner"}:
+        return "cached_llm_replanner"
+    if proposal_source in {"deterministic", "deterministic_query_refinement"}:
+        return "deterministic_refinement"
+    if isinstance(query, dict) and (
+        query.get("refinement_reason")
+        or query.get("query_diff_reason")
+        or query.get("refinement_trigger")
+    ):
+        return "deterministic_refinement"
+    return str(request.get("strategy_class") or "deterministic_base_search")
+
+
+def canonical_query_metadata(query: dict, request: dict, query_text: str) -> dict:
+    pubmed_query = str(query.get("pubmed_query") or query_text).strip()
+    normalized_payload = json.dumps(
+        {
+            "europe_pmc": query_utils.normalize_query_text(query_text),
+            "pubmed": query_utils.normalize_query_text(pubmed_query),
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    leaf_claim_id = canonical_leaf_claim_id(request, query_text) or request.get("claim_id")
+    required_domain = canonical_evidence_domain_for_request(request)
+    action_trace = canonical_action_trace(query, query_text)
+    source_contract = compare_scores.leaf_source_contract(leaf_claim_id, request.get("claim_type"))
+    for action in action_trace:
+        action["source_type"] = compare_scores.source_type_for_action(
+            action.get("action_type"), source_contract.get("leaf_registry_key")
+        )
+    attempted_source_types = sorted({
+        source_type for source_type in (
+            list(query.get("source_types_attempted") or [])
+            + [action.get("source_type") for action in action_trace]
+        )
+        if source_type in compare_scores.CANONICAL_LEAF_SOURCE_TYPES
+    })
+    return {
+        "candidate_id": canonical_candidate_id(request),
+        "primary_leaf_claim_id": leaf_claim_id,
+        "required_domain": required_domain,
+        "evidence_domain": required_domain,
+        "leaf_registry_key": source_contract.get("leaf_registry_key"),
+        "required_evidence_source_types": source_contract.get("required_evidence_source_types") or [],
+        "source_types_attempted": attempted_source_types,
+        "resolving_source_obtained": bool(query.get("resolving_source_obtained")),
+        "target_reachable_under_current_plan": query.get("target_reachable_under_current_plan", True),
+        "confidence_ceiling_under_current_evidence": query.get("confidence_ceiling_under_current_evidence"),
+        "next_required_source_type": query.get("next_required_source_type") or (source_contract.get("required_evidence_source_types") or [None])[0],
+        "required_route": request.get("required_evidence_route") or required_route_for_request(request),
+        "strategy_class": canonical_strategy_class(query, request),
+        "action_type": action_trace[0]["action_type"],
+        "action_id": action_trace[0]["action_id"],
+        "action_executor": action_trace[0]["executor"],
+        "action_result_trace": action_trace,
+        "proposal_source": query.get("proposal_source") or "deterministic",
+        "live_call_id": query.get("live_call_id"),
+        "failure_analysis": query.get("failure_analysis"),
+        "strategy_change": query.get("strategy_change") or query.get("refinement_reason"),
+        "accepted_query_or_action_id": query.get("accepted_query_or_action_id") or action_trace[0]["action_id"],
+        "normalized_query_hash": hashlib.sha256(normalized_payload.encode("utf-8")).hexdigest(),
+        "target_leaf_claim_ids": list(dict.fromkeys(
+            [leaf_claim_id]
+        )),
+    }
+
+
+def build_canonical_query_record(
+    query: dict,
+    request: dict,
+    *,
+    iteration: int | None = None,
+    position: int | None = None,
+    state: str = "generated",
+    backend_requests=None,
+    action_result_trace=None,
+    run_id=None,
+    scope="current_run",
+):
+    """Create the one canonical query record before it enters a fetch plan."""
+    query = dict(query or {})
+    request = dict(request or {})
+    query_text = str(
+        query.get("europe_pmc_query") or query.get("query")
+        or query.get("logical_query_text") or query.get("pubmed_query") or ""
+    ).strip()
+    metadata = canonical_query_metadata(query, request, query_text)
+    query_iteration = int(query.get("query_iteration") or iteration or request.get("query_iteration") or 1)
+    slot_position = int(query.get("slot_position") or position or 1)
+    slot_id = query.get("slot_id") or canonical_query_slot_id(
+        request, query_iteration, slot_position, query_text
+    )
+    record = query_utils.build_canonical_query_record(
+        {
+            **query,
+            **metadata,
+            "claim_id": query.get("claim_id") or request.get("claim_id"),
+            "slot_id": slot_id,
+            "logical_query_text": query_text,
+            "backend_requests": list(backend_requests or query.get("backend_requests") or []),
+            "run_id": run_id or query.get("run_id") or request.get("run_id"),
+            "scope": scope,
+        },
+        slot_id=slot_id,
+        candidate_id=metadata.get("candidate_id"),
+        primary_leaf_claim_id=metadata.get("primary_leaf_claim_id"),
+        leaf_registry_key=metadata.get("leaf_registry_key"),
+        source_types_attempted=metadata.get("source_types_attempted") or [],
+        action_type=metadata.get("action_type"),
+        proposal_source=metadata.get("proposal_source"),
+        normalized_query=query_utils.normalize_query_text(query_text),
+        normalized_query_hash=metadata.get("normalized_query_hash"),
+        logical_query_id=query.get("logical_query_id"),
+        iteration=query_iteration,
+        state=state,
+        backend_request_ids=[
+            item.get("backend_request_id") or item.get("backend_call_id")
+            for item in (backend_requests or query.get("backend_requests") or [])
+            if item.get("backend_request_id") or item.get("backend_call_id")
+        ],
+        action_result_trace=action_result_trace if action_result_trace is not None else metadata.get("action_result_trace") or [],
+        run_id=run_id or query.get("run_id") or request.get("run_id"),
+        scope=scope,
+    )
+    record.update({
+        "slot_position": slot_position,
+        "claim_id": query.get("claim_id") or request.get("claim_id"),
+        "leaf_claim_id": metadata.get("primary_leaf_claim_id"),
+        "evidence_request_id": query.get("evidence_request_id") or request.get("evidence_request_id"),
+        "query_iteration": query_iteration,
+        "slot_state": state,
+        "route": request.get("required_evidence_route") or request.get("route_name") or "literature",
+        "required_route": metadata.get("required_route"),
+        "backend_requests": list(backend_requests or query.get("backend_requests") or []),
+    })
+    return record
+
+
+def canonicalize_request_query_slots(request: dict, iteration: int, run_id=None) -> dict:
+    """Materialize slot metadata before the fetcher serializes or executes a plan."""
+    normalized_queries = []
+    for position, raw_query in enumerate(request.get("suggested_queries") or [], start=1):
+        query = dict(raw_query) if isinstance(raw_query, dict) else {
+            "europe_pmc_query": str(raw_query or "").strip(),
+            "pubmed_query": str(raw_query or "").strip(),
+        }
+        query_text = str(query.get("europe_pmc_query") or query.get("query") or "").strip()
+        if not query_text:
+            continue
+        query_iteration = int(request.get("query_iteration") or iteration or 1)
+        metadata = canonical_query_metadata(query, request, query_text)
+        canonical = build_canonical_query_record(
+            query,
+            request,
+            iteration=query_iteration,
+            position=position,
+            state="generated",
+            run_id=run_id or request.get("run_id"),
+            scope="current_run",
+        )
+        query.update({
+            "label": query.get("label") or f"canonical-{query_iteration}-{position}",
+            "slot_id": query.get("slot_id") or canonical_query_slot_id(request, query_iteration, position, query_text),
+            "claim_id": query.get("claim_id") or request.get("claim_id"),
+            "claim_type": request.get("claim_type") or query.get("claim_type"),
+            "evidence_domain": query.get("evidence_domain") or request.get("evidence_domain"),
+            "required_section_domain": metadata["required_domain"],
+            "leaf_claim_id": metadata["primary_leaf_claim_id"],
+            **metadata,
+            "slot_position": position,
+            "slot_state": "generated",
+            "slot_source": query.get("slot_source") or request.get("query_source") or "deterministic",
+            "budget_source": query.get("budget_source") or request.get("budget_source") or "base",
+            "extension_reason": query.get("extension_reason") or request.get("extension_reason"),
+            "query_iteration": query_iteration,
+            "run_id": run_id or request.get("run_id"),
+            "scope": "current_run",
+            **canonical,
+        })
+        query = query_utils.with_logical_query_id({
+            **query,
+            "triggered_by_claim_id": query.get("claim_id"),
+            "evidence_request_id": request.get("evidence_request_id"),
+            "query_iteration": query_iteration,
+        })
+        normalized_queries.append(query)
+    return {**request, "suggested_queries": normalized_queries}
+
+
+def canonicalize_planner_query_slot(slot: dict, run_id=None) -> dict:
+    """Complete the canonical contract after planner projections or merges.
+
+    Planner accounting intentionally stores a smaller slot projection than the
+    fetch request.  Re-materialize the execution metadata here so that a
+    current-run slot cannot become an unverifiable record merely because it
+    passed through that projection.
+    """
+    slot = dict(slot or {})
+    state = query_utils.canonical_query_state(slot, default="generated")
+    query_text = str(slot.get("query_text") or slot.get("normalized_query") or "").strip()
+    strategy = str(slot.get("strategy_class") or "").lower()
+    proposal_source = slot.get("proposal_source")
+    if not proposal_source:
+        proposal_source = (
+            "live_llm_query_replanner" if "live_llm" in strategy else
+            "cached_llm_query_replanner" if "cached_llm" in strategy else
+            "deterministic"
+        )
+    request = {
+        "claim_id": slot.get("claim_id"),
+        "leaf_claim_id": slot.get("leaf_claim_id") or slot.get("claim_id"),
+        "candidate_id": slot.get("candidate_id"),
+        "claim_type": slot.get("claim_type"),
+        "evidence_domain": slot.get("required_domain") or slot.get("evidence_domain"),
+        "required_evidence_route": slot.get("required_route") or slot.get("route") or "literature",
+    }
+    query = {
+        "slot_id": slot.get("slot_id"),
+        "europe_pmc_query": query_text,
+        "pubmed_query": query_text,
+        "action_type": slot.get("action_type"),
+        "proposal_source": proposal_source,
+        "action_result_status": (
+            "skipped" if state == "skipped" else
+            "executed" if state == "executed" else
+            "planned"
+        ),
+        "source_types_attempted": list(slot.get("source_types_attempted") or []),
+        "action_result_trace": list(slot.get("action_result_trace") or []),
+        "strategy_class": slot.get("strategy_class"),
+    }
+    metadata = canonical_query_metadata(query, request, query_text)
+    action_trace = list(slot.get("action_result_trace") or metadata.get("action_result_trace") or [])
+    canonical = query_utils.build_canonical_query_record(
+        {
+            **slot,
+            **metadata,
+            "slot_id": slot.get("slot_id"),
+            "logical_query_id": slot.get("logical_query_id"),
+            "candidate_id": slot.get("candidate_id") or metadata.get("candidate_id"),
+            "primary_leaf_claim_id": slot.get("primary_leaf_claim_id") or metadata.get("primary_leaf_claim_id"),
+            "leaf_registry_key": slot.get("leaf_registry_key") or metadata.get("leaf_registry_key"),
+            "action_type": slot.get("action_type") or metadata.get("action_type"),
+            "proposal_source": proposal_source,
+            "source_types_attempted": list(slot.get("source_types_attempted") or metadata.get("source_types_attempted") or []),
+            "normalized_query": slot.get("normalized_query") or query_text,
+            "normalized_query_hash": slot.get("normalized_query_hash") or metadata.get("normalized_query_hash"),
+            "iteration": int(slot.get("iteration") or slot.get("query_iteration") or 1),
+            "state": state,
+            "run_id": run_id or slot.get("run_id"),
+            "scope": slot.get("scope") or "current_run",
+            "backend_request_ids": list(slot.get("backend_request_ids") or []),
+            "action_result_trace": action_trace,
+        }
+    )
+    slot.update(canonical)
+    slot.update({
+        "state": state,
+        "slot_state": state,
+        "run_id": canonical.get("run_id"),
+        "scope": canonical.get("scope"),
+        "proposal_source": canonical.get("proposal_source"),
+        "action_result_trace": canonical.get("action_result_trace") or [],
+        "backend_request_ids": canonical.get("backend_request_ids") or [],
+        "route": slot.get("route") or request["required_evidence_route"],
+        "required_route": slot.get("required_route") or request["required_evidence_route"],
+        "normalized_query": canonical.get("normalized_query") or query_text,
+        "normalized_query_hash": canonical.get("normalized_query_hash"),
+        "backend_requests": list(slot.get("backend_requests") or []),
+    })
+    return slot
+
+
+def planned_query_pairs_for_requests(requests, max_queries_per_claim: int, run_id=None):
+    query_pairs = []
+    for request in requests or []:
+        for idx, query in enumerate((request.get("suggested_queries") or [])[:max_queries_per_claim], start=1):
+            if isinstance(query, dict):
+                epmc_query = str(query.get("europe_pmc_query") or query.get("query") or "").strip()
+                pubmed_query = str(query.get("pubmed_query") or epmc_query).strip()
+            else:
+                epmc_query = str(query or "").strip()
+                pubmed_query = epmc_query
+            if not epmc_query:
+                continue
+            iteration = int(request.get("query_iteration") or 1)
+            slot_id = query.get("slot_id") or canonical_query_slot_id(request, iteration, idx, epmc_query)
+            metadata = canonical_query_metadata(query if isinstance(query, dict) else {}, request, epmc_query)
+            query_pair = {
+                "label": f"{request.get('claim_id')} #{idx}",
+                "slot_id": slot_id,
+                "route": request.get("required_evidence_route") or request.get("route_name") or "literature",
+                "normalized_query": query_utils.normalize_query_text(epmc_query),
+                "slot_position": idx,
+                "slot_state": "generated",
+                "slot_source": request.get("query_source") or "deterministic",
+                "slot_stop_reason": None,
+                "budget_source": request.get("budget_source") or "base",
+                "extension_reason": request.get("extension_reason"),
+                "europe_pmc_query": epmc_query,
+                "pubmed_query": pubmed_query,
+                "evidence_request_id": request.get("evidence_request_id"),
+                "triggered_by_claim_id": request.get("claim_id"),
+                "leaf_claim_id": canonical_leaf_claim_id(request, epmc_query) or request.get("claim_id"),
+                **metadata,
+                "claim_type": request.get("claim_type"),
+                "evidence_domain": request.get("evidence_domain"),
+                "required_section_domain": request.get("required_section_domain"),
+                "query_iteration": iteration,
+                "backend_requests": [],
+                "run_id": run_id or request.get("run_id"),
+                "scope": "current_run",
+            }
+            query_pair.update(build_canonical_query_record(
+                query_pair,
+                request,
+                iteration=iteration,
+                position=idx,
+                state="generated",
+                run_id=run_id or request.get("run_id"),
+                scope="current_run",
+            ))
+            query_pairs.append(query_pair)
+    return [query_utils.with_logical_query_id(query) for query in query_pairs]
+
+
+def trim_requests_to_query_pair_budget(requests, query_pair_budget: int | None):
+    if query_pair_budget is None:
+        return list(requests or []), None
+    remaining = max(0, int(query_pair_budget))
+    trimmed = []
+    dropped = 0
+    dropped_slots = []
+    for request in requests or []:
+        queries = list(request.get("suggested_queries") or [])
+        if remaining <= 0:
+            dropped_queries = queries
+        else:
+            kept = queries[:remaining]
+            remaining -= len(kept)
+            dropped_queries = queries[len(kept):]
+            if kept:
+                trimmed.append({**request, "suggested_queries": kept})
+        dropped_start = len(queries) - len(dropped_queries) + 1
+        for position, query in enumerate(dropped_queries, start=dropped_start):
+            query_text = query.get("europe_pmc_query") or query.get("query") if isinstance(query, dict) else str(query or "")
+            dropped_slots.append({
+                "slot_id": canonical_query_slot_id(
+                    request,
+                    int(request.get("query_iteration") or 1),
+                    position,
+                    query_text,
+                ),
+                "claim_id": request.get("claim_id"),
+                "leaf_claim_id": request.get("leaf_claim_id") or request.get("claim_id"),
+                "evidence_request_id": request.get("evidence_request_id"),
+                "iteration": int(request.get("query_iteration") or 1),
+                "position": position,
+                "state": "skipped",
+                "budget_source": request.get("budget_source") or "adaptive_extension",
+                "extension_reason": request.get("extension_reason"),
+                "logical_query_id": None,
+                "query_text": query_text,
+                "normalized_query": normalize_query_text(query_text),
+                "route": request.get("required_evidence_route") or request.get("route_name") or "literature",
+                "backend_requests": [],
+                "source": "global_budget",
+                "stop_reason": "hard_global_budget_exhausted",
+                "reason": "hard_global_budget_exhausted",
+            })
+        dropped += len(dropped_queries)
+    return trimmed, {
+        "query_pair_budget": query_pair_budget,
+        "query_pairs_remaining": remaining,
+        "query_pairs_dropped_by_total_cap": dropped,
+        "dropped_query_slots": dropped_slots,
+    }
+
+
+def write_targeted_query_plan(outputs_dir: Path, sample: str, requests, iteration=1):
+    path = targeted_query_plan_path(outputs_dir, sample)
+    payload = {
+        "sample": sample,
+        "plan_version": EVIDENCE_NEED_PLAN_VERSION,
+        "iteration": int(iteration or 1),
+        "requests": requests,
+    }
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def score_identity_terms(score_payload: dict, sample: str):
+    wanted_keys = {
+        "alias", "aliases", "validated_alias", "validated_aliases",
+        "accession", "accessions", "genome_accession", "phage_accession",
+    }
+    terms = []
+
+    def visit(value, parent_key=None):
+        if isinstance(value, dict):
+            for key, child in value.items():
+                visit(child, str(key).lower())
+        elif isinstance(value, list):
+            for child in value:
+                visit(child, parent_key)
+        elif parent_key in wanted_keys and isinstance(value, (str, int)):
+            term = str(value).strip()
+            if term and term not in terms:
+                terms.append(term)
+
+    visit(score_payload)
+    # Resolve the named candidate before searching.  These terms are for
+    # candidate-level external science only; they are not evidence that the
+    # DELFI input genome equals the canonical reference accession.
+    reference = reference_identity.canonical_reference_identity(sample, [sample, *terms])
+    if reference:
+        for term in [reference.get("canonical_name"), reference.get("accession"), *(reference.get("aliases") or [])]:
+            term = str(term or "").strip()
+            if term and term not in terms:
+                terms.append(term)
+    if sample and sample not in terms:
+        terms.append(sample)
+    return terms
+
+
+def canonical_refinement_reason(reason):
+    reason = str(reason or "").lower()
+    if reason in {"routing_bug", "routing_invariant_failure", "domain_match_contradiction"}:
+        return "routing_invariant_failure"
+    if reason in {"wrong_domain", "domain_mismatch"}:
+        return "wrong_domain"
+    if reason in {"wrong_identity", "family_background", "identity_not_exact"}:
+        return "identity_not_exact"
+    if reason in {"tool_component", "tool_component_only"}:
+        return "tool_component_only"
+    if reason in {"no_directness", "context_only", "filtered_not_direct"}:
+        return "context_only"
+    return reason or "filtered_before_candidate_stage"
+
+
+def request_domain_query_terms(request):
+    claim_type = request.get("claim_type")
+    leaf_claim_id = str(request.get("leaf_claim_id") or request.get("claim_id") or "").upper()
+    if claim_type in {"transduction_safety", "transduction_safety_absence"} or "TRANSDUCTION_SAFETY" in leaf_claim_id:
+        return "generalized transduction lateral gene transfer transduction safety"
+    if claim_type in {"amr_virulence", "amr_virulence_absence"} or "AMR_VIRULENCE" in leaf_claim_id:
+        return "complete genome antibiotic resistance virulence toxin"
+    if claim_type in {"lifestyle_safety", "temperate_lifestyle_risk", "temperate_lifestyle_risk_absence"} or "LYSOGENY_MARKERS" in leaf_claim_id:
+        return "strictly lytic temperate lysogeny integrase prophage"
+    if claim_type in {"score_reliability", "score_provenance", "lifestyle_safety", "amr_virulence"}:
+        return "lytic temperate lysogeny integrase transduction toxin virulence antibiotic resistance"
+    if claim_type == "host_evidence":
+        return "host range EOP assay"
+    if claim_type == "therapeutic_interpretation":
+        return "killing biofilm phage therapy assay"
+    if claim_type == "lifestyle_safety":
+        return "lytic lifestyle lysogeny integrase"
+    if claim_type == "ranking_claim":
+        return "host range EOP killing direct separator"
+    return "direct experimental evidence"
+
+
+def score_claim_literature_focus(request):
+    """Return two independently useful terms for an exact-phage score audit.
+
+    These deliberately avoid turning all material-claim keywords into a
+    single implicit AND query.  Such queries had near-zero recall (for
+    example, a paper about a genome annotation need not contain every one of
+    "resistance", "virulence", and "toxin").  Directness is established by
+    the downstream evidence-to-claim judgment, not by an impossible query.
+    """
+    claim_type = str(request.get("claim_type") or "").lower()
+    leaf_claim_id = str(request.get("leaf_claim_id") or request.get("claim_id") or "").upper()
+    if claim_type in {"amr_virulence", "amr_virulence_absence"} or "AMR_VIRULENCE" in leaf_claim_id:
+        return ("genome annotation", "antibiotic resistance OR virulence OR toxin")
+    if claim_type in {"lifestyle_safety", "temperate_lifestyle_risk", "temperate_lifestyle_risk_absence"} or "LYSOGENY_MARKERS" in leaf_claim_id:
+        return ("lytic lifecycle", "lysogeny OR integrase OR prophage")
+    if claim_type in {"transduction_safety", "transduction_safety_absence"} or "TRANSDUCTION_SAFETY" in leaf_claim_id:
+        return ("DNA packaging", "generalized transduction OR lateral gene transfer")
+    return ("genome characterization", request_domain_query_terms(request))
+
+
+def query_term_set(query):
+    return {
+        token for token in re.findall(r"[a-z0-9]+", normalize_query_text(query))
+        if len(token) > 1
+    }
+
+
+def refinement_trigger_for_outcome(outcome):
+    rejection_counts = outcome.get("rejection_reason_counts") or {}
+    identity_survivors = int(outcome.get("records_after_identity_filter") or 0)
+    directness_survivors = int(outcome.get("records_after_directness_filter") or 0)
+    records_found = int(outcome.get("records_found") or 0)
+    if outcome.get("evidence_link_count") == 0 and outcome.get("more_fetching_can_help") is not False:
+        return "zero_usable_evidence_links"
+    duplicate_or_tool = int(rejection_counts.get("duplicate") or 0) + int(
+        rejection_counts.get("tool_component_only") or 0
+    )
+    duplicate_rate = duplicate_or_tool / records_found if records_found else 0.0
+    if duplicate_rate >= 0.70:
+        return "duplicate_rate_ge_70_percent"
+    if outcome.get("poor_recall_warning") is True:
+        return "poor_recall_warning"
+    before = outcome.get("confidence_before")
+    after = outcome.get("confidence_after")
+    if (
+        before is not None
+        and after is not None
+        and abs(float(before) - float(after)) <= 1e-9
+        and outcome.get("more_fetching_can_help") is True
+    ):
+        return "confidence_unchanged_more_literature_can_help"
+    if identity_survivors == 0:
+        return "zero_identity_survivors"
+    if records_found > 0 and duplicate_or_tool >= records_found:
+        return "only_duplicate_or_tool_component_results"
+    if int(outcome.get("records_after_domain_filter") or 0) == 0:
+        return "zero_domain_survivors"
+    if directness_survivors == 0:
+        return "zero_directness_survivors"
+    return None
+
+
+def llm_query_replanner_prompt(request, sample, outcome, deterministic_queries, max_queries):
+    return (
+        "You replan a bounded bacteriophage literature search after poor recall. Return JSON only with "
+        "keys refined_query_variants (array of strings) and reason. Generate at most "
+        f"{max_queries} materially different variants. Improve candidate identity and claim-domain recall; "
+        "do not judge evidence, assign confidence, or make biological claims.\n\n"
+        f"Candidate: {sample}\nClaim: {request.get('claim_id')} ({request.get('claim_type')})\n"
+        f"Prior queries: {json.dumps(request.get('suggested_queries') or [], ensure_ascii=False)}\n"
+        f"Observed outcome: {json.dumps(outcome, ensure_ascii=False)}\n"
+        f"Deterministic fallback variants: {json.dumps(deterministic_queries, ensure_ascii=False)}"
+    )
+
+
+def call_llm_query_replanner(args, request, sample, outcome, deterministic_queries, max_queries):
+    model = QWEN8_JUDGE_MODEL if getattr(args, "use_qwen8_judge", False) else getattr(
+        args, "llm_judge_model", evidence_audit.LLM_JUDGE_MODEL
+    )
+    prompt = llm_query_replanner_prompt(request, sample, outcome, deterministic_queries, max_queries)
+    cache_key = hashlib.sha256(json.dumps({"model": model, "prompt": prompt}, sort_keys=True).encode("utf-8")).hexdigest()
+    cache_dir = Path(args.outputs_dir) / "llm_query_replanner_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_path = cache_dir / f"{cache_key}.json"
+    if cache_path.exists() and not getattr(args, "refresh_llm_judge_cache", False):
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            variants = [str(item).strip() for item in cached.get("refined_query_variants") or [] if str(item).strip()]
+            if variants:
+                return {
+                    "refined_query_variants": variants[:max_queries],
+                    "reason": cached.get("reason") or "cached bounded query replan",
+                    "model": model,
+                    "cache_hit": True,
+                    "live_call_attempted": False,
+                    "live_call_id": None,
+                    "status": "ok",
+                }
+        except (OSError, json.JSONDecodeError):
+            pass
+    try:
+        response = evidence_audit.requests.post(
+            f"{evidence_audit.OLLAMA_URL}/api/generate",
+            json={
+                "model": model,
+                "prompt": prompt,
+                "stream": False,
+                "format": "json",
+                "options": {"temperature": 0},
+            },
+            timeout=float(getattr(args, "llm_timeout", evidence_audit.LLM_JUDGE_TIMEOUT_SECONDS)),
+        )
+        response.raise_for_status()
+        data = evidence_audit.extract_json_object(response.json().get("response", ""))
+        variants = [str(item).strip() for item in data.get("refined_query_variants") or [] if str(item).strip()]
+        if not variants:
+            raise ValueError("LLM query replanner returned no query variants")
+        result = {
+            "refined_query_variants": variants[:max_queries],
+            "reason": str(data.get("reason") or "bounded LLM query replan")[:1000],
+        }
+        cache_path.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+        return {
+            **result,
+            "model": model,
+            "cache_hit": False,
+            "live_call_attempted": True,
+            "live_call_id": f"llm-query-replan:{cache_key[:20]}",
+            "status": "ok",
+        }
+    except Exception as exc:
+        return {
+            "refined_query_variants": deterministic_queries[:max_queries],
+            "reason": f"LLM query replanner unavailable; deterministic refinement preserved: {exc}",
+            "model": model,
+            "cache_hit": False,
+            "live_call_attempted": True,
+            "live_call_id": f"llm-query-replan:{cache_key[:20]}",
+            "status": "error",
+        }
+
+
+def refinement_action_plan(reason: str, position: int) -> tuple[str, list[dict]]:
+    """Map a refinement strategy to typed retrieval actions, not query keywords."""
+    if reason == "score_claim_low_yield_switch_to_exact_title_fulltext_citation_and_alias_strategy":
+        if position == 1:
+            actions = [
+                "exact_identifier_or_title_lookup",
+                "fulltext_retrieval",
+                "backward_citation_chain",
+                "forward_citation_chain",
+            ]
+        else:
+            actions = [
+                "alias_accession_resolution",
+                "authoritative_database_lookup",
+                "fulltext_retrieval",
+            ]
+        return actions[0], [{"action_type": action} for action in actions]
+    if reason == "score_claim_switch_to_genome_characterization_paper_strategy":
+        actions = ["keyword_literature_search", "fulltext_retrieval"]
+        return actions[0], [{"action_type": action} for action in actions]
+    if reason == "score_claim_switch_to_historical_name_and_genome_paper_strategy":
+        actions = ["alias_accession_resolution", "keyword_literature_search", "fulltext_retrieval"]
+        return actions[0], [{"action_type": action} for action in actions]
+    if reason == "score_claim_switch_to_negative_evidence_and_contradiction_strategy":
+        actions = ["keyword_literature_search", "fulltext_retrieval"]
+        return actions[0], [{"action_type": action} for action in actions]
+    if reason == "score_claim_switch_to_isolation_host_and_primary_characterization_strategy":
+        actions = ["keyword_literature_search", "fulltext_retrieval"]
+        return actions[0], [{"action_type": action} for action in actions]
+    if reason == "score_claim_final_cross_source_literature_strategy":
+        actions = ["keyword_literature_search", "backward_citation_chain", "forward_citation_chain"]
+        return actions[0], [{"action_type": action} for action in actions]
+    if "citation" in reason:
+        return "backward_citation_chain", [{"action_type": "backward_citation_chain"}, {"action_type": "forward_citation_chain"}]
+    if "database" in reason or "accession" in reason:
+        return "authoritative_database_lookup", [{"action_type": "authoritative_database_lookup"}]
+    return "keyword_literature_search", [{"action_type": "keyword_literature_search"}]
+
+
+def refined_queries_for_request(request, sample, score_payload, outcome, iteration, max_queries, args=None):
+    max_queries = max(1, int(max_queries or 2))
+    identity_terms = score_identity_terms(score_payload, sample)
+    # Prefer the natural-phage form used by the literature indexes.  The
+    # canonical taxonomy/accession remains in the filter appended by the
+    # fetcher, together with all safe aliases.
+    exact_term = next(
+        (
+            term for term in identity_terms
+            if str(term).lower().startswith(("bacteriophage ", "phage "))
+        ),
+        identity_terms[0] if identity_terms else sample,
+    )
+    domain_terms = request_domain_query_terms(request)
+    score_focus_a, score_focus_b = score_claim_literature_focus(request)
+    rejection_counts = outcome.get("rejection_reason_counts") or {}
+    records_found = int(outcome.get("records_found") or 0)
+    refinement_trigger = refinement_trigger_for_outcome(outcome)
+    if rejection_counts.get("routing_invariant_failure"):
+        return [], "routing_invariant_failure_fix_router_before_refetch"
+    score_claim = request_is_score_critical(request)
+    if score_claim and refinement_trigger in {
+        "duplicate_rate_ge_70_percent", "poor_recall_warning", "zero_identity_survivors",
+        "zero_directness_survivors", "zero_domain_survivors", "zero_usable_evidence_links",
+    }:
+        # Required score leaves use an explicit finite strategy ladder.  A
+        # zero-yield search is a cue to change method, never a scientific
+        # conclusion.  The queries are intentionally distinct by iteration
+        # so the attempt manifest can reject accidental repetitions and show
+        # exactly which strategy justified each adaptive extension.
+        score_strategy_ladder = {
+            1: (
+                "score_claim_low_yield_switch_to_exact_phage_genome_and_domain_strategy",
+                [
+                    f'"{exact_term}" complete genome',
+                    f'"{exact_term}" ({score_focus_b})',
+                ],
+            ),
+            2: (
+                "score_claim_switch_to_exact_phage_annotation_and_lifecycle_strategy",
+                [
+                    f'"{exact_term}" genome sequence annotation',
+                    f'"{exact_term}" {score_focus_a}',
+                ],
+            ),
+            3: (
+                "score_claim_switch_to_genome_characterization_paper_strategy",
+                [
+                    f'"{exact_term}" genome characterization',
+                    f'"{exact_term}" ({score_focus_b})',
+                ],
+            ),
+            4: (
+                "score_claim_switch_to_historical_name_and_genome_paper_strategy",
+                [
+                    f'"{exact_term}" natural isolate characterization',
+                    f'"{exact_term}" {score_focus_a}',
+                ],
+            ),
+            5: (
+                "score_claim_switch_to_citation_chain_strategy",
+                [
+                    f'"{exact_term}" primary characterization',
+                    f'"{exact_term}" genome study',
+                ],
+            ),
+            6: (
+                "score_claim_switch_to_negative_evidence_and_contradiction_strategy",
+                [
+                    f'"{exact_term}" ({score_focus_b})',
+                    f'"{exact_term}" contradiction',
+                ],
+            ),
+            7: (
+                "score_claim_switch_to_isolation_host_and_primary_characterization_strategy",
+                [
+                    f'"{exact_term}" isolation host',
+                    f'"{exact_term}" morphology genome',
+                ],
+            ),
+            8: (
+                "score_claim_final_cross_source_literature_strategy",
+                [
+                    f'"{exact_term}" review',
+                    f'"{exact_term}" genome',
+                ],
+            ),
+        }
+        reason, queries = score_strategy_ladder.get(
+            min(max(1, int(iteration or 1)), 8),
+            score_strategy_ladder[8],
+        )
+    elif int(iteration or 1) >= 3 and request.get("claim_type") == "therapeutic_interpretation":
+        reason = "adaptive_extension_switch_to_in_vivo_and_biofilm_assay_strategy"
+        queries = [
+            f'"{exact_term}" biofilm eradication assay',
+            f'"{exact_term}" in vivo infection therapeutic efficacy',
+        ]
+    elif int(iteration or 1) >= 3 and request.get("claim_type") == "host_evidence":
+        reason = "adaptive_extension_switch_to_receptor_and_susceptibility_panel_strategy"
+        queries = [
+            f'"{exact_term}" receptor adsorption efficiency of plating',
+            f'"{exact_term}" susceptible host strain panel',
+        ]
+    elif records_found == 0:
+        reason = "zero_records_broaden_exact_name_once"
+        queries = [
+            f"{sample} {domain_terms}",
+            f'"{sample}" {domain_terms.split()[0]}',
+        ]
+    elif rejection_counts.get("wrong_domain"):
+        reason = "wrong_domain_tighten_domain_terms"
+        queries = [f'"{exact_term}" {domain_terms} direct assay']
+    elif rejection_counts.get("identity_not_exact"):
+        reason = "identity_not_exact_add_accession_alias_exact_phrase"
+        queries = [f'"{term}" {domain_terms}' for term in identity_terms[:2]]
+    elif rejection_counts.get("tool_component_only"):
+        reason = "tool_component_only_exclude_component_terms"
+        queries = [f'"{exact_term}" {domain_terms} NOT display NOT library NOT polymerase NOT component']
+    else:
+        reason = "context_only_add_direct_assay_terms"
+        queries = [f'"{exact_term}" {domain_terms} direct efficacy assay']
+
+    prior_query_texts = [
+        query.get("europe_pmc_query") or query.get("query") if isinstance(query, dict) else query
+        for query in request.get("suggested_queries") or []
+    ]
+    prior_query_texts.extend(outcome.get("query_history") or [])
+    prior = {
+        normalize_query_text(
+            query.get("europe_pmc_query") or query.get("query") if isinstance(query, dict) else query
+        )
+        for query in request.get("suggested_queries") or []
+    }
+    replanner_eligible = refinement_trigger in {
+        "zero_identity_survivors",
+        "only_duplicate_or_tool_component_results",
+        "duplicate_rate_ge_70_percent",
+        "zero_directness_survivors",
+        "zero_domain_survivors",
+        "poor_recall_warning",
+        "confidence_unchanged_more_literature_can_help",
+        "zero_usable_evidence_links",
+    }
+    replanner_enabled = bool(args and getattr(args, "llm_query_replanner_enabled", False))
+    used_total = int(getattr(args, "_llm_query_replanner_used_total", 0) or 0) if args else 0
+    used_by_claim = dict(getattr(args, "_llm_query_replanner_used_by_claim", {}) or {}) if args else {}
+    claim_id = request.get("claim_id")
+    per_claim_limit = int(getattr(args, "max_llm_query_replans_per_claim", 1) or 0) if args else 0
+    total_limit = int(getattr(args, "max_llm_query_replans_total", 12) or 0) if args else 0
+    is_core_replan = bool(args and getattr(args, "_replanner_active_claim_is_core", False))
+    pending_core_replans = int(getattr(args, "_replanner_core_claims_pending", 0) or 0) if args else 0
+    optional_replan_blocked = bool(replanner_eligible and not is_core_replan and pending_core_replans > 0)
+    within_llm_budget = bool(
+        replanner_enabled
+        and replanner_eligible
+        and used_total < total_limit
+        and int(used_by_claim.get(claim_id, 0)) < per_claim_limit
+        and not optional_replan_blocked
+    )
+    llm_result = None
+    if within_llm_budget:
+        llm_result = call_llm_query_replanner(args, request, sample, outcome, queries, max_queries)
+        queries = llm_result.get("refined_query_variants") or queries
+        used_total += 1
+        used_by_claim[claim_id] = int(used_by_claim.get(claim_id, 0)) + 1
+        args._llm_query_replanner_used_total = used_total
+        args._llm_query_replanner_used_by_claim = used_by_claim
+
+    refined = []
+    if not optional_replan_blocked:
+        for index, query in enumerate(queries, start=1):
+            if not query or normalize_query_text(query) in prior:
+                continue
+            prior_terms = set().union(*(query_term_set(item) for item in prior_query_texts)) if prior_query_texts else set()
+            current_terms = query_term_set(query)
+            action_type, action_sequence = refinement_action_plan(reason, index)
+            proposal_source = (
+                "live_llm" if llm_result and llm_result.get("live_call_attempted") else
+                "cached_llm" if llm_result and llm_result.get("cache_hit") else
+                "deterministic"
+            )
+            accepted_action_id = "accepted-query-action-" + hashlib.sha256(
+                f"{request.get('claim_id')}|{iteration}|{index}|{query}".encode("utf-8")
+            ).hexdigest()[:20]
+            refined.append({
+                "label": f"refined-{iteration}-{index}",
+                "europe_pmc_query": query,
+                "pubmed_query": query,
+                "refinement_reason": reason,
+                "query_diff_reason": (
+                    llm_result.get("reason") if llm_result and llm_result.get("status") == "ok" else reason
+                ),
+                "refinement_trigger": refinement_trigger,
+                "action_type": action_type,
+                "action_sequence": action_sequence,
+                "proposal_source": proposal_source,
+                "live_call_id": llm_result.get("live_call_id") if llm_result else None,
+                "failure_analysis": (
+                    llm_result.get("reason") if llm_result and llm_result.get("status") == "error" else None
+                ),
+                "strategy_change": reason,
+                "accepted_query_or_action_id": accepted_action_id,
+                "terms_added": sorted(current_terms - prior_terms),
+                "terms_removed": sorted(prior_terms - current_terms),
+            })
+            if len(refined) >= max_queries:
+                break
+        if not refined:
+            fallback = f'{sample} {domain_terms} direct evidence iteration {iteration}'
+            prior_terms = set().union(*(query_term_set(item) for item in prior_query_texts)) if prior_query_texts else set()
+            current_terms = query_term_set(fallback)
+            action_type, action_sequence = refinement_action_plan(reason, 1)
+            refined.append({
+                "label": f"refined-{iteration}-fallback",
+                "europe_pmc_query": fallback,
+                "pubmed_query": fallback,
+                "refinement_reason": reason,
+                "query_diff_reason": f"{reason}; forced_material_difference_from_prior_iteration",
+                "refinement_trigger": refinement_trigger,
+                "action_type": action_type,
+                "action_sequence": action_sequence,
+                "proposal_source": (
+                    "live_llm" if llm_result and llm_result.get("live_call_attempted") else
+                    "cached_llm" if llm_result and llm_result.get("cache_hit") else
+                    "deterministic"
+                ),
+                "live_call_id": llm_result.get("live_call_id") if llm_result else None,
+                "failure_analysis": (
+                    llm_result.get("reason") if llm_result and llm_result.get("status") == "error" else None
+                ),
+                "strategy_change": reason,
+                "accepted_query_or_action_id": "accepted-query-action-" + hashlib.sha256(
+                    f"{request.get('claim_id')}|{iteration}|fallback|{fallback}".encode("utf-8")
+                ).hexdigest()[:20],
+                "terms_added": sorted(current_terms - prior_terms),
+                "terms_removed": sorted(prior_terms - current_terms),
+            })
+    deterministic_executed = bool(replanner_eligible and refined)
+    live_executed = bool(llm_result and llm_result.get("live_call_attempted"))
+    cached_executed = bool(llm_result and llm_result.get("cache_hit"))
+    proposal_source = (
+        "live_llm" if live_executed else
+        "cached_llm" if cached_executed else
+        "deterministic" if deterministic_executed else
+        None
+    )
+    replanner_trace = {
+        "triggered": bool(replanner_eligible),
+        "replan_required": replanner_eligible,
+        "replanner_requested": bool(replanner_eligible),
+        "replanner_executed": deterministic_executed,
+        "replanner_type": (
+            "live_llm_query_replanner" if live_executed else
+            "cached_llm_query_replanner" if cached_executed else
+            "deterministic_query_refinement" if deterministic_executed else
+            None
+        ),
+        "proposals_generated": len(llm_result.get("refined_query_variants") or []) if llm_result else len(queries),
+        "proposals_accepted": len(refined),
+        "logical_queries_executed": 0,
+        "backend_requests_executed": 0,
+        "skip_or_failure_reason": (
+            None if deterministic_executed else
+            "disabled" if replanner_eligible and not replanner_enabled else
+            "optional_budget_reserved_for_score_critical_claims" if optional_replan_blocked else
+            "budget_exhausted" if replanner_eligible and replanner_enabled and not within_llm_budget else
+            reason
+        ),
+        "triggered_by_core_score_claim": is_core_replan,
+        "enabled": replanner_enabled,
+        "bounded": True,
+        "max_calls_per_claim": per_claim_limit,
+        "max_calls_total": total_limit,
+        "live_call_attempted": live_executed,
+        "cache_hit": cached_executed,
+        "proposal_source": proposal_source,
+        "live_call_id": llm_result.get("live_call_id") if llm_result else None,
+        "failure_analysis": (
+            llm_result.get("reason") if llm_result and llm_result.get("status") == "error" else
+            None if deterministic_executed else
+            "no accepted proposal" if replanner_eligible else None
+        ),
+        "strategy_change": reason if replanner_eligible else None,
+        "accepted_query_or_action_ids": [
+            item.get("accepted_query_or_action_id") for item in refined
+            if item.get("accepted_query_or_action_id")
+        ],
+        "status": llm_result.get("status") if llm_result else (
+            "disabled" if replanner_eligible and not replanner_enabled else
+            "optional_budget_reserved_for_score_critical_claims" if optional_replan_blocked else
+            "budget_exhausted" if replanner_eligible and replanner_enabled and not within_llm_budget else
+            "not_triggered"
+        ),
+        "refined_query_variants": [item["europe_pmc_query"] for item in refined],
+        "reason": llm_result.get("reason") if llm_result else reason,
+        "terms_added": sorted({term for item in refined for term in item.get("terms_added") or []}),
+        "terms_removed": sorted({term for item in refined for term in item.get("terms_removed") or []}),
+        "confidence_effect": 0.0,
+    }
+    if args is not None and replanner_eligible:
+        # Preserve replanner execution across iterative planner snapshots.
+        replanner_items = list(getattr(args, "_llm_query_replanner_items", []) or [])
+        replanner_item = {
+            "sample": sample,
+            "claim_id": claim_id,
+            "leaf_claim_id": request.get("leaf_claim_id") or claim_id,
+            "iteration": int(iteration or 1),
+            **replanner_trace,
+        }
+        item_key = (replanner_item.get("claim_id"), replanner_item.get("leaf_claim_id"))
+        existing_item = next(
+            (
+                item for item in replanner_items
+                if (item.get("claim_id"), item.get("leaf_claim_id")) == item_key
+            ),
+            None,
+        )
+        new_item_used = bool(replanner_item.get("replanner_executed"))
+        if existing_item and bool(existing_item.get("live_call_attempted") or existing_item.get("cache_hit")) and not new_item_used:
+            args._llm_query_replanner_items = replanner_items
+        else:
+            replanner_items = [
+                item for item in replanner_items
+                if (item.get("claim_id"), item.get("leaf_claim_id")) != item_key
+            ]
+            replanner_items.append(replanner_item)
+            args._llm_query_replanner_items = replanner_items
+    for item in refined:
+        item["llm_query_replanner"] = replanner_trace
+    return refined, reason
+
+
+def refine_requests_for_iteration(requests, sample, score_payload, prior_outcomes, iteration, max_queries, args=None):
+    refined = []
+    ordered_requests = sorted(
+        requests or [],
+        key=lambda request: (request_budget_priority(request), str(request.get("claim_id") or "")),
+    )
+    core_replan_claims = {
+        request.get("claim_id")
+        for request in ordered_requests
+        if request_is_score_critical(request)
+        and (prior_outcomes or {}).get(request.get("claim_id"))
+        and int((prior_outcomes or {}).get(request.get("claim_id"), {}).get("records_after_directness_filter") or 0) == 0
+    }
+    if args is not None:
+        args._replanner_core_claims_pending = len(core_replan_claims)
+    for request in ordered_requests:
+        outcome = (prior_outcomes or {}).get(request.get("claim_id"))
+        if not outcome or (
+            int(outcome.get("records_after_directness_filter") or 0) > 0
+            and outcome.get("more_fetching_can_help") is not True
+        ):
+            continue
+        if args is not None:
+            args._replanner_active_claim_is_core = request.get("claim_id") in core_replan_claims
+        queries, reason = refined_queries_for_request(
+            request,
+            sample,
+            score_payload,
+            outcome,
+            iteration,
+            max_queries,
+            args=args,
+        )
+        if not queries:
+            if args is not None and request.get("claim_id") in core_replan_claims:
+                core_replan_claims.discard(request.get("claim_id"))
+                args._replanner_core_claims_pending = len(core_replan_claims)
+            continue
+        refined.append({
+            **request,
+            "suggested_queries": queries,
+            "reason": reason,
+            "query_iteration": iteration,
+            "refined_from_iteration": iteration - 1,
+            "query_diff_reason": queries[0].get("query_diff_reason"),
+            "refinement_trigger": queries[0].get("refinement_trigger"),
+            "llm_query_replanner": queries[0].get("llm_query_replanner"),
+        })
+        if args is not None and request.get("claim_id") in core_replan_claims:
+            core_replan_claims.discard(request.get("claim_id"))
+            args._replanner_core_claims_pending = len(core_replan_claims)
+    if args is not None:
+        args._replanner_active_claim_is_core = False
+    return refined
+
+
+def adaptive_retry_request_for_outcome(sample, claim_id, outcome, iteration):
+    """Recover an unresolved externally searchable claim missing from a stale request file."""
+    claim_text = str(claim_id or "")
+    normalized = claim_text.upper()
+    if "THERAPEUTIC_READINESS" in normalized:
+        claim_type = "therapeutic_interpretation"
+        domain_terms = "phage therapy killing biofilm assay"
+    elif "HOST_EVIDENCE" in normalized:
+        claim_type = "host_evidence"
+        domain_terms = "host range EOP assay"
+    elif "TRANSDUCTION" in normalized:
+        claim_type = "transduction_safety"
+        domain_terms = "generalized transduction lateral gene transfer transduction safety"
+    elif any(token in normalized for token in ("LYSOGENY", "TEMPERATE", "SAFETY")):
+        claim_type = "lifestyle_safety"
+        domain_terms = "lytic lysogeny integrase transduction safety"
+    elif "AMR" in normalized or "VIRULENCE" in normalized or "TOXIN" in normalized:
+        claim_type = "amr_virulence"
+        domain_terms = "complete genome antibiotic resistance virulence toxin"
+    elif "SCORE" in normalized or "RANKING" in normalized:
+        claim_type = "score_reliability"
+        domain_terms = "complete genome lytic lysogeny transduction safety"
+    else:
+        return None
+    request = {
+        "claim_id": claim_text,
+        "claim_type": claim_type,
+        "request_type": "fetchable_literature_gap",
+        "priority": "high",
+        "ranking_critical": request_is_score_critical({"claim_type": claim_type, "claim_id": claim_text}),
+        "score_critical": request_is_score_critical({"claim_type": claim_type, "claim_id": claim_text}),
+        "status": "open",
+        "fetch_allowed": True,
+        "suggested_queries": [
+            f'"bacteriophage {sample}" {domain_terms}',
+            f'"{sample}" {domain_terms.split()[0]}',
+        ],
+        "reason": "adaptive_retry_recovered_from_unresolved_claim_outcome",
+        "query_iteration": int(iteration or 1),
+        "refined_from_iteration": int(iteration or 1) - 1,
+        "evidence_request_id": evidence_request_id(sample, {"claim_id": claim_text, "claim_type": claim_type}),
+        "adaptive_retry": True,
+        "budget_source": "adaptive_extension",
+        "extension_reason": adaptive_extension_reason_for_outcome(claim_text, outcome),
+        "adaptive_retry_reason": (
+            "zero_records" if int(outcome.get("records_found") or 0) == 0 else
+            "zero_identity_survivors" if int(outcome.get("records_after_identity_filter") or 0) == 0 else
+            "zero_directness_survivors"
+        ),
+    }
+    return request
+
+
+def claim_belongs_to_sample(claim_id, sample):
+    claim = str(claim_id or "").strip().lower()
+    candidate = str(sample or "").strip().lower()
+    return bool(claim and candidate and (claim == candidate or claim.startswith(f"{candidate}_") or claim.startswith(f"{candidate} ")))
+
+
+def adaptive_extension_reason_for_outcome(claim_id, outcome):
+    if int(outcome.get("records_found") or 0) == 0:
+        reason = "zero_records_mandatory_refined_retry"
+    elif int(outcome.get("records_after_identity_filter") or 0) == 0:
+        reason = "zero_identity_survivors_refined_retry"
+    elif int(outcome.get("records_after_directness_filter") or 0) == 0:
+        reason = "zero_directness_survivors_refined_retry"
+    elif outcome.get("poor_recall_warning"):
+        reason = "poor_recall_refined_retry"
+    else:
+        reason = "novel_promising_record_refined_retry"
+    return f"{claim_id}:{reason}"
+
+
+def fetch_record_key(record):
+    return str(
+        record.get("pmid")
+        or record.get("doi")
+        or record.get("pmcid")
+        or record.get("title")
+        or id(record)
+    ).lower()
+
+
+def build_iteration_fetch_traces(targeted_fetch_phase, iteration, max_iterations):
+    traces = []
+    outcomes = {}
+    unique_record_ids_by_claim = {}
+    for completed in targeted_fetch_phase.get("completed") or []:
+        metadata = load_fetch_metadata(completed)
+        logs = metadata.get("fetch_log") or []
+        records = list(metadata.get("records") or []) + list(metadata.get("rejected_records_preview") or [])
+        pair_by_logical_id = {}
+        for pair in metadata.get("query_pairs") or []:
+            for field in ("europe_pmc_query", "pubmed_query"):
+                query = pair.get(field)
+                if query:
+                    logical_id = pair.get("logical_query_id") or query_utils.logical_query_id(pair)
+                    pair_by_logical_id[logical_id] = {
+                        "slot_id": pair.get("slot_id"),
+                        "leaf_claim_id": pair.get("leaf_claim_id") or pair.get("triggered_by_claim_id"),
+                        "query_text": pair.get("logical_query_text") or pair.get("europe_pmc_query") or query,
+                        "query_reason": (
+                            pair.get("refinement_reason")
+                            or pair.get("query_plan_reason")
+                            or "exact_candidate_domain_query"
+                        ),
+                        "query_diff_reason": pair.get("query_diff_reason"),
+                        "refinement_trigger": pair.get("refinement_trigger"),
+                        "terms_added": pair.get("terms_added") or [],
+                        "terms_removed": pair.get("terms_removed") or [],
+                    }
+        grouped_logs = {}
+        for log in logs:
+            logical_id = log.get("logical_query_id") or hashlib.sha256(
+                f"{log.get('triggered_by_claim_id')}|{normalize_query_text(log.get('query'))}".encode("utf-8")
+            ).hexdigest()[:20]
+            key = (log.get("triggered_by_claim_id"), logical_id)
+            grouped_logs.setdefault(key, []).append(log)
+        for (claim_id, logical_id), query_logs in grouped_logs.items():
+            if not claim_id or not logical_id:
+                continue
+            pair = pair_by_logical_id.get(logical_id, {})
+            executed_logs = [log for log in query_logs if log.get("executed", True)]
+            matching_records = [
+                record for record in records
+                if record.get("triggered_by_claim_id") == claim_id
+                and (
+                    record.get("logical_query_id") == logical_id
+                    or not record.get("logical_query_id")
+                    and normalize_query_text(record.get("query")) in {
+                        normalize_query_text(log.get("query")) for log in query_logs
+                    }
+                )
+            ]
+            unique_records = {fetch_record_key(record): record for record in matching_records}.values()
+            unique_record_ids_by_claim.setdefault(claim_id, set()).update(
+                fetch_record_key(record) for record in matching_records
+            )
+            identity = []
+            domain = []
+            directness = []
+            rejection_counts = {}
+            for record in unique_records:
+                screen = record.get("pre_pdf_screen") or {}
+                if screen.get("metadata_identity_pass"):
+                    identity.append(record)
+                if screen.get("metadata_identity_pass") and screen.get("domain_pass"):
+                    domain.append(record)
+                if screen.get("metadata_identity_pass") and screen.get("domain_pass") and screen.get("directness_pass"):
+                    directness.append(record)
+                if screen.get("skip_reason"):
+                    reason = canonical_refinement_reason(screen.get("skip_reason"))
+                    rejection_counts[reason] = rejection_counts.get(reason, 0) + 1
+            records_found = sum(int(log.get("result_count") or 0) for log in query_logs)
+            source_failures = [
+                {
+                    "backend": log.get("database") or log.get("source") or "unknown",
+                    "error": str(log.get("error") or log.get("failure_analysis") or "source_failure"),
+                }
+                for log in query_logs
+                if log.get("error")
+                or str(log.get("status") or "").lower() in {"search_failed", "failed", "source_failure"}
+            ]
+            all_backends_failed = bool(executed_logs) and bool(source_failures) and len(source_failures) == len(executed_logs)
+            duplicate_records = sum(
+                int(log.get("duplicate_record_count") or log.get("duplicates_only_count") or 0)
+                for log in query_logs
+            )
+            new_unique_records = sum(int(log.get("new_unique_records") or 0) for log in query_logs)
+            new_identity_survivors = sum(int(log.get("new_identity_survivors") or 0) for log in query_logs)
+            new_directness_survivors = sum(int(log.get("new_directness_survivors") or 0) for log in query_logs)
+            if duplicate_records:
+                rejection_counts["duplicate"] = duplicate_records
+            if records_found and not matching_records:
+                rejection_counts["filtered_before_candidate_stage"] = records_found
+            refined_next = bool(executed_logs) and iteration < max_iterations and not directness
+            stop_reason = (
+                str(next((log.get("skip_reason") for log in query_logs if log.get("skip_reason")), "query_rejected_before_execution"))
+                if not executed_logs else
+                "persistent_source_failure"
+                if all_backends_failed else
+                "direct_candidate_found"
+                if directness else
+                "refinement_scheduled"
+                if refined_next else
+                "zero_records_after_retry"
+                if records_found == 0 else
+                "no_direct_candidates_after_retry"
+            )
+            query_text = pair.get("query_text") or query_logs[0].get("query")
+            traces.append({
+                "claim_id": claim_id,
+                "leaf_claim_id": pair.get("leaf_claim_id") or next((log.get("leaf_claim_id") for log in query_logs if log.get("leaf_claim_id")), claim_id),
+                "slot_id": pair.get("slot_id"),
+                "logical_query_id": logical_id,
+                "query_id": logical_id,
+                "iteration_number": iteration,
+                "query": query_text,
+                "query_reason": pair.get("query_reason", "exact_candidate_domain_query"),
+                "query_diff_reason": pair.get("query_diff_reason"),
+                "refinement_trigger": pair.get("refinement_trigger"),
+                "terms_added": pair.get("terms_added") or [],
+                "terms_removed": pair.get("terms_removed") or [],
+                "records_found": records_found,
+                "source_failures": source_failures,
+                "source_failure_count": len(source_failures),
+                "persistent_source_failure": all_backends_failed,
+                "unique_records": len(unique_records),
+                "records_after_identity_filter": len(identity),
+                "records_after_domain_filter": len(domain),
+                "records_after_directness_filter": len(directness),
+                "new_unique_records": new_unique_records,
+                "new_identity_survivors": new_identity_survivors,
+                "new_directness_survivors": new_directness_survivors,
+                "duplicate_records": duplicate_records,
+                "duplicate_rate": duplicate_records / records_found if records_found else 0.0,
+                "novelty_stop": any(log.get("novelty_stop") for log in query_logs),
+                "rejection_reason_counts": rejection_counts,
+                "refined_next_query": refined_next,
+                "confidence_before": 0.0,
+                "confidence_after": 0.0,
+                "stop_reason": stop_reason,
+                "backend_requests_executed": len(executed_logs),
+                "backend_requests": [
+                    {
+                        "backend_request_id": log.get("backend_request_id") or log.get("backend_call_id") or hashlib.sha256(
+                            f"{logical_id}|{log.get('database')}|{normalize_query_text(log.get('query'))}".encode("utf-8")
+                        ).hexdigest()[:20],
+                        "backend_call_id": log.get("backend_request_id") or log.get("backend_call_id") or hashlib.sha256(
+                            f"{logical_id}|{log.get('database')}|{normalize_query_text(log.get('query'))}".encode("utf-8")
+                        ).hexdigest()[:20],
+                        "backend": log.get("database") or "unknown",
+                        "attempt_count": max(1, int(log.get("attempt_count") or 1)),
+                        "logical_query_id": logical_id,
+                        "slot_id": pair.get("slot_id"),
+                        "leaf_claim_id": pair.get("leaf_claim_id") or claim_id,
+                    }
+                    for log in executed_logs
+                ],
+                "executed": bool(executed_logs),
+                "query_rejected": not bool(executed_logs),
+                "query_rejection_reason": next(
+                    (log.get("skip_reason") for log in query_logs if log.get("skip_reason")),
+                    None,
+                ),
+                "poor_recall_warning": False,
+                "iteration": iteration,
+                "query_slot_ids": [pair.get("slot_id")] if pair.get("slot_id") else [],
+                "logical_query_ids": [logical_id],
+                "backend_request_ids": [
+                    log.get("backend_request_id") or log.get("backend_call_id")
+                    for log in executed_logs
+                    if log.get("backend_request_id") or log.get("backend_call_id")
+                ],
+                "records_returned": records_found,
+                "identity_survivors": len(identity),
+                "domain_survivors": len(domain),
+                "directness_survivors": len(directness),
+                "next_action": (
+                    "publish_external_verdict"
+                    if directness else
+                    "run_bounded_query_replanner"
+                    if iteration < max_iterations else
+                    "no_materially_novel_strategy_after_replanner_execution"
+                ),
+                "iteration_outcome": (
+                    "persistent_source_failure"
+                    if all_backends_failed else
+                    "direct_evidence_found"
+                    if directness else
+                    "pending_replan"
+                    if iteration < max_iterations else
+                    "no_materially_novel_strategy_after_replanner_execution"
+                ),
+            })
+            outcome = outcomes.setdefault(claim_id, {
+                "claim_id": claim_id,
+                "records_found": 0,
+                "records_after_identity_filter": 0,
+                "records_after_domain_filter": 0,
+                "records_after_directness_filter": 0,
+                "rejection_reason_counts": {},
+                "new_unique_records": 0,
+                "new_identity_survivors": 0,
+                "new_directness_survivors": 0,
+                "duplicate_records": 0,
+                "source_failures": [],
+                "persistent_source_failure": False,
+                "novel_strategy_executed": False,
+                "query_history": [],
+            })
+            outcome["query_history"].append(query_text)
+            for field in (
+                "records_found", "records_after_identity_filter",
+                "records_after_domain_filter", "records_after_directness_filter",
+            ):
+                outcome[field] += int(traces[-1].get(field) or 0)
+            for reason, count in rejection_counts.items():
+                outcome["rejection_reason_counts"][reason] = outcome["rejection_reason_counts"].get(reason, 0) + count
+            for field in ("new_unique_records", "new_identity_survivors", "new_directness_survivors", "duplicate_records"):
+                outcome[field] += int(traces[-1].get(field) or 0)
+            outcome["source_failures"].extend(traces[-1].get("source_failures") or [])
+            outcome["persistent_source_failure"] = bool(
+                outcome.get("persistent_source_failure") or traces[-1].get("persistent_source_failure")
+            )
+            outcome["novel_strategy_executed"] = bool(
+                outcome.get("novel_strategy_executed")
+                or (
+                    traces[-1].get("iteration_number", 1) > 1
+                    and (
+                        traces[-1].get("terms_added")
+                        or traces[-1].get("terms_removed")
+                        or traces[-1].get("query_diff_reason")
+                    )
+                    and not traces[-1].get("query_rejected")
+                )
+            )
+    for claim_id, outcome in outcomes.items():
+        claim_traces = [row for row in traces if row.get("claim_id") == claim_id]
+        backend_requests = sum(int(row.get("backend_requests_executed") or 0) for row in claim_traces)
+        poor_recall = bool(
+            backend_requests >= 20
+            and len(unique_record_ids_by_claim.get(claim_id, set())) <= 5
+            and int(outcome.get("records_after_identity_filter") or 0) == 0
+        )
+        outcome["backend_requests_executed"] = backend_requests
+        outcome["unique_records"] = len(unique_record_ids_by_claim.get(claim_id, set()))
+        outcome["duplicate_rate"] = (
+            int(outcome.get("duplicate_records") or 0) / int(outcome.get("records_found") or 1)
+        ) if int(outcome.get("records_found") or 0) else 0.0
+        outcome["poor_recall_warning"] = poor_recall
+        outcome["evidence_link_count"] = int(
+            outcome.get("new_directness_survivors") or 0
+        )
+        outcome["more_fetching_can_help"] = bool(
+            int(outcome.get("records_after_directness_filter") or 0) == 0
+            or any(
+                trace.get("iteration_outcome") == "pending_replan"
+                or trace.get("refined_next_query") is True
+                for trace in claim_traces
+            )
+        )
+        if poor_recall:
+            outcome["poor_recall_inspection_targets"] = [
+                "over_restrictive_query_terms",
+                "alias_expansion",
+                "exact_phrase_requirements",
+                "backend_result_limits",
+                "duplicate_query_generation",
+            ]
+        for row in claim_traces:
+            row["poor_recall_warning"] = poor_recall
+    return traces, outcomes
+
+
+def adaptive_extension_reasons(outcomes):
+    """Grant a bounded next strategy when unresolved evidence remains searchable.
+
+    A zero-record / zero-survivor result is not proof that the literature is
+    exhausted.  Required score leaves must be given the next registered
+    strategy until the configured per-leaf cap or an actual hard stop.
+    """
+    reasons = []
+    for claim_id, outcome in (outcomes or {}).items():
+        rejection_counts = outcome.get("rejection_reason_counts") or {}
+        if outcome.get("persistent_source_failure"):
+            reasons.append(f"{claim_id}:persistent_source_failure_retry_or_replace_backend")
+        if int(outcome.get("records_found") or 0) == 0:
+            reasons.append(f"{claim_id}:zero_records_mandatory_refined_retry")
+        elif int(outcome.get("records_after_identity_filter") or 0) == 0:
+            reasons.append(f"{claim_id}:zero_identity_survivors_mandatory_refined_retry")
+        elif int(outcome.get("records_after_directness_filter") or 0) == 0:
+            reasons.append(f"{claim_id}:zero_directness_survivors_mandatory_refined_retry")
+        if outcome.get("poor_recall_warning"):
+            reasons.append(f"{claim_id}:poor_recall")
+        if int(outcome.get("records_after_identity_filter") or 0) > 0 and int(outcome.get("records_after_directness_filter") or 0) == 0:
+            reasons.append(f"{claim_id}:identity_survivors_need_refinement")
+        if int(outcome.get("records_after_domain_filter") or 0) > 0 and int(outcome.get("records_after_directness_filter") or 0) == 0:
+            reasons.append(f"{claim_id}:domain_survivors_need_refinement")
+        if int(outcome.get("records_after_domain_filter") or 0) > 0 and any(
+            key in rejection_counts for key in {"identity_not_exact", "wrong_domain", "context_only", "tool_component_only", "manual_review"}
+        ):
+            reasons.append(f"{claim_id}:directness_or_identity_candidate")
+        if int(outcome.get("new_identity_survivors") or 0) > 0 or int(outcome.get("new_directness_survivors") or 0) > 0:
+            reasons.append(f"{claim_id}:novel_promising_record")
+    return sorted(set(reasons))
+
+
+def outcome_supports_adaptive_extension(outcome):
+    if not outcome:
+        return False
+    if outcome.get("evidence_link_count") == 0 and outcome.get("more_fetching_can_help") is not False:
+        return True
+    if outcome.get("poor_recall_warning"):
+        return True
+    if int(outcome.get("records_after_domain_filter") or 0) > 0 and int(outcome.get("records_after_directness_filter") or 0) == 0:
+        return True
+    rejection_counts = outcome.get("rejection_reason_counts") or {}
+    return int(outcome.get("records_after_domain_filter") or 0) > 0 and any(
+        key in rejection_counts for key in {"identity_not_exact", "wrong_domain", "context_only", "tool_component_only", "manual_review"}
+    )
+
+
+LLM_TRIAGE_DECISIONS = {
+    "direct_candidate",
+    "context_only",
+    "wrong_domain",
+    "wrong_identity",
+    "manual_review_required",
+    "fulltext_required",
+    "external_assay_required",
+    "reject",
+}
+
+
+def llm_triage_evidence_id(record):
+    raw = json.dumps({
+        "claim_id": record.get("triggered_by_claim_id"),
+        "pmid": record.get("pmid"),
+        "doi": record.get("doi"),
+        "title": record.get("title"),
+    }, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
+
+
+def llm_triage_excerpt(record, max_chars=1600):
+    excerpt = str(record.get("abstract") or "").strip()
+    if not excerpt and record.get("local_fulltext_path"):
+        path = Path(record["local_fulltext_path"])
+        if path.exists() and path.is_file():
+            try:
+                excerpt = path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                excerpt = ""
+    if not excerpt:
+        excerpt = str(record.get("title") or "")
+    return " ".join(excerpt.split())[:max_chars]
+
+
+def llm_triage_ambiguity_type(record):
+    screen = record.get("pre_pdf_screen") or {}
+    obvious_reject = bool(
+        screen.get("source_is_tool_component")
+        or screen.get("source_is_family_background")
+        or screen.get("source_is_component_or_family")
+        or not screen.get("domain_pass")
+    )
+    positive_gain_or_review = bool(
+        float(record.get("expected_confidence_gain") or screen.get("expected_confidence_gain") or 0.0) > 0.0
+        or record.get("manual_review_possible")
+        or record.get("pdf_required")
+    )
+    already_finalist = bool(record.get("is_finalist") or record.get("finalist") or record.get("fresh_record_fate") == "finalist")
+    if obvious_reject or not positive_gain_or_review or already_finalist:
+        return None
+    identity_tier = str(
+        record.get("identity_tier")
+        or record.get("identity_precision")
+        or screen.get("identity_tier")
+        or screen.get("identity_precision")
+        or ""
+    ).lower()
+    accession = record.get("candidate_accession") or record.get("accession") or screen.get("matched_accession")
+    if identity_tier in {"exact_canonical_name", "name_only", "exact_name"} and not accession:
+        return "exact_canonical_name_ambiguity"
+    if "derivative" in identity_tier or "recombinant" in identity_tier or screen.get("engineered_derivative"):
+        return "derivative_versus_exact_ambiguity"
+    if (
+        screen.get("metadata_identity_pass")
+        and (record.get("pdf_required") or record.get("full_text_review_required") or record.get("manual_review_possible"))
+    ):
+        return "fulltext_directness_ambiguity"
+    return None
+
+
+def llm_triage_record_eligible(record):
+    return llm_triage_ambiguity_type(record) is not None
+
+
+def llm_triage_route_after_decision(decision):
+    return {
+        "direct_candidate": "candidate_for_reaudit",
+        "context_only": "context_only",
+        "wrong_domain": "rejected",
+        "wrong_identity": "rejected",
+        "manual_review_required": "manual_review",
+        "fulltext_required": "manual_review",
+        "external_assay_required": "rejected",
+        "reject": "rejected",
+    }.get(decision, "rejected")
+
+
+def build_llm_triage_prompt(record, excerpt):
+    return (
+        "You are routing one borderline bacteriophage evidence record. Return JSON only with keys "
+        "decision and reason. decision must be one of: direct_candidate, context_only, wrong_domain, "
+        "wrong_identity, manual_review_required, fulltext_required, external_assay_required, reject. "
+        "Do not assign confidence or claim support. A direct_candidate still requires deterministic final validation.\n\n"
+        f"Claim: {record.get('triggered_by_claim_id')} ({record.get('triggered_by_claim_type')})\n"
+        f"Title: {record.get('title')}\nSource: {record.get('database') or record.get('source')}\n"
+        f"Excerpt: {excerpt}"
+    )
+
+
+def call_llm_borderline_triage(args, record):
+    model = QWEN8_JUDGE_MODEL if getattr(args, "use_qwen8_judge", False) else getattr(args, "llm_judge_model", evidence_audit.LLM_JUDGE_MODEL)
+    excerpt = llm_triage_excerpt(record)
+    prompt = build_llm_triage_prompt(record, excerpt)
+    cache_key = hashlib.sha256(json.dumps({"model": model, "prompt": prompt}, sort_keys=True).encode("utf-8")).hexdigest()
+    cache_dir = Path(args.outputs_dir) / "llm_triage_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_path = cache_dir / f"{cache_key}.json"
+    if cache_path.exists() and not getattr(args, "refresh_llm_judge_cache", False):
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            decision = cached.get("decision")
+            if decision in LLM_TRIAGE_DECISIONS:
+                return {
+                    "decision": decision,
+                    "reason": cached.get("reason") or "cached triage decision",
+                    "excerpt": excerpt,
+                    "model": model,
+                    "cache_hit": True,
+                    "live_call_attempted": False,
+                    "status": "ok",
+                }
+        except (OSError, json.JSONDecodeError):
+            pass
+    try:
+        response = evidence_audit.requests.post(
+            f"{evidence_audit.OLLAMA_URL}/api/generate",
+            json={
+                "model": model,
+                "prompt": prompt,
+                "stream": False,
+                "format": "json",
+                "options": {"temperature": 0},
+            },
+            timeout=float(getattr(args, "llm_timeout", evidence_audit.LLM_JUDGE_TIMEOUT_SECONDS)),
+        )
+        response.raise_for_status()
+        body = response.json()
+        data = evidence_audit.extract_json_object(body.get("response", ""))
+        decision = str(data.get("decision") or "").strip().lower()
+        if decision not in LLM_TRIAGE_DECISIONS:
+            raise ValueError(f"invalid triage decision: {decision}")
+        result = {
+            "decision": decision,
+            "reason": str(data.get("reason") or "LLM triage returned no reason")[:1000],
+        }
+        cache_path.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+        return {
+            **result,
+            "excerpt": excerpt,
+            "model": model,
+            "cache_hit": False,
+            "live_call_attempted": True,
+            "status": "ok",
+        }
+    except Exception as exc:
+        return {
+            "decision": "reject",
+            "reason": f"LLM triage unavailable; deterministic route preserved: {exc}",
+            "skip_reason": "llm_triage_runtime_error_deterministic_route_preserved",
+            "excerpt": excerpt,
+            "model": model,
+            "cache_hit": False,
+            "live_call_attempted": True,
+            "status": "error",
+        }
+
+
+def llm_triage_trace_item(record, result=None, skip_reason=None):
+    screen = record.get("pre_pdf_screen") or {}
+    decision = result.get("decision") if result else None
+    route_after_triage = (
+        llm_triage_route_after_decision(decision)
+        if result and result.get("status") == "ok" else
+        "deterministic_route_preserved"
+    )
+    terminal_result = (
+        route_after_triage
+        if route_after_triage in {
+            "manual_review", "context_only", "rejected", "deterministic_route_preserved",
+        } else None
+    )
+    return {
+        "claim_id": record.get("triggered_by_claim_id"),
+        "evidence_id": llm_triage_evidence_id(record),
+        "title": record.get("title"),
+        "source": record.get("database") or record.get("source"),
+        "deterministic_prefilter_reason": (
+            "passed claim-domain and positive-gain/manual-review gates for an allowed ambiguity class"
+        ),
+        "ambiguity_type": llm_triage_ambiguity_type(record),
+        "excerpt_used": result.get("excerpt") if result else llm_triage_excerpt(record),
+        "llm_triage_decision": decision,
+        "llm_triage_reason": result.get("reason") if result else skip_reason,
+        "skip_reason": result.get("skip_reason") if result else skip_reason,
+        "llm_skip_reason": result.get("skip_reason") if result else skip_reason,
+        "route_after_triage": route_after_triage,
+        "terminal_result": terminal_result,
+        "final_route": terminal_result or route_after_triage,
+        "requires_deterministic_reaudit": decision == "direct_candidate",
+        "confidence_delta_allowed": False,
+        "llm_status": result.get("status") if result else "skipped",
+        "llm_model": result.get("model") if result else None,
+        "cache_hit": bool(result and result.get("cache_hit")),
+        "live_call_attempted": bool(result and result.get("live_call_attempted")),
+        "expected_confidence_gain": record.get("expected_confidence_gain", screen.get("expected_confidence_gain")),
+    }
+
+
+def run_llm_borderline_triage_phase(args, targeted_fetch_phase, iteration):
+    candidates = []
+    seen = set()
+    for completed in targeted_fetch_phase.get("completed") or []:
+        metadata = load_fetch_metadata(completed)
+        for record in metadata.get("records") or []:
+            if not llm_triage_record_eligible(record):
+                continue
+            key = (record.get("triggered_by_claim_id"), llm_triage_evidence_id(record))
+            if key in seen:
+                continue
+            seen.add(key)
+            candidates.append(record)
+    candidates.sort(key=lambda row: (str(row.get("triggered_by_claim_id") or ""), llm_triage_evidence_id(row)))
+
+    enabled = bool(getattr(args, "llm_triage_enabled", False))
+    disabled_reason = getattr(args, "llm_triage_disabled_reason", None)
+    per_claim_limit = int(getattr(args, "max_llm_triage_calls_per_claim", 1) or 0)
+    total_limit = int(getattr(args, "max_llm_triage_calls_total", 6) or 0)
+    used_total = int(getattr(args, "_llm_triage_items_used", 0) or 0)
+    used_by_claim = dict(getattr(args, "_llm_triage_items_by_claim", {}) or {})
+    items = []
+    planned = []
+    for record in candidates:
+        claim_id = record.get("triggered_by_claim_id")
+        if used_total + len(planned) >= total_limit:
+            continue
+        if int(used_by_claim.get(claim_id, 0)) + sum(1 for item in planned if item.get("triggered_by_claim_id") == claim_id) >= per_claim_limit:
+            continue
+        planned.append(record)
+
+    if not enabled:
+        reason = disabled_reason or "llm_triage_not_enabled_borderline_routed_deterministically"
+        items = [llm_triage_trace_item(record, skip_reason=reason) for record in candidates]
+    else:
+        for record in planned:
+            result = call_llm_borderline_triage(args, record)
+            items.append(llm_triage_trace_item(record, result=result))
+            claim_id = record.get("triggered_by_claim_id")
+            used_total += 1
+            used_by_claim[claim_id] = int(used_by_claim.get(claim_id, 0)) + 1
+        for record in candidates:
+            evidence_id = llm_triage_evidence_id(record)
+            if any(item.get("evidence_id") == evidence_id and item.get("claim_id") == record.get("triggered_by_claim_id") for item in items):
+                continue
+            items.append(llm_triage_trace_item(record, skip_reason="llm_triage_budget_exhausted"))
+    args._llm_triage_items_used = used_total
+    args._llm_triage_items_by_claim = used_by_claim
+
+    successful = [item for item in items if item.get("llm_status") == "ok"]
+    attempted = sum(1 for item in items if item.get("live_call_attempted"))
+    skip_reason = (
+        "no_borderline_directness_candidates"
+        if not candidates else
+        disabled_reason or "llm_triage_not_enabled_borderline_routed_deterministically"
+        if not enabled else
+        "llm_triage_budget_exhausted"
+        if len(planned) < len(candidates) else
+        None
+    )
+    return {
+        "stage": "llm_borderline_triage",
+        "iteration": int(iteration),
+        "llm_triage_enabled": enabled,
+        "llm_triage_candidates": len(candidates),
+        "llm_triage_calls_planned": len(planned) if enabled else 0,
+        "llm_triage_calls_attempted": attempted,
+        "llm_triage_cache_hits": sum(1 for item in items if item.get("cache_hit")),
+        "llm_triage_to_finalist": sum(1 for item in successful if item.get("terminal_result") == "finalist"),
+        "llm_triage_to_manual_review": sum(1 for item in successful if item.get("llm_triage_decision") in {"manual_review_required", "fulltext_required"}),
+        "llm_triage_to_rejected": sum(1 for item in successful if item.get("llm_triage_decision") in {"context_only", "wrong_domain", "wrong_identity", "reject"}),
+        "llm_triage_skip_reason": skip_reason,
+        "items": items,
+        "confidence_delta_allowed": False,
+        "wording": (
+            "LLM triage was not enabled; borderline records were routed deterministically."
+            if candidates and not enabled else
+            "No borderline directness candidates required LLM triage."
+            if not candidates else
+            "Borderline records were triaged for routing only; triage could not change confidence."
+        ),
+    }
+
+
+def _targeted_fetch_worker(job: dict):
+    return fetch_papers.fetch_for_score(
+        score_file=Path(job["score_file"]),
+        max_results_per_query=job["max_results"],
+        reset=False,
+        top_missing=job["top_missing"],
+        auto_dir=Path(job["auto_dir"]),
+        query_plan=Path(job["query_plan"]),
+        targeted_only=True,
+        max_queries_per_claim=job["max_queries_per_claim"],
+        refresh_literature_cache=job["refresh_literature_cache"],
+        no_literature_cache=job["no_literature_cache"],
+        identity_bootstrap_enabled=True,
+        run_id=job.get("run_id"),
+    )
+
+
+def load_fetch_metadata(summary: dict):
+    metadata_path = Path(summary.get("archive_dir", "")) / "metadata.json"
+    if not metadata_path.exists() and summary.get("auto_evidence_dir"):
+        metadata_path = Path(summary["auto_evidence_dir"]) / "metadata.json"
+    if not metadata_path.exists():
+        return {}
+    try:
+        return json.loads(metadata_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _normalized_source_title(value):
+    return " ".join(str(value or "").lower().split())
+
+
+def _archive_stripped_filename(value):
+    name = Path(str(value or "")).name.lower()
+    return name[4:] if len(name) > 4 and name[:3].isdigit() and name[3] == "_" else name
+
+
+def fetched_record_dedupe_key(record: dict):
+    for field in ("pmid", "doi", "pmcid", "source_url", "source", "parent_document_id", "paper_registry_id"):
+        value = record.get(field)
+        if value:
+            return field, str(value).strip().lower()
+    for field in ("title", "source_title", "paper_title"):
+        title = _normalized_source_title(record.get(field))
+        if title:
+            return "normalized_title", title
+    for field in ("local_fulltext_path", "local_pdf_path", "filename"):
+        filename = _archive_stripped_filename(record.get(field))
+        if filename:
+            return "archive_prefix_stripped_filename", filename
+    return "object", hashlib.sha256(json.dumps(record, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
+def deduplicate_fetched_records(records):
+    unique = []
+    seen = set()
+    duplicates = []
+    for record in records or []:
+        key = fetched_record_dedupe_key(record)
+        if key in seen:
+            duplicates.append(record)
+            continue
+        seen.add(key)
+        unique.append(record)
+    return unique, duplicates
+
+
+def fetched_record_has_caution_terms(record: dict):
+    text = " ".join(
+        str(record.get(field) or "")
+        for field in (
+            "title",
+            "abstract",
+            "snippet",
+            "summary",
+            "evidence_need",
+            "pdf_reason",
+            "claim_role_reasons",
+            "relevance_reasons",
+        )
+    ).lower()
+    return any(term in text for term in FETCH_CAUTION_TERMS)
+
+
+def classify_fetched_record_impact(record: dict, unresolved_requests=None):
+    unresolved_requests = unresolved_requests or []
+    unresolved_claim_ids = {
+        request.get("claim_id")
+        for request in unresolved_requests
+        if request.get("claim_id")
+    }
+    unresolved_request_ids = {
+        request.get("evidence_request_id")
+        for request in unresolved_requests
+        if request.get("evidence_request_id")
+    }
+    claim_id = record.get("triggered_by_claim_id")
+    request_id = record.get("evidence_request_id")
+    attaches_to_claim = bool(claim_id) and (
+        not unresolved_claim_ids
+        or claim_id in unresolved_claim_ids
+        or (request_id and request_id in unresolved_request_ids)
+    )
+    resolves_missing = attaches_to_claim and (
+        bool(record.get("full_text_downloaded"))
+        or str(record.get("abstract_sufficiency") or "").startswith("sufficient")
+        or str(record.get("abstract_sufficiency") or "") == "full_text_downloaded"
+    )
+    changes_support = resolves_missing
+    changes_ranking = resolves_missing and record.get("triggered_by_claim_type") in {
+        "host_evidence",
+        "therapeutic_interpretation",
+        "ranking_claim",
+        "lifestyle_safety",
+        "amr_virulence",
+    }
+    caution_candidate = fetched_record_has_caution_terms(record)
+    return {
+        "attaches_to_claim": attaches_to_claim,
+        "claim_id": claim_id,
+        "evidence_request_id": request_id,
+        "resolves_missing_evidence": resolves_missing,
+        "changes_support_verdict": changes_support,
+        "changes_ranking_reliability": changes_ranking,
+        "contradiction_or_caution_candidate": caution_candidate,
+    }
+
+
+def summarize_fetch_impact(summary: dict, unresolved_requests=None):
+    metadata = load_fetch_metadata(summary)
+    records = metadata.get("records", []) or []
+    unique_records, duplicate_records = deduplicate_fetched_records(records)
+    if summary.get("accepted_count", 0) and not records:
+        return {
+            "accepted_record_count": int(summary.get("accepted_count", 0)),
+            "claim_attached_record_count": 0,
+            "recheck_required": True,
+            "reason": "accepted_records_present_but_fetch_metadata_unavailable",
+            "records": [],
+    }
+    impacts = []
+    for record in unique_records:
+        impact = classify_fetched_record_impact(record, unresolved_requests=unresolved_requests)
+        impacts.append({
+            "title": record.get("title"),
+            "pmid": record.get("pmid"),
+            "doi": record.get("doi"),
+            "source": record.get("database"),
+            "query_hash": query_hash(record.get("query")),
+            **impact,
+        })
+    recheck_required = any(
+        item.get("resolves_missing_evidence")
+        or item.get("changes_support_verdict")
+        or item.get("changes_ranking_reliability")
+        or item.get("contradiction_or_caution_candidate")
+        for item in impacts
+    )
+    return {
+        "accepted_record_count": len(unique_records),
+        "unique_source_count": len(unique_records),
+        "evidence_chunk_count": len(records),
+        "duplicate_record_count": len(duplicate_records),
+        "claim_attached_record_count": sum(1 for item in impacts if item.get("attaches_to_claim")),
+        "claim_resolving_record_count": sum(1 for item in impacts if item.get("resolves_missing_evidence")),
+        "contradiction_or_caution_candidate_count": sum(1 for item in impacts if item.get("contradiction_or_caution_candidate")),
+        "recheck_required": recheck_required,
+        "records": impacts,
+    }
+
+
+def append_fetch_attempts(outputs_dir: Path, sample: str, summary: dict, retry_after_days: int, unresolved_requests=None, run_id=None):
+    manifest = load_fetch_attempt_manifest(outputs_dir)
+    metadata = load_fetch_metadata(summary)
+    records = metadata.get("records", []) or []
+    unique_records, _duplicate_records = deduplicate_fetched_records(records)
+    logs = metadata.get("fetch_log", []) or []
+    trace_records = list(records) + list(metadata.get("rejected_records_preview") or [])
+    query_reason_by_text = {}
+    query_metadata_by_text = {}
+    for pair in metadata.get("query_pairs") or []:
+        for field in ("europe_pmc_query", "pubmed_query"):
+            query_text = pair.get(field)
+            if query_text:
+                normalized = normalize_query_text(query_text)
+                metadata_key = (pair.get("triggered_by_claim_id") or pair.get("claim_id"), normalized)
+                query_reason_by_text[metadata_key] = (
+                    pair.get("refinement_reason")
+                    or pair.get("query_plan_reason")
+                    or "exact_candidate_domain_query"
+                )
+                query_metadata_by_text[metadata_key] = {
+                    "logical_query_id": pair.get("logical_query_id") or query_utils.logical_query_id(pair),
+                    "leaf_claim_id": pair.get("leaf_claim_id") or pair.get("triggered_by_claim_id"),
+                    "logical_query_text": pair.get("logical_query_text") or pair.get("europe_pmc_query") or query_text,
+                    "claim_type": pair.get("claim_type") or pair.get("triggered_by_claim_type"),
+                    "evidence_domain": pair.get("evidence_domain"),
+                    "required_section_domain": pair.get("required_section_domain"),
+                    "candidate_id": pair.get("candidate_id") or sample,
+                    "primary_leaf_claim_id": pair.get("primary_leaf_claim_id") or pair.get("leaf_claim_id"),
+                    "target_leaf_claim_ids": pair.get("target_leaf_claim_ids") or [pair.get("leaf_claim_id")],
+                    "required_domain": pair.get("required_domain") or pair.get("evidence_domain"),
+                    "strategy_class": pair.get("strategy_class") or "deterministic_base_search",
+                    "normalized_query_hash": pair.get("normalized_query_hash") or query_hash(query_text),
+                    "query_diff_reason": pair.get("query_diff_reason"),
+                    "refinement_trigger": pair.get("refinement_trigger"),
+                    "terms_added": pair.get("terms_added") or [],
+                    "terms_removed": pair.get("terms_removed") or [],
+                    "leaf_registry_key": pair.get("leaf_registry_key"),
+                    "required_evidence_source_types": list(pair.get("required_evidence_source_types") or []),
+                    "source_types_attempted": list(pair.get("source_types_attempted") or []),
+                    "resolving_source_obtained": bool(pair.get("resolving_source_obtained")),
+                    "target_reachable_under_current_plan": pair.get("target_reachable_under_current_plan", True),
+                    "confidence_ceiling_under_current_evidence": pair.get("confidence_ceiling_under_current_evidence"),
+                    "next_required_source_type": pair.get("next_required_source_type"),
+                    "required_route": pair.get("required_route") or pair.get("required_evidence_route"),
+                    "action_type": pair.get("action_type"),
+                    "action_id": pair.get("action_id"),
+                    "action_executor": pair.get("action_executor"),
+                    "action_result_trace": list(pair.get("action_result_trace") or []),
+                    "proposal_source": pair.get("proposal_source"),
+                    "live_call_id": pair.get("live_call_id"),
+                    "failure_analysis": pair.get("failure_analysis"),
+                    "strategy_change": pair.get("strategy_change") or pair.get("refinement_reason"),
+                    "accepted_query_or_action_id": pair.get("accepted_query_or_action_id"),
+                }
+    accepted_by_query = {}
+    useful_by_query = {}
+    for record in unique_records:
+        key = (
+            record.get("triggered_by_claim_id"),
+            record.get("evidence_request_id"),
+            query_hash(record.get("query")),
+            record.get("database"),
+        )
+        accepted_by_query[key] = accepted_by_query.get(key, 0) + 1
+        impact = classify_fetched_record_impact(record, unresolved_requests=unresolved_requests)
+        if (
+            impact.get("resolves_missing_evidence")
+            or impact.get("changes_support_verdict")
+            or impact.get("changes_ranking_reliability")
+        ):
+            useful_by_query[key] = useful_by_query.get(key, 0) + 1
+
+    attempts = list(manifest.get("attempts", []) or [])
+    for log in logs:
+        claim_id = log.get("triggered_by_claim_id")
+        request_id = log.get("evidence_request_id")
+        query = log.get("query")
+        source = log.get("database")
+        qhash = query_hash(query)
+        key = (claim_id, request_id, qhash, source)
+        accepted = accepted_by_query.get(key, 0)
+        useful = useful_by_query.get(key, 0)
+        result_count = int(log.get("result_count") or 0)
+        manual_review = any(
+            classify_fetched_record_impact(record, unresolved_requests=unresolved_requests).get("contradiction_or_caution_candidate")
+            for record in unique_records
+            if (
+                record.get("triggered_by_claim_id"),
+                record.get("evidence_request_id"),
+                query_hash(record.get("query")),
+                record.get("database"),
+            ) == key
+        )
+        duplicate_only = bool(log.get("duplicate_only_count") or log.get("duplicates_only"))
+        matching_trace_records = {
+            fetch_record_key(record): record
+            for record in trace_records
+            if (
+                record.get("triggered_by_claim_id"),
+                record.get("evidence_request_id"),
+                query_hash(record.get("query")),
+                record.get("database"),
+            ) == key
+        }.values()
+        after_identity = 0
+        after_domain = 0
+        after_directness = 0
+        rejection_counts = {}
+        for record in matching_trace_records:
+            screen = record.get("pre_pdf_screen") or {}
+            identity_pass = bool(screen.get("metadata_identity_pass"))
+            domain_pass = identity_pass and bool(screen.get("domain_pass"))
+            directness_pass = domain_pass and bool(screen.get("directness_pass"))
+            after_identity += int(identity_pass)
+            after_domain += int(domain_pass)
+            after_directness += int(directness_pass)
+            if screen.get("skip_reason"):
+                reason = canonical_refinement_reason(screen.get("skip_reason"))
+                rejection_counts[reason] = rejection_counts.get(reason, 0) + 1
+        normalized_query = normalize_query_text(query)
+        query_metadata = query_metadata_by_text.get((claim_id, normalized_query), {})
+        source_error = str(log.get("error") or "").strip() or None
+        source_failed = bool(
+            source_error or str(log.get("status") or "").lower() in {"search_failed", "failed"}
+        )
+        if source_failed:
+            # A transport/API error is not a zero-result literature search.
+            # Keep it as an executable backend attempt so the controller can
+            # retry/replace the source and the score verdict cannot count it
+            # as comprehensive coverage.
+            status = "source_failure"
+        elif not log.get("executed", True):
+            status = log.get("status") or "skipped"
+        elif manual_review:
+            status = "manual_review_required"
+        elif useful and accepted > useful:
+            status = "partially_resolved"
+        elif useful:
+            status = "resolved"
+        elif accepted:
+            status = "no_useful_records"
+        elif duplicate_only:
+            status = "duplicate_only"
+        elif result_count:
+            status = "no_useful_records"
+        else:
+            route_type = (
+                log.get("required_route")
+                or query_metadata.get("required_route")
+                or "external_literature_route"
+            )
+            if log.get("more_fetching_can_help") is True or log.get("next_action"):
+                status = "pending_next_iteration"
+            elif route_type == "external_database_route":
+                status = "blocked_missing_database_executor"
+            elif route_type == "external_experimental_route":
+                status = "experimental_evidence_required"
+            else:
+                status = "literature_route_exhausted"
+        iteration_number = int(log.get("query_iteration") or 1)
+        canonical_metadata = compare_scores.canonical_attempt_metadata(
+            {
+                **query_metadata,
+                **log,
+                "claim_id": claim_id,
+                "leaf_claim_id": log.get("leaf_claim_id") or query_metadata.get("leaf_claim_id"),
+                "query": query,
+                "normalized_query": normalized_query,
+                "executed": log.get("executed", True),
+            },
+            claim_id=claim_id,
+        )
+        canonical_record = build_canonical_query_record(
+            {
+                **query_metadata,
+                **log,
+                "claim_id": claim_id,
+                "leaf_claim_id": log.get("leaf_claim_id") or query_metadata.get("leaf_claim_id"),
+                "query": query,
+                "normalized_query": normalized_query,
+                "evidence_request_id": request_id,
+            },
+            {
+                "claim_id": claim_id,
+                "leaf_claim_id": log.get("leaf_claim_id") or query_metadata.get("leaf_claim_id") or claim_id,
+                "candidate_id": query_metadata.get("candidate_id") or sample,
+                "claim_type": query_metadata.get("claim_type"),
+                "evidence_request_id": request_id,
+                "required_evidence_route": query_metadata.get("required_route") or "literature",
+            },
+            iteration=iteration_number,
+            position=int(log.get("slot_position") or 1),
+            state="executed" if log.get("executed", True) else "skipped",
+            run_id=run_id,
+            scope="current_run",
+        )
+        query_reason = query_reason_by_text.get((claim_id, normalized_query), "exact_candidate_domain_query")
+        fallback_logical_id = "logical-" + hashlib.sha256(
+            f"{claim_id}|{request_id}|{iteration_number}|{qhash}".encode("utf-8")
+        ).hexdigest()[:20]
+        backend_request_ids = list(canonical_record.get("backend_request_ids") or [])
+        fallback_backend_request_id = hashlib.sha256(
+            f"{claim_id}|{request_id}|{source}|{log.get('logical_query_id')}|{log.get('query_iteration') or 1}|{qhash}".encode("utf-8")
+        ).hexdigest()[:20]
+        backend_request_id = (
+            log.get("backend_request_id")
+            or next(iter(backend_request_ids), None)
+            or fallback_backend_request_id if log.get("executed", True) else None
+        )
+        if backend_request_id and backend_request_id not in backend_request_ids:
+            backend_request_ids.append(backend_request_id)
+        attempts.append({
+            "sample": sample,
+            "claim_id": claim_id,
+            "leaf_claim_id": log.get("leaf_claim_id") or query_metadata.get("leaf_claim_id") or claim_id,
+            "evidence_request_id": request_id,
+            "normalized_query": normalize_query_text(query),
+            "query_hash": qhash,
+            "slot_id": log.get("slot_id"),
+            "logical_query_id": (
+                log.get("logical_query_id")
+                or query_metadata.get("logical_query_id")
+                or fallback_logical_id
+            ),
+            "logical_query_text": query_metadata.get("logical_query_text") or query,
+            "backend_call_id": (log.get("backend_call_id") or backend_request_id)
+            if log.get("executed", True) else None,
+            "planned": bool(log.get("planned", True)),
+            "executed": bool(log.get("executed", True)),
+            "source": source,
+            "timestamp": utc_now(),
+            "records_found": result_count,
+            "records_accepted": accepted,
+            "records_useful_for_claim": useful,
+            "query_iteration": int(log.get("query_iteration") or 1),
+            "query_reason": query_reason,
+            **query_metadata,
+            **canonical_metadata,
+            "records_after_identity_filter": after_identity,
+            "records_after_domain_filter": after_domain,
+            "records_after_directness_filter": after_directness,
+            "rejection_reason_counts": rejection_counts,
+            "status": status,
+            "terminal_reason": status if status in {
+                "pending_next_iteration", "blocked_missing_database_executor",
+                "experimental_evidence_required", "literature_route_exhausted",
+                "source_failure",
+            } else None,
+            "source_failure": source_failed,
+            "source_error": source_error,
+            "failure_analysis": source_error or canonical_metadata.get("failure_analysis"),
+            "skip_reason": log.get("skip_reason"),
+            "new_unique_records": int(log.get("new_unique_records") or 0),
+            "new_identity_survivors": int(log.get("new_identity_survivors") or 0),
+            "new_directness_survivors": int(log.get("new_directness_survivors") or 0),
+            "duplicate_record_count": int(log.get("duplicate_record_count") or 0),
+            "cached_source_ids": list(log.get("cached_source_ids") or []),
+            "novelty_stop": bool(log.get("novelty_stop")),
+            "retry_after_days": retry_after_days,
+            "canonical_query_record": canonical_record,
+            "run_id": run_id or canonical_record.get("run_id"),
+            "scope": "current_run",
+            "slot_id": canonical_record.get("slot_id"),
+            "logical_query_id": canonical_record.get("logical_query_id"),
+            "candidate_id": canonical_record.get("candidate_id"),
+            "primary_leaf_claim_id": canonical_record.get("primary_leaf_claim_id"),
+            "leaf_registry_key": canonical_record.get("leaf_registry_key"),
+            "source_types_attempted": canonical_record.get("source_types_attempted") or [],
+            "action_type": canonical_record.get("action_type"),
+            "proposal_source": canonical_record.get("proposal_source"),
+            "normalized_query": canonical_record.get("normalized_query"),
+            "normalized_query_hash": canonical_record.get("normalized_query_hash"),
+            "state": canonical_record.get("state"),
+            "backend_request_ids": backend_request_ids,
+            "action_result_trace": canonical_record.get("action_result_trace") or [],
+            "origin": "current_fetch",
+            "backend_request_id": backend_request_id,
+            "canonical_record_id": None,
+        })
+        attempts[-1]["canonical_record_id"] = "attempt-" + hashlib.sha256(
+            f"{sample}|{attempts[-1].get('logical_query_id')}|{source}|{qhash}".encode("utf-8")
+        ).hexdigest()[:20]
+    manifest["attempts"] = attempts
+    return write_fetch_attempt_manifest(outputs_dir, manifest)
+
+
+def append_database_attempt(outputs_dir: Path, sample: str, request: dict, query: dict, result: dict, run_id=None):
+    """Append a canonical NCBI action to the common execution ledger.
+
+    The common manifest is intentionally shared with literature actions so
+    reconciliation can prove every planned score leaf reached its actual
+    executor.  Database annotation output is not converted into a literature
+    proof row and cannot create a confidence gain by itself.
+    """
+    manifest = load_fetch_attempt_manifest(outputs_dir)
+    query_text = str(
+        query.get("logical_query_text") or query.get("query") or query.get("europe_pmc_query") or ""
+    ).strip()
+    backend_requests = list(result.get("backend_requests") or [])
+    action_trace = list(result.get("action_result_trace") or [])
+    canonical = build_canonical_query_record(
+        {
+            **query,
+            "query": query_text,
+            "europe_pmc_query": query_text,
+            "pubmed_query": query_text,
+            "backend_requests": backend_requests,
+            "action_result_trace": action_trace,
+            "action_type": "authoritative_database_lookup",
+        },
+        request,
+        iteration=int(query.get("query_iteration") or 1),
+        position=int(query.get("slot_position") or 1),
+        state="executed",
+        backend_requests=backend_requests,
+        action_result_trace=action_trace,
+        run_id=run_id,
+        scope="current_run",
+    )
+    terminal_reason = result.get("terminal_reason") or "terminal_unresolved"
+    terminal_detail = (result.get("artifact") or {}).get("terminal_detail")
+    controller_stop_reason = (
+        "independent_sequence_screen_executor_not_configured"
+        if terminal_detail == "independent_sequence_screen_executor_not_configured"
+        else terminal_reason
+    )
+    attempt = {
+        "sample": sample,
+        "claim_id": request.get("claim_id"),
+        "leaf_claim_id": request.get("leaf_claim_id") or request.get("claim_id"),
+        "evidence_request_id": request.get("evidence_request_id"),
+        "normalized_query": canonical.get("normalized_query"),
+        "query_hash": query_hash(query_text),
+        "slot_id": canonical.get("slot_id"),
+        "logical_query_id": canonical.get("logical_query_id"),
+        "logical_query_text": canonical.get("logical_query_text") or query_text,
+        "planned": True,
+        "executed": True,
+        "source": "NCBI GenBank/nuccore",
+        "database": "NCBI GenBank/nuccore",
+        "timestamp": utc_now(),
+        "records_found": int(result.get("records_found") or 0),
+        "records_accepted": 0,
+        "records_useful_for_claim": 0,
+        "records_after_identity_filter": int(result.get("records_after_identity_filter") or 0),
+        "records_after_domain_filter": int(result.get("records_after_domain_filter") or 0),
+        "records_after_directness_filter": int(result.get("records_after_directness_filter") or 0),
+        "query_iteration": int(query.get("query_iteration") or 1),
+        "status": terminal_reason,
+        "terminal_reason": terminal_reason,
+        "terminal_detail": terminal_detail,
+        # A missing screen executor is an actionable capability gap, not
+        # scientific exhaustion of the parallel literature search.
+        "stop_reason": controller_stop_reason,
+        "required_route": "external_database_route",
+        "route": "external_database_route",
+        "action_type": "authoritative_database_lookup",
+        "proposal_source": query.get("proposal_source") or "deterministic",
+        "backend_requests": backend_requests,
+        "backend_request_ids": [
+            item.get("backend_request_id") or item.get("backend_call_id")
+            for item in backend_requests
+            if item.get("backend_request_id") or item.get("backend_call_id")
+        ],
+        "action_result_trace": action_trace,
+        "artifact_path": result.get("artifact_path"),
+        "canonical_query_record": canonical,
+        "run_id": run_id or canonical.get("run_id"),
+        "scope": "current_run",
+        "candidate_id": canonical.get("candidate_id"),
+        "primary_leaf_claim_id": canonical.get("primary_leaf_claim_id"),
+        "leaf_registry_key": canonical.get("leaf_registry_key"),
+        "source_types_attempted": ["authoritative_genome_annotation_database"],
+        "normalized_query_hash": canonical.get("normalized_query_hash"),
+        "state": "executed",
+        "origin": "current_database_lookup",
+    }
+    # The manifest projection is consumed directly by the score ledger.  Keep
+    # the immutable canonical fields at this level as well as in the nested
+    # record so reconciliation cannot drop route/leaf ownership metadata.
+    for field in (
+        "claim_type", "evidence_domain", "required_section_domain",
+        "required_domain", "strategy_class", "action_id", "action_executor",
+        "live_call_id", "failure_analysis", "strategy_change",
+        "accepted_query_or_action_id", "target_leaf_claim_ids",
+    ):
+        attempt[field] = canonical.get(field)
+    attempt["backend_request_id"] = next(iter(attempt["backend_request_ids"]), None)
+    attempt["backend_call_id"] = attempt["backend_request_id"]
+    attempt["canonical_record_id"] = "attempt-" + hashlib.sha256(
+        f"{sample}|{attempt.get('logical_query_id')}|NCBI|{attempt.get('query_hash')}".encode("utf-8")
+    ).hexdigest()[:20]
+    manifest.setdefault("attempts", []).append(attempt)
+    return write_fetch_attempt_manifest(outputs_dir, manifest), attempt
+
+
+def deduplicate_query_slot_records(records):
+    """Keep one canonical slot record, preferring an executed/generated slot."""
+    by_slot = {}
+    order = []
+    for record in records or []:
+        slot_id = record.get("slot_id")
+        if not slot_id:
+            continue
+        if slot_id not in by_slot:
+            by_slot[slot_id] = dict(record)
+            order.append(slot_id)
+            continue
+        existing = by_slot[slot_id]
+        if existing.get("state") == "skipped" and record.get("state") in {"generated", "executed"}:
+            by_slot[slot_id] = dict(record)
+            continue
+        for field, value in record.items():
+            if existing.get(field) in (None, "", [], {}) and value not in (None, "", [], {}):
+                existing[field] = value
+    return [by_slot[slot_id] for slot_id in order]
+
+
+def rewrite_targeted_plans_after_dedup(samples, unique_query_pairs, duplicate_rejections, planned_slot_records):
+    """Make the serialized fetch plan exactly match canonical query ownership."""
+    kept_by_slot = {
+        row.get("slot_id"): row for row in unique_query_pairs if row.get("slot_id")
+    }
+    rejection_by_slot = {
+        row.get("slot_id"): row for row in duplicate_rejections if row.get("slot_id")
+    }
+    targets_by_primary = {}
+    for rejection in duplicate_rejections or []:
+        primary_slot = rejection.get("primary_slot_id")
+        target_leaf = rejection.get("leaf_claim_id")
+        if primary_slot and target_leaf:
+            targets_by_primary.setdefault(primary_slot, set()).add(target_leaf)
+    for slot_id, target_leaves in targets_by_primary.items():
+        if slot_id in kept_by_slot:
+            kept_by_slot[slot_id]["target_leaf_claim_ids"] = sorted(set(
+                kept_by_slot[slot_id].get("target_leaf_claim_ids") or []
+            ) | target_leaves)
+
+    for sample_plan in samples:
+        plan_name = sample_plan.get("targeted_query_plan")
+        if not plan_name:
+            continue
+        path = Path(plan_name)
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        rewritten_requests = []
+        for request in payload.get("requests", []) or []:
+            kept_queries = []
+            for raw_query in request.get("suggested_queries", []) or []:
+                query = dict(raw_query) if isinstance(raw_query, dict) else {
+                    "europe_pmc_query": str(raw_query or ""),
+                    "pubmed_query": str(raw_query or ""),
+                }
+                slot_id = query.get("slot_id")
+                if slot_id in kept_by_slot:
+                    canonical = kept_by_slot[slot_id]
+                    query.update({
+                        "logical_query_id": canonical.get("logical_query_id"),
+                        "logical_query_text": canonical.get("logical_query_text") or canonical.get("europe_pmc_query"),
+                        "candidate_id": canonical.get("candidate_id"),
+                        "primary_leaf_claim_id": canonical.get("primary_leaf_claim_id") or canonical.get("leaf_claim_id"),
+                        "required_domain": canonical.get("required_domain"),
+                        "strategy_class": canonical.get("strategy_class"),
+                        "normalized_query_hash": canonical.get("normalized_query_hash"),
+                        "target_leaf_claim_ids": canonical.get("target_leaf_claim_ids") or [canonical.get("leaf_claim_id")],
+                    })
+                    kept_queries.append(query)
+                    continue
+                rejection = rejection_by_slot.get(slot_id)
+                if rejection:
+                    planned_slot_records.append({
+                        "slot_id": slot_id,
+                        "claim_id": rejection.get("claim_id") or request.get("claim_id"),
+                        "leaf_claim_id": rejection.get("leaf_claim_id") or request.get("leaf_claim_id"),
+                        "primary_leaf_claim_id": rejection.get("primary_leaf_claim_id") or rejection.get("leaf_claim_id"),
+                        "candidate_id": rejection.get("candidate_id") or request.get("candidate_id"),
+                        "required_domain": rejection.get("required_domain") or request.get("evidence_domain"),
+                        "strategy_class": rejection.get("strategy_class") or "deterministic_base_search",
+                        "normalized_query_hash": rejection.get("normalized_query_hash") or query_hash(query.get("europe_pmc_query")),
+                        "evidence_request_id": rejection.get("evidence_request_id") or request.get("evidence_request_id"),
+                        "iteration": int(rejection.get("iteration") or payload.get("iteration") or 1),
+                        "position": int(query.get("slot_position") or 0),
+                        "state": "skipped",
+                        "logical_query_id": rejection.get("logical_query_id"),
+                        "query_text": query.get("europe_pmc_query") or query.get("query"),
+                        "source": "candidate_wide_query_deduplication",
+                        "stop_reason": rejection.get("reason") or "candidate_wide_duplicate_query",
+                        "reason": rejection.get("reason") or "candidate_wide_duplicate_query",
+                        "propagation_reason": "candidate_wide_duplicate_query",
+                        "primary_slot_id": rejection.get("primary_slot_id"),
+                    })
+            if kept_queries:
+                rewritten_requests.append({**request, "suggested_queries": kept_queries})
+        payload["requests"] = rewritten_requests
+        path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        sample_plan["requests"] = rewritten_requests
+        sample_plan["high_priority_fetchable_request_count"] = len(rewritten_requests)
+        sample_plan["external_fetch_required"] = bool(rewritten_requests)
+    return planned_slot_records
+
+
+def build_evidence_need_plan(args, score_files, iteration=1, prior_iteration_outcomes=None):
+    planner_started = time.perf_counter()
+    planner_timing = {
+        "total_seconds": 0.0,
+        "request_loading_seconds": 0.0,
+        "refinement_seconds": 0.0,
+        "attempt_manifest_filter_seconds": 0.0,
+        "query_generation_seconds": 0.0,
+        "query_slot_materialization_seconds": 0.0,
+        "state_reconciliation_seconds": 0.0,
+        "full_audit_calls": 0,
+        "network_calls": 0,
+        "side_effects": [],
+        "memoized_unchanged_claim_states": 0,
+        "per_sample": [],
+    }
+    policy = execution_policy_for(args)
+    outputs_dir = Path(args.outputs_dir)
+    samples = []
+    targeted_score_files = []
+    database_targeted_score_files = []
+    all_planned_query_pairs = []
+    planned_query_slot_records = []
+    skipped_recent_fetch_attempts = []
+    max_total_backend_queries = getattr(args, "max_targeted_backend_queries_total", None)
+    max_total_query_pairs = None
+    if max_total_backend_queries is not None:
+        max_total_query_pairs = max(0, int(max_total_backend_queries) // 2)
+    query_pair_budget_remaining = max_total_query_pairs
+    query_cap_events = []
+    previous_plan_snapshot = load_json_file(outputs_dir / "evidence_need_plan.json") if int(iteration or 1) > 1 else {}
+    previous_planner_state_cache = (previous_plan_snapshot.get("planner_state_cache") or {}) if isinstance(previous_plan_snapshot, dict) else {}
+    planner_state_cache = {}
+
+    for score_file in score_files:
+        sample_started = time.perf_counter()
+        sample_timing = {
+            "sample": sample_from_score(score_file),
+            "request_loading_seconds": 0.0,
+            "refinement_seconds": 0.0,
+            "attempt_manifest_filter_seconds": 0.0,
+            "query_generation_seconds": 0.0,
+            "query_slot_materialization_seconds": 0.0,
+            "state_reconciliation_seconds": 0.0,
+        }
+        sample = sample_from_score(score_file)
+        phase_started = time.perf_counter()
+        request_path, request_payload = load_missing_evidence_requests(outputs_dir, sample)
+        raw_requests = list(request_payload.get("requests", []) or [])
+        try:
+            score_payload_for_contract = json.loads(Path(score_file).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            score_payload_for_contract = {}
+        candidate_identity_terms = score_identity_terms(score_payload_for_contract, sample)
+        raw_requests = ensure_independent_score_leaf_requests(
+            sample,
+            score_payload_for_contract,
+            raw_requests,
+        )
+        annotated_requests = [
+            add_speed_budget_to_request(
+                args,
+                {
+                    **annotate_request_fetchability(request_payload.get("sample") or sample, request),
+                    "candidate_id": request.get("candidate_id") or sample,
+                    "candidate_identity_terms": candidate_identity_terms,
+                },
+            )
+            for request in raw_requests
+            if request.get("status", "open") in {"open", "persistent_missing"}
+        ]
+        sample_timing["request_loading_seconds"] += time.perf_counter() - phase_started
+        for request in annotated_requests:
+            state_key = hashlib.sha256(json.dumps({
+                "claim_id": request.get("claim_id"),
+                "status": request.get("status"),
+                "current_confidence": request.get("current_confidence"),
+                "suggested_queries": [
+                    query.get("europe_pmc_query") or query.get("pubmed_query") or query.get("query")
+                    if isinstance(query, dict) else str(query)
+                    for query in request.get("suggested_queries") or []
+                ],
+                "records_found": request.get("records_found"),
+                "directness_survivors": request.get("records_after_directness_filter"),
+            }, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:24]
+            planner_state_cache[state_key] = {
+                "claim_id": request.get("claim_id"),
+                "iteration": int(iteration or 1),
+            }
+            if state_key in previous_planner_state_cache:
+                planner_timing["memoized_unchanged_claim_states"] += 1
+        fetchable = [
+            request for request in annotated_requests
+            if request.get("request_type") == "fetchable_literature_gap"
+            and request.get("fetch_allowed") is True
+            and request.get("priority") == "high"
+            and request.get("suggested_queries")
+        ]
+        database_executor = executor_for_route("external_database_route")
+        database_requests = [
+            {
+                **request,
+                "independent_sequence_screen": independent_sequence_screen_configuration(args),
+                "required_evidence_route": "external_database_route",
+                "executor_name": database_executor["executor"],
+                "executor_available": bool(database_executor["available"]),
+                "execution_kind": database_executor["execution_kind"],
+                "fetch_allowed": False,
+            }
+            for request in annotated_requests
+            if database_executor["available"] is True
+            and (
+                request.get("required_evidence_route") == "external_database_route"
+                # Every required score leaf has a literature route *and* an
+                # authoritative genome-annotation route.  The two actions
+                # deliberately use distinct execution records; a successful
+                # database lookup never satisfies literature coverage.
+                or (
+                    request_is_score_critical(request)
+                    and request.get("leaf_registry_key") in {
+                        "amr_virulence", "lysogeny_lifestyle", "transduction_safety",
+                    }
+                )
+            )
+        ]
+        executable_request_ids = {
+            request.get("evidence_request_id") for request in fetchable + database_requests
+        }
+        # Preserve unavailable and non-executable requirements as explicit
+        # skipped slots.  The available database route is materialized below
+        # as a bounded GenBank/nuccore action, never as a literature job.
+        for request in annotated_requests:
+            if request.get("evidence_request_id") in executable_request_ids:
+                continue
+            route_type = request.get("required_evidence_route") or required_route_for_request(request)
+            reason = request.get("fetch_exclusion_reason") or blocked_route_reason(route_type)
+            for position, raw_query in enumerate((request.get("suggested_queries") or [])[:2], start=1):
+                query_text = (
+                    raw_query.get("europe_pmc_query") or raw_query.get("query") or raw_query.get("pubmed_query")
+                    if isinstance(raw_query, dict) else str(raw_query or "")
+                ).strip()
+                planned_query_slot_records.append({
+                    "slot_id": canonical_query_slot_id(request, int(iteration or 1), position, query_text),
+                    "claim_id": request.get("claim_id"),
+                    "leaf_claim_id": request.get("leaf_claim_id") or request.get("claim_id"),
+                    "primary_leaf_claim_id": request.get("leaf_claim_id") or request.get("claim_id"),
+                    "candidate_id": request.get("candidate_id") or sample,
+                    "evidence_request_id": request.get("evidence_request_id"),
+                    "iteration": int(iteration or 1),
+                    "position": position,
+                    "state": "skipped",
+                    "run_id": getattr(args, "current_run_id", None),
+                    "scope": "current_run",
+                    "route_type": route_type,
+                    "required_route": route_type,
+                    "budget_source": request.get("budget_source") or "base",
+                    "logical_query_id": None,
+                    "query_text": query_text,
+                    "normalized_query": normalize_query_text(query_text),
+                    "source": "executor_registry",
+                    "proposal_source": request.get("query_source") or "deterministic",
+                    "action_type": {
+                        "external_literature_route": "keyword_literature_search",
+                        "external_database_route": "authoritative_database_lookup",
+                        "external_experimental_route": "experimental_assay_required",
+                        "internal_provenance_route": "structured_provenance_read",
+                        "manual_review_route": "manual_review_required",
+                    }.get(route_type, "manual_review_required"),
+                    "stop_reason": reason,
+                    "reason": reason,
+                    "skip_reason": reason,
+                    "state_reason_trace": [{"state": "skipped", "reason": reason}],
+                    "executor_name": request.get("executor_name"),
+                    "executor_available": bool(request.get("executor_available")),
+                })
+        fetchable.sort(key=lambda request: (request_budget_priority(request), str(request.get("claim_id") or "")))
+        configured_iteration_cap = getattr(args, "max_queries_per_iteration", None)
+        if configured_iteration_cap is None:
+            configured_iteration_cap = getattr(args, "max_queries_per_claim", 2)
+        logical_query_cap = max(0, int(configured_iteration_cap or 0))
+        fetchable = [
+            {
+                **request,
+                "suggested_queries": list(request.get("suggested_queries") or [])[:logical_query_cap],
+                "logical_query_budget_unit": "total_query_pairs_per_claim_per_iteration",
+                "max_logical_queries_this_iteration": logical_query_cap,
+                "max_backend_calls_this_iteration": logical_query_cap * 2,
+            }
+            for request in fetchable
+            if logical_query_cap > 0
+        ]
+        database_requests = [
+            database_request_for_execution(
+                request,
+                int(iteration or 1),
+                run_id=getattr(args, "current_run_id", None),
+            )
+            for request in database_requests
+        ]
+        # A database identity lookup is a bounded one-shot action per leaf and
+        # run.  Its terminal result remains in the manifest for later
+        # literature iterations; repeating the same lookup is not a novel
+        # evidence strategy.
+        if int(iteration or 1) > 1:
+            database_requests = []
+        for request in database_requests:
+            for position, query in enumerate(request.get("suggested_queries") or [], start=1):
+                planned_query_slot_records.append({
+                    "slot_id": query.get("slot_id"),
+                    "claim_id": request.get("claim_id"),
+                    "leaf_claim_id": request.get("leaf_claim_id") or request.get("claim_id"),
+                    "primary_leaf_claim_id": query.get("primary_leaf_claim_id") or request.get("leaf_claim_id") or request.get("claim_id"),
+                    "candidate_id": request.get("candidate_id") or sample,
+                    "required_domain": query.get("required_domain") or request.get("evidence_domain"),
+                    "strategy_class": query.get("strategy_class") or "authoritative_database_lookup",
+                    "normalized_query_hash": query.get("normalized_query_hash"),
+                    "target_leaf_claim_ids": query.get("target_leaf_claim_ids") or [request.get("leaf_claim_id") or request.get("claim_id")],
+                    "evidence_request_id": request.get("evidence_request_id"),
+                    "iteration": int(query.get("query_iteration") or iteration or 1),
+                    "position": position,
+                    "state": "generated",
+                    "run_id": getattr(args, "current_run_id", None),
+                    "scope": "current_run",
+                    "budget_source": request.get("budget_source") or "base",
+                    "logical_query_id": query.get("logical_query_id"),
+                    "query_text": query.get("logical_query_text") or query.get("query"),
+                    "normalized_query": query.get("normalized_query"),
+                    "source": "authoritative_genome_database_executor",
+                    "route": "external_database_route",
+                    "required_route": "external_database_route",
+                    "action_type": "authoritative_database_lookup",
+                    "proposal_source": "deterministic",
+                    "action_result_trace": list(query.get("action_result_trace") or []),
+                    "source_types_attempted": list(query.get("source_types_attempted") or []),
+                    "leaf_registry_key": query.get("leaf_registry_key"),
+                    "required_evidence_source_types": list(query.get("required_evidence_source_types") or []),
+                    "backend_requests": [],
+                    "stop_reason": None,
+                })
+        if int(iteration or 1) > 1:
+            phase_started = time.perf_counter()
+            try:
+                score_payload = json.loads(Path(score_file).read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                score_payload = {}
+            known_claim_ids = {request.get("claim_id") for request in fetchable}
+            for claim_id, outcome in (prior_iteration_outcomes or {}).items():
+                if not claim_belongs_to_sample(claim_id, sample):
+                    continue
+                if claim_id in known_claim_ids or int(outcome.get("records_after_directness_filter") or 0) > 0:
+                    continue
+                recovered = adaptive_retry_request_for_outcome(sample, claim_id, outcome, iteration)
+                if recovered:
+                    fetchable.append(recovered)
+                    known_claim_ids.add(claim_id)
+            fetchable = [
+                request for request in fetchable
+                if claim_belongs_to_sample(request.get("claim_id"), sample)
+            ]
+            fetchable = refine_requests_for_iteration(
+                fetchable,
+                sample,
+                score_payload,
+                prior_iteration_outcomes or {},
+                int(iteration),
+                getattr(args, "max_queries_per_iteration", getattr(args, "max_queries_per_claim", 2)),
+                args=args,
+            )
+            # The score contract owns three independent safety leaves. A
+            # legacy parent request can make one leaf look present before
+            # refinement, then disappear when the parent is filtered. Recover
+            # that leaf explicitly so a pending child cannot be finalized
+            # without its bounded replan executing.
+            planned_claim_ids = {request.get("claim_id") for request in fetchable}
+            for leaf_claim_id in (
+                f"{sample}_AMR_VIRULENCE",
+                f"{sample}_LYSOGENY_MARKERS",
+                f"{sample}_TRANSDUCTION_SAFETY",
+            ):
+                outcome = (prior_iteration_outcomes or {}).get(leaf_claim_id)
+                if (
+                    not outcome
+                    or leaf_claim_id in planned_claim_ids
+                    or int(outcome.get("records_after_directness_filter") or 0) > 0
+                ):
+                    continue
+                recovered = adaptive_retry_request_for_outcome(
+                    sample, leaf_claim_id, outcome, iteration
+                )
+                if not recovered:
+                    continue
+                refined_queries, reason = refined_queries_for_request(
+                    recovered,
+                    sample,
+                    score_payload,
+                    outcome,
+                    int(iteration),
+                    getattr(args, "max_queries_per_iteration", getattr(args, "max_queries_per_claim", 2)),
+                    args=args,
+                )
+                if refined_queries:
+                    recovered.update({
+                        "suggested_queries": refined_queries,
+                        "reason": reason,
+                        "query_iteration": int(iteration),
+                        "refined_from_iteration": int(iteration) - 1,
+                        "query_diff_reason": refined_queries[0].get("query_diff_reason"),
+                        "refinement_trigger": refined_queries[0].get("refinement_trigger"),
+                        "llm_query_replanner": refined_queries[0].get("llm_query_replanner"),
+                    })
+                    fetchable.append(recovered)
+                    planned_claim_ids.add(leaf_claim_id)
+            base_iteration_limit = int(getattr(args, "base_max_targeted_iterations", 2) or 2)
+            for request in fetchable:
+                request["budget_source"] = "base" if int(iteration or 1) <= base_iteration_limit else "adaptive_extension"
+                if request["budget_source"] == "adaptive_extension":
+                    outcome = (prior_iteration_outcomes or {}).get(request.get("claim_id"), {})
+                    request["extension_reason"] = adaptive_extension_reason_for_outcome(
+                        request.get("claim_id"), outcome
+                    )
+                    if not request["extension_reason"]:
+                        request["extension_reason"] = "adaptive_extension_novel_strategy_registered"
+            sample_timing["refinement_seconds"] += time.perf_counter() - phase_started
+        if int(iteration or 1) > 2:
+            fetchable = [
+                request for request in fetchable
+                if outcome_supports_adaptive_extension(
+                    (prior_iteration_outcomes or {}).get(request.get("claim_id"))
+                )
+            ]
+            fetchable.sort(key=lambda request: (request_budget_priority(request), str(request.get("claim_id") or "")))
+        # Apply the score-leaf fallback after all parent-request filtering.
+        # Otherwise a legacy parent request can be retained early, filtered
+        # later, and leave its required child without an executable replan.
+        planned_claim_ids = {request.get("claim_id") for request in fetchable}
+        for leaf_claim_id, domain_terms in (
+            (f"{sample}_AMR_VIRULENCE", "exact genome antibiotic resistance virulence"),
+            (f"{sample}_LYSOGENY_MARKERS", "exact phage lysogeny integrase"),
+            (f"{sample}_TRANSDUCTION_SAFETY", "transduction horizontal gene transfer"),
+        ):
+            outcome = (prior_iteration_outcomes or {}).get(leaf_claim_id)
+            if (
+                not outcome
+                or leaf_claim_id in planned_claim_ids
+                or int(outcome.get("records_after_directness_filter") or 0) > 0
+            ):
+                continue
+            recovered = adaptive_retry_request_for_outcome(
+                sample, leaf_claim_id, outcome, iteration
+            )
+            if not recovered:
+                continue
+            recovered.update({
+                "suggested_queries": [
+                    f'"{sample}" {domain_terms}',
+                    f'"{sample}" {domain_terms.split()[0]} safety',
+                ],
+                "reason": "score_leaf_replan_recovered_after_parent_filter",
+                "query_iteration": int(iteration),
+                "refined_from_iteration": int(iteration) - 1,
+                "query_diff_reason": "score_leaf_replan_recovered_after_parent_filter",
+                "refinement_trigger": "zero_usable_evidence_links",
+                "llm_query_replanner": {
+                    "triggered": True,
+                    "replan_required": True,
+                    "replanner_requested": True,
+                    "replanner_executed": True,
+                    "replanner_type": "deterministic_query_refinement",
+                    "proposals_generated": 2,
+                    "proposals_accepted": 2,
+                    "status": "ok",
+                    "skip_or_failure_reason": None,
+                    "confidence_effect": 0.0,
+                },
+            })
+            fetchable.append(recovered)
+            planned_claim_ids.add(leaf_claim_id)
+        phase_started = time.perf_counter()
+        fetchable, skipped_queries = filter_request_queries_by_attempt_manifest(
+            args,
+            outputs_dir,
+            sample,
+            fetchable,
+        )
+        sample_timing["attempt_manifest_filter_seconds"] += time.perf_counter() - phase_started
+        fetchable, query_cap_event = trim_requests_to_query_pair_budget(fetchable, query_pair_budget_remaining)
+        if query_cap_event:
+            query_cap_event = {**query_cap_event, "sample": sample}
+            query_cap_events.append(query_cap_event)
+            query_pair_budget_remaining = query_cap_event["query_pairs_remaining"]
+        # Materialize the exact slot IDs that the fetcher will receive.  The
+        # fetcher preserves supplied IDs; leaving strings here makes it
+        # regenerate legacy positional IDs and splits planner/fetch lineage.
+        phase_started = time.perf_counter()
+        fetchable = [
+            canonicalize_request_query_slots(request, int(iteration or 1), run_id=getattr(args, "current_run_id", None))
+            for request in fetchable
+        ]
+        fetchable = [request for request in fetchable if request.get("suggested_queries")]
+        sample_timing["query_slot_materialization_seconds"] += time.perf_counter() - phase_started
+        fetchable_ids = {request.get("evidence_request_id") for request in fetchable}
+        fetchable = [
+            {
+                **request,
+                "fetched": True,
+                "why_fetched": "ranking_critical_direct_separator_or_explicit_optional_request",
+            }
+            for request in fetchable
+        ]
+        annotated_requests = [
+            {
+                **request,
+                "fetched": request.get("evidence_request_id") in fetchable_ids,
+                "database_scheduled": request.get("evidence_request_id") in {
+                    database_request.get("evidence_request_id") for database_request in database_requests
+                },
+                "why_fetched": (
+                    "ranking_critical_direct_separator_or_explicit_optional_request"
+                    if request.get("evidence_request_id") in fetchable_ids
+                    else None
+                ),
+                "why_not_fetched": (
+                    None if request.get("evidence_request_id") in {
+                        database_request.get("evidence_request_id") for database_request in database_requests
+                    } else request.get("why_not_fetched")
+                    or request.get("fetch_exclusion_reason")
+                    or request.get("stop_reason")
+                    or (
+                        "recent_fetch_attempt_suppressed_retry"
+                        if request.get("request_type") == "fetchable_literature_gap"
+                        and request.get("fetch_allowed") is True
+                        and request.get("evidence_request_id") not in fetchable_ids
+                        else None
+                    )
+                ),
+            }
+            for request in annotated_requests
+        ]
+        request_payload = {**request_payload, "requests": annotated_requests}
+        skipped_recent_fetch_attempts.extend(skipped_queries)
+        for skipped_query in skipped_queries:
+            position = int(skipped_query.get("slot_position") or 1)
+            planned_query_slot_records.append({
+                "slot_id": canonical_query_slot_id(
+                    skipped_query,
+                    int(iteration or 1),
+                    position,
+                    skipped_query.get("query_text") or skipped_query.get("normalized_query") or "skipped-query",
+                ),
+                "claim_id": skipped_query.get("claim_id"),
+                "leaf_claim_id": skipped_query.get("leaf_claim_id") or skipped_query.get("claim_id"),
+                "evidence_request_id": skipped_query.get("evidence_request_id"),
+                "iteration": int(iteration or 1),
+                "position": position,
+                "state": "skipped",
+                "run_id": getattr(args, "current_run_id", None),
+                "scope": "current_run",
+                "budget_source": "base" if int(iteration or 1) <= int(getattr(args, "base_max_targeted_iterations", 2) or 2) else "adaptive_extension",
+                "extension_reason": skipped_query.get("extension_reason"),
+                "logical_query_id": skipped_query.get("logical_query_id"),
+                "query_text": skipped_query.get("query_text"),
+                "source": "fetch_attempt_manifest",
+                "stop_reason": skipped_query.get("reason") or "recent_fetch_attempt_suppressed_retry",
+                "reason": skipped_query.get("reason") or "recent_fetch_attempt_suppressed_retry",
+                "suppression_reason": "retry_manifest_suppressed",
+                "budget_state": "available_but_suppressed",
+            })
+        targeted_plan = None
+        if fetchable:
+            targeted_plan = write_targeted_query_plan(outputs_dir, sample, fetchable, iteration=iteration)
+            targeted_score_files.append(str(score_file))
+            phase_started = time.perf_counter()
+            all_planned_query_pairs.extend(
+                planned_query_pairs_for_requests(
+                    fetchable,
+                    max_queries_per_claim=getattr(args, "max_queries_per_claim", 5),
+                    run_id=getattr(args, "current_run_id", None),
+                )
+            )
+            sample_timing["query_generation_seconds"] += time.perf_counter() - phase_started
+            for request in fetchable:
+                request_cap = int(request.get("max_logical_queries_this_iteration") or logical_query_cap or 0)
+                generated_for_request = min(request_cap, len(request.get("suggested_queries") or []))
+                for slot_index in range(generated_for_request, request_cap):
+                    planned_query_slot_records.append({
+                        "slot_id": f"{request.get('claim_id')}::iteration-{int(request.get('query_iteration') or iteration or 1)}::position-{slot_index + 1}",
+                        "claim_id": request.get("claim_id"),
+                        "leaf_claim_id": request.get("leaf_claim_id") or request.get("claim_id"),
+                        "evidence_request_id": request.get("evidence_request_id"),
+                        "iteration": int(request.get("query_iteration") or iteration or 1),
+                        "position": slot_index + 1,
+                        "state": "skipped",
+                        "run_id": getattr(args, "current_run_id", None),
+                        "scope": "current_run",
+                        "budget_source": request.get("budget_source") or "base",
+                        "extension_reason": request.get("extension_reason"),
+                        "logical_query_id": None,
+                        "query_text": None,
+                        "source": "deterministic",
+                        "stop_reason": request.get("ungenerated_slot_reason") or "no_query_variant_generated_for_claim_slot",
+                        "query_iteration": int(request.get("query_iteration") or iteration or 1),
+                        "slot_index": slot_index + 1,
+                        "reason": request.get("ungenerated_slot_reason") or "no_query_variant_generated_for_claim_slot",
+                        "budget_state": "base_budget_exhausted" if request.get("ungenerated_slot_reason") == "base_budget_exhausted" else "available",
+                    })
+        if database_requests:
+            database_targeted_score_files.append(str(score_file))
+
+        if query_cap_event and query_cap_event.get("dropped_query_pairs"):
+            planned_query_slot_records.extend(query_cap_event.get("dropped_query_slots") or [])
+
+        sample_timing["total_seconds"] = round(time.perf_counter() - sample_started, 6)
+        sample_timing = {
+            key: round(value, 6) if isinstance(value, (int, float)) else value
+            for key, value in sample_timing.items()
+        }
+        planner_timing["per_sample"].append(sample_timing)
+        samples.append({
+            "sample": sample,
+            "score_file": str(score_file),
+            "preflight_request_file": str(request_path),
+            "targeted_query_plan": str(targeted_plan) if targeted_plan else None,
+            "request_count": len(request_payload.get("requests", []) or []),
+            "request_type_counts": request_type_counts(request_payload.get("requests", [])),
+            "non_fetchable_requests": [
+                request for request in request_payload.get("requests", []) or []
+                if request.get("request_type") != "fetchable_literature_gap"
+                or request.get("fetch_allowed") is not True
+            ],
+            "high_priority_fetchable_request_count": len(fetchable),
+            "external_fetch_required": bool(fetchable),
+            "requests": fetchable,
+            "database_requests": database_requests,
+            "database_execution_required": bool(database_requests),
+            "skipped_recent_fetch_attempts": skipped_queries,
+            "notes": {
+                "raw_score_fields": (
+                    "DELFI marker and arithmetic fields remain reported claims and diagnostics; "
+                    "external literature/database routes are required for score-critical contradictions and ranking separators."
+                )
+            },
+            "planner_timing": sample_timing,
+        })
+
+    phase_started = time.perf_counter()
+    unique_planned_query_pairs, query_deduplication = query_utils.deduplicate_query_pairs(
+        all_planned_query_pairs,
+        max_results=getattr(args, "max_results", 8),
+    )
+    planner_timing["query_generation_seconds"] += time.perf_counter() - phase_started
+    planned_query_slot_records = rewrite_targeted_plans_after_dedup(
+        samples,
+        unique_planned_query_pairs,
+        query_deduplication.get("duplicate_query_rejections") or [],
+        planned_query_slot_records,
+    )
+    semantic_rejected_slots = []
+    for rejected in query_deduplication.get("duplicate_query_rejections") or []:
+        semantic_rejected_slots.append({
+            "slot_id": rejected.get("slot_id") or (
+                f"{rejected.get('claim_id')}::iteration-{int(rejected.get('iteration') or iteration or 1)}::semantic-rejected::"
+                f"{normalize_query_text(rejected.get('query'))}"
+            ),
+            "claim_id": rejected.get("claim_id"),
+            "leaf_claim_id": rejected.get("leaf_claim_id") or rejected.get("claim_id"),
+            "primary_leaf_claim_id": rejected.get("primary_leaf_claim_id") or rejected.get("leaf_claim_id") or rejected.get("claim_id"),
+            "candidate_id": rejected.get("candidate_id"),
+            "required_domain": rejected.get("required_domain"),
+            "strategy_class": rejected.get("strategy_class") or "deterministic_base_search",
+            "normalized_query_hash": rejected.get("normalized_query_hash") or query_hash(rejected.get("query")),
+            "evidence_request_id": rejected.get("evidence_request_id"),
+            "iteration": int(rejected.get("iteration") or iteration or 1),
+            "position": 0,
+            "state": "skipped",
+            "logical_query_id": rejected.get("logical_query_id"),
+            "query_text": rejected.get("query"),
+            "source": "query_semantic_deduplication",
+            "stop_reason": rejected.get("reason"),
+            "reason": rejected.get("reason"),
+            "propagation_reason": "candidate_wide_duplicate_query",
+            "primary_slot_id": rejected.get("primary_slot_id"),
+        })
+    planned_query_slot_records.extend(semantic_rejected_slots)
+    generated_query_pairs = len(unique_planned_query_pairs)
+    planned_query_slots = max(generated_query_pairs, generated_query_pairs + len(planned_query_slot_records))
+    generated_slot_records = [
+        {
+            "slot_id": query.get("slot_id"),
+            "claim_id": query.get("triggered_by_claim_id"),
+            "leaf_claim_id": query.get("leaf_claim_id"),
+            "primary_leaf_claim_id": query.get("primary_leaf_claim_id") or query.get("leaf_claim_id"),
+            "candidate_id": query.get("candidate_id"),
+            "required_domain": query.get("required_domain") or query.get("evidence_domain"),
+            "strategy_class": query.get("strategy_class") or "deterministic_base_search",
+            "normalized_query_hash": query.get("normalized_query_hash"),
+            "target_leaf_claim_ids": query.get("target_leaf_claim_ids") or [query.get("leaf_claim_id")],
+            "evidence_request_id": query.get("evidence_request_id"),
+            "iteration": int(query.get("query_iteration") or iteration or 1),
+            "position": int(query.get("slot_position") or 0),
+            "state": "generated",
+            "budget_source": query.get("budget_source") or "base",
+            "extension_reason": query.get("extension_reason"),
+            "logical_query_id": query.get("logical_query_id"),
+            "query_text": query.get("logical_query_text") or query.get("europe_pmc_query"),
+            "source": query.get("slot_source") or "deterministic",
+            "stop_reason": None,
+            "action_type": query.get("action_type"),
+            "proposal_source": query.get("proposal_source"),
+            "action_result_trace": list(query.get("action_result_trace") or []),
+            "source_types_attempted": list(query.get("source_types_attempted") or []),
+            "leaf_registry_key": query.get("leaf_registry_key"),
+            "required_evidence_source_types": list(query.get("required_evidence_source_types") or []),
+            "required_route": query.get("required_route") or query.get("route"),
+        }
+        for query in unique_planned_query_pairs
+    ]
+    query_slot_records = deduplicate_query_slot_records(
+        generated_slot_records + planned_query_slot_records
+    )
+    generated_query_pairs = len([
+        row for row in query_slot_records
+        if row.get("state") in {"generated", "executed"}
+    ])
+    planned_query_slots = len(query_slot_records)
+    planned_query_slot_records = [
+        row for row in query_slot_records if row.get("state") == "skipped"
+    ]
+    query_deduplication.update({
+        "planned_query_slots": planned_query_slots,
+        "generated_query_pairs": generated_query_pairs,
+        "logical_queries_generated": generated_query_pairs,
+        "planned_query_pairs": generated_query_pairs,
+        "unique_query_variants": generated_query_pairs,
+        "duplicate_query_variants": len([
+            row for row in query_slot_records
+            if row.get("state") == "skipped" and row.get("propagation_reason") == "candidate_wide_duplicate_query"
+        ]),
+        "planned_queries": planned_query_slots * 2,
+        "ungenerated_query_slots": len(planned_query_slot_records),
+        "ungenerated_slot_records": planned_query_slot_records,
+        "planned_backend_requests": planned_query_slots * 2,
+        "logical_query_ids": query_deduplication.get("logical_query_ids") or [],
+        "query_slot_records": query_slot_records,
+    })
+    phase_started = time.perf_counter()
+    previous_plan = previous_plan_snapshot
+    if isinstance(previous_plan, dict) and int(previous_plan.get("iteration") or 0) == int(iteration or 1) - 1:
+        previous_counts = previous_plan.get("query_deduplication") or {}
+        previous_slots = list(previous_counts.get("query_slot_records") or [])
+        query_slot_records = deduplicate_query_slot_records(previous_slots + query_slot_records)
+        generated_slots = [row for row in query_slot_records if row.get("state") in {"generated", "executed"}]
+        generated_ids = [row.get("logical_query_id") for row in generated_slots if row.get("logical_query_id")]
+        generated_texts = {
+            normalize_query_text(row.get("query_text"))
+            for row in generated_slots
+            if row.get("query_text")
+        }
+        generated_count = len(generated_slots)
+        query_deduplication.update({
+            "planned_query_slots": len(query_slot_records),
+            "generated_query_pairs": generated_count,
+            "logical_queries_generated": generated_count,
+            "planned_query_pairs": generated_count,
+            "planned_queries": len(query_slot_records) * 2,
+            "planned_backend_requests": len(query_slot_records) * 2,
+            "backend_requests_planned": len(query_slot_records) * 2,
+            "ungenerated_query_slots": len(query_slot_records) - generated_count,
+            "ungenerated_slot_records": [row for row in query_slot_records if row.get("state") == "skipped"],
+            "unique_query_variants": len(generated_texts),
+            "duplicate_query_variants": max(0, generated_count - len(generated_texts)),
+            "logical_query_ids": sorted(set(generated_ids)),
+            "query_slot_records": query_slot_records,
+        })
+    planner_timing["state_reconciliation_seconds"] += time.perf_counter() - phase_started
+
+    base_iteration_limit = int(getattr(args, "base_max_targeted_iterations", 2) or 2)
+    for slot in query_slot_records:
+        slot["run_id"] = slot.get("run_id") or getattr(args, "current_run_id", None)
+        slot["scope"] = "current_run"
+        slot_iteration = int(slot.get("iteration") or 1)
+        slot["candidate_id"] = slot.get("candidate_id") or canonical_candidate_id(slot)
+        slot["primary_leaf_claim_id"] = slot.get("primary_leaf_claim_id") or slot.get("leaf_claim_id") or slot.get("claim_id")
+        slot["required_domain"] = (
+            slot.get("required_domain")
+            or slot.get("evidence_domain")
+            or slot.get("required_section_domain")
+            or canonical_evidence_domain_for_request(slot)
+        )
+        slot["strategy_class"] = slot.get("strategy_class") or "deterministic_base_search"
+        slot["route"] = slot.get("route") or slot.get("required_evidence_route") or "literature"
+        slot["position"] = max(1, int(slot.get("position") or slot.get("slot_index") or 1))
+        slot["normalized_query"] = slot.get("normalized_query") or normalize_query_text(slot.get("query_text") or "")
+        slot["normalized_query_hash"] = slot.get("normalized_query_hash") or query_hash(slot.get("normalized_query"))
+        slot["target_leaf_claim_ids"] = list(dict.fromkeys(
+            slot.get("target_leaf_claim_ids") or [slot.get("leaf_claim_id") or slot.get("claim_id")]
+        ))
+        slot.setdefault("backend_requests", [])
+        slot.setdefault("stop_reason", slot.get("reason") if slot.get("state") == "skipped" else None)
+        slot.setdefault(
+            "budget_source",
+            "base" if slot_iteration <= base_iteration_limit else "adaptive_extension",
+        )
+        if slot.get("budget_source") == "adaptive_extension" and not slot.get("extension_reason"):
+            slot["extension_reason"] = "adaptive_extension_novel_strategy_registered"
+        slot.update(canonicalize_planner_query_slot(
+            slot,
+            run_id=getattr(args, "current_run_id", None),
+        ))
+
+    replanner_items = list(getattr(args, "_llm_query_replanner_items", []) or [])
+    replanner_items.extend([
+        {
+            "sample": sample_row.get("sample"),
+            "claim_id": request.get("claim_id"),
+            "leaf_claim_id": request.get("leaf_claim_id") or request.get("claim_id"),
+            **(request.get("llm_query_replanner") or {}),
+        }
+        for sample_row in samples
+        for request in sample_row.get("requests") or []
+        if request.get("llm_query_replanner")
+    ])
+    deduplicated_replanner_items = {}
+    for item in replanner_items:
+        key = (item.get("claim_id"), item.get("leaf_claim_id"))
+        deduplicated_replanner_items[key] = item
+    replanner_items = list(deduplicated_replanner_items.values())
+    replanner_planned = [item for item in replanner_items if item.get("replanner_requested", item.get("triggered"))]
+    replanner_executed = [item for item in replanner_planned if item.get("replanner_executed")]
+    for item in replanner_items:
+        executed_slots = [
+            slot for slot in query_slot_records
+            if slot.get("claim_id") == item.get("claim_id")
+            and slot.get("state") == "executed"
+        ]
+        item["logical_queries_executed"] = len({
+            slot.get("logical_query_id") for slot in executed_slots if slot.get("logical_query_id")
+        })
+        item["backend_requests_executed"] = len({
+            request.get("backend_request_id") or request.get("backend_call_id")
+            for slot in executed_slots
+            for request in slot.get("backend_requests") or []
+            if request.get("backend_request_id") or request.get("backend_call_id")
+        })
+    canonical_query_texts = {
+        normalize_query_text(slot.get("query_text"))
+        for slot in query_slot_records
+        if slot.get("query_text")
+    }
+    replanner_materialized = sum(
+        1
+        for item in replanner_executed
+        for variant in item.get("refined_query_variants") or []
+        if normalize_query_text(variant) in canonical_query_texts
+    )
+
+    plan = {
+        "plan_version": EVIDENCE_NEED_PLAN_VERSION,
+        "iteration": int(iteration or 1),
+        "generated_at_utc": utc_now(),
+        "reports_dir": str(Path(args.reports_dir)),
+        "outputs_dir": str(outputs_dir),
+        "minimum_genomic_safety_score": getattr(args, "min_genomic_safety_score", DEFAULT_MIN_GENOMIC_SAFETY_SCORE),
+        "policy_version": getattr(evidence_audit.evidence_policy, "POLICY_VERSION", None),
+        "network_policy": (
+            "Search archived/manual evidence through preflight audit first; run online paper fetch "
+            "only for unresolved high-priority host/therapy/contradiction-style gaps that policy "
+            "marks as fetchable."
+        ),
+        "fetch_scope_policy": {
+            "execution_policy_schema_version": policy.schema_version,
+            "run_profile": policy.run_profile,
+            "precision_profile": getattr(args, "precision_profile", "standard"),
+            "requested_precision_profile": getattr(args, "requested_precision_profile", getattr(args, "precision_profile", "standard")),
+            "attempt_literature_90_for_targetable_claims": bool(getattr(args, "attempt_literature_90_for_targetable_claims", False)),
+            "enable_iterative_fetch": bool(getattr(args, "enable_iterative_fetch", False)),
+            "force_literature_fetch": bool(getattr(args, "force_literature_fetch", False)),
+            "ranking_first": policy.ranking_first,
+            "required_leaf_first": policy.required_leaf_first,
+            "ranking_critical_fetch_requested": bool(getattr(args, "fetch_missing_ranking_critical", False) or getattr(args, "full_clean_rebuild", False)),
+            "optional_separator_fetch_requested": bool(getattr(args, "include_optional_separator_evidence", False)),
+            "full_clean_fetch_requested": bool(getattr(args, "full_clean_rebuild", False)),
+            "fresh_fetch_requested_by_cli": bool(
+                getattr(args, "full_clean_rebuild_requested", False)
+                or getattr(args, "fetch_missing_ranking_critical_requested", False)
+                or getattr(args, "force_fetch", False)
+            ),
+            "default_policy": "ranking-reliability fetches ranking-critical direct-separator evidence only; optional host/therapy separator evidence is opt-in.",
+        },
+        "confidence_thresholds": {
+            "customer_grade_target_confidence": getattr(args, "customer_grade_target_confidence", 0.90),
+            "literature_target_confidence": getattr(
+                args,
+                "literature_target_confidence",
+                getattr(args, "customer_grade_target_confidence", 0.90),
+            ),
+            "research_grade_min_confidence": getattr(args, "research_grade_min_confidence", 0.75),
+            "max_reasonable_confidence_without_direct_evidence": getattr(args, "max_reasonable_confidence_without_direct_evidence", 0.70),
+        },
+        "evidence_improvement_budget": {
+            "base_max_iterations_per_claim": getattr(args, "base_max_targeted_iterations", getattr(args, "max_fetch_iterations_per_claim", 2)),
+            "adaptive_max_iterations_per_claim": getattr(args, "adaptive_max_targeted_iterations", 4),
+            "adaptive_extension_enabled": bool(getattr(args, "adaptive_extension_enabled", False)),
+            "base_max_records_per_iteration": getattr(args, "base_max_records_per_iteration", 5),
+            "adaptive_max_records_per_iteration": getattr(args, "adaptive_max_records_per_iteration", 8),
+            "base_max_fulltexts_per_claim": getattr(args, "base_max_fulltexts_per_claim", 1),
+            "adaptive_max_fulltexts_per_claim": getattr(args, "adaptive_max_fulltexts_per_claim", 3),
+            "base_max_llm_triage_calls_per_claim": 1,
+            "adaptive_max_llm_triage_calls_per_claim": 2,
+            "max_queries_per_claim": getattr(args, "max_queries_per_claim", 2),
+            "max_literature_escalation_queries_per_claim": getattr(args, "max_literature_escalation_queries_per_claim", None),
+            "max_backend_queries_per_claim": getattr(args, "max_backend_queries_per_claim", None),
+            "max_backend_queries_per_candidate": getattr(args, "max_backend_queries_per_candidate", None),
+            "max_backend_queries_total": getattr(args, "max_backend_queries_total", None),
+            "max_queries_per_pair": getattr(args, "max_queries_per_pair", 2),
+            "max_sources_per_claim": getattr(args, "max_sources_per_claim", 5),
+            "max_records_per_claim": getattr(args, "max_records_per_claim", getattr(args, "max_sources_per_claim", 5)),
+            "max_literature_escalation_records_per_claim": getattr(args, "max_literature_escalation_records_per_claim", None),
+            "max_fulltext_per_claim": getattr(args, "max_fulltext_per_claim", None),
+            "max_records_per_pair": getattr(args, "max_records_per_pair", 5),
+            "max_llm_calls_per_claim": getattr(args, "max_llm_calls_per_claim", 1),
+            "max_llm_judgments_per_claim": getattr(args, "max_llm_judgments_per_claim", getattr(args, "max_llm_calls_per_claim", 1)),
+            "max_llm_finalists_per_claim": getattr(args, "max_llm_finalists_per_claim", None),
+            "max_llm_judgments_per_pair": getattr(args, "max_llm_judgments_per_pair", 1),
+            "max_seconds_per_claim": getattr(args, "max_seconds_per_claim", 30),
+            "max_seconds_per_pair": getattr(args, "max_seconds_per_pair", 30),
+            "max_total_improvement_seconds": getattr(args, "max_total_improvement_seconds", 180),
+            "min_expected_confidence_gain": getattr(args, "min_expected_confidence_gain", 0.05),
+            "deterministic_prefilter": bool(getattr(args, "deterministic_prefilter", True)),
+            "judge_finalists_only": bool(getattr(args, "judge_finalists_only", True)),
+            "max_fetch_iterations_per_claim": getattr(args, "max_fetch_iterations_per_claim", None),
+            "max_queries_per_iteration": getattr(args, "max_queries_per_iteration", None),
+            "query_budget_definition": getattr(args, "query_budget_definition", "max_queries_per_iteration is total logical query pairs per claim per iteration; each pair permits up to two backend calls"),
+            "max_backend_calls_per_logical_query": 2,
+            "max_records_per_iteration": getattr(args, "max_records_per_iteration", None),
+            "max_fulltexts_per_claim": getattr(args, "max_fulltexts_per_claim", None),
+            "max_live_llm_per_claim": getattr(args, "max_live_llm_per_claim", None),
+        },
+        "samples": samples,
+        "targeted_score_files": targeted_score_files,
+        "targeted_fetch_required_count": len(targeted_score_files),
+        "database_targeted_score_files": database_targeted_score_files,
+        "database_execution_required_count": len(database_targeted_score_files),
+        "skipped_recent_fetch_attempts": skipped_recent_fetch_attempts,
+        "query_cap_events": query_cap_events,
+        "query_deduplication": query_deduplication,
+        "planner_state_cache": planner_state_cache,
+        "llm_query_replanner": {
+            "enabled": bool(getattr(args, "llm_query_replanner_enabled", False)),
+            "max_calls_per_claim": int(getattr(args, "max_llm_query_replans_per_claim", 1) or 0),
+            "max_calls_total": int(getattr(args, "max_llm_query_replans_total", 12) or 0),
+            "items": replanner_items,
+            "deterministic_query_refinement": {
+                "requested_count": sum(1 for item in replanner_planned if item.get("replanner_type") == "deterministic_query_refinement"),
+                "executed_count": sum(1 for item in replanner_executed if item.get("replanner_type") == "deterministic_query_refinement"),
+            },
+            "live_llm_query_replanner": {
+                "requested_count": sum(1 for item in replanner_planned if item.get("replanner_type") == "live_llm_query_replanner"),
+                "executed_count": sum(1 for item in replanner_executed if item.get("replanner_type") == "live_llm_query_replanner"),
+            },
+            "execution_contract": {
+                "planned_count": len(replanner_planned),
+                "executed_count": len(replanner_executed),
+                "deferred_count": sum(
+                    1 for item in replanner_planned
+                    if not item.get("replanner_executed")
+                    and item.get("skip_or_failure_reason")
+                    in {"optional_budget_reserved_for_score_critical_claims", "budget_exhausted", "disabled"}
+                ),
+                "live_llm_executed_count": sum(1 for item in replanner_executed if item.get("replanner_type") == "live_llm_query_replanner"),
+                "materialized_variant_count": replanner_materialized,
+                "canonical_slot_ids": [
+                    slot.get("slot_id") for slot in query_slot_records if slot.get("slot_id")
+                ],
+                "planned_before_deterministic_extensions": True,
+                "no_materially_new_terminal_allowed_when_unexecuted": True,
+            },
+            "confidence_effect_allowed": False,
+        },
+    }
+    # The planner has no audit, parser, or network side effects.  Keep those
+    # counters explicit so a slow plan cannot be mistaken for hidden evidence work.
+    planner_timing["request_loading_seconds"] = sum(
+        float(row.get("request_loading_seconds") or 0.0) for row in planner_timing["per_sample"]
+    )
+    planner_timing["refinement_seconds"] = sum(
+        float(row.get("refinement_seconds") or 0.0) for row in planner_timing["per_sample"]
+    )
+    planner_timing["attempt_manifest_filter_seconds"] = sum(
+        float(row.get("attempt_manifest_filter_seconds") or 0.0) for row in planner_timing["per_sample"]
+    )
+    planner_timing["query_generation_seconds"] = round(
+        planner_timing["query_generation_seconds"] + sum(
+            float(row.get("query_generation_seconds") or 0.0) for row in planner_timing["per_sample"]
+        ), 6
+    )
+    planner_timing["query_slot_materialization_seconds"] = sum(
+        float(row.get("query_slot_materialization_seconds") or 0.0) for row in planner_timing["per_sample"]
+    )
+    planner_timing["state_reconciliation_seconds"] = sum(
+        float(row.get("state_reconciliation_seconds") or 0.0) for row in planner_timing["per_sample"]
+    )
+    planner_timing["total_seconds"] = round(time.perf_counter() - planner_started, 6)
+    plan["planner_timing"] = planner_timing
+    plan_path = outputs_dir / "evidence_need_plan.json"
+    plan_text = json.dumps(plan, indent=2, ensure_ascii=False)
+    plan_path.write_text(plan_text, encoding="utf-8")
+    artifacts_dir = outputs_dir / "audit_integrity_artifacts"
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    (artifacts_dir / "evidence_need_plan.json").write_text(plan_text, encoding="utf-8")
+    return plan
+
+
+def reconcile_evidence_need_plan_with_fetch_manifest(args, plan: dict):
+    """Record the executed canonical slots that the fetcher actually ran.
+
+    Planning happens once per iteration, while the fetch manifest is appended
+    after each backend call.  The published plan must describe that execution
+    lineage rather than the final planner snapshot alone.  This reconciliation
+    changes accounting only; it cannot create evidence or alter reliability.
+    """
+    outputs_dir = Path(args.outputs_dir)
+    manifest = load_fetch_attempt_manifest(outputs_dir)
+    current_run_id = getattr(args, "current_run_id", None) or plan.get("run_id")
+    started = getattr(args, "current_run_started_at_utc", None)
+
+    def parsed_timestamp(value):
+        try:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            return None
+
+    started_at = parsed_timestamp(started)
+    current_attempts = []
+    for attempt in manifest.get("attempts", []) or []:
+        timestamp = parsed_timestamp(attempt.get("timestamp"))
+        if started_at and (timestamp is None or timestamp < started_at):
+            continue
+        current_attempts.append(attempt)
+    if not current_attempts:
+        return plan
+
+    def slot_id_for(attempt):
+        slot_id = attempt.get("slot_id")
+        if slot_id:
+            return str(slot_id)
+        claim_id = attempt.get("claim_id") or attempt.get("leaf_claim_id") or "unscoped_claim"
+        iteration = int(attempt.get("query_iteration") or 1)
+        query_text = attempt.get("logical_query_text") or attempt.get("normalized_query") or attempt.get("query") or ""
+        return f"{claim_id}::literature::iteration-{iteration}::position-1::{query_hash(query_text)[:20]}"
+
+    grouped = {}
+    for attempt in current_attempts:
+        grouped.setdefault(slot_id_for(attempt), []).append(attempt)
+
+    def route_from(attempt, slot_id):
+        if attempt.get("required_route"):
+            return attempt["required_route"]
+        parts = str(slot_id).split("::")
+        return parts[1] if len(parts) > 1 and parts[1] else "literature"
+
+    def position_from(slot_id):
+        match = re.search(r"::position-(\d+)(?:::|$)", str(slot_id))
+        return int(match.group(1)) if match else 1
+
+    def slot_from_attempts(slot_id, attempts):
+        primary = next((item for item in attempts if item.get("executed", True)), attempts[0])
+        claim_id = primary.get("claim_id") or primary.get("leaf_claim_id") or "unscoped_claim"
+        leaf_claim_id = primary.get("leaf_claim_id") or claim_id
+        iteration = int(primary.get("query_iteration") or 1)
+        query_text = primary.get("logical_query_text") or primary.get("normalized_query") or primary.get("query") or ""
+        normalized = normalize_query_text(query_text)
+        metadata = compare_scores.canonical_attempt_metadata(
+            {**primary, "slot_id": slot_id, "claim_id": claim_id, "leaf_claim_id": leaf_claim_id},
+            claim_id=claim_id,
+        )
+        executed = any(item.get("executed", True) for item in attempts)
+        logical_id = primary.get("logical_query_id") or "logical-" + hashlib.sha256(
+            f"{claim_id}|{iteration}|{normalized}".encode("utf-8")
+        ).hexdigest()[:20]
+        backend_requests = []
+        seen_backend_ids = set()
+        for item in attempts:
+            if not item.get("executed", True):
+                continue
+            backend_id = item.get("backend_request_id") or item.get("backend_call_id") or hashlib.sha256(
+                f"{slot_id}|{item.get('source') or item.get('database') or 'unknown'}".encode("utf-8")
+            ).hexdigest()[:20]
+            if backend_id in seen_backend_ids:
+                continue
+            seen_backend_ids.add(backend_id)
+            backend_requests.append({
+                "backend_request_id": backend_id,
+                "backend_call_id": item.get("backend_call_id") or backend_id,
+                "logical_query_id": logical_id,
+                "leaf_claim_id": leaf_claim_id,
+                "primary_leaf_claim_id": metadata.get("primary_leaf_claim_id") or leaf_claim_id,
+                "candidate_id": item.get("candidate_id") or claim_id.split("_", 1)[0],
+                "required_domain": item.get("required_domain") or item.get("evidence_domain") or "genomic_score",
+                "strategy_class": item.get("strategy_class") or "deterministic_base_search",
+                "normalized_query_hash": item.get("normalized_query_hash") or query_hash(normalized),
+                "slot_id": slot_id,
+                "backend": item.get("source") or item.get("database") or "unknown",
+                "attempt_count": max(1, int(item.get("attempt_count") or 1)),
+            })
+        budget_source = "base" if iteration <= int(getattr(args, "base_max_targeted_iterations", 2) or 2) else "adaptive_extension"
+        slot = {
+            "slot_id": slot_id,
+            "claim_id": claim_id,
+            "leaf_claim_id": leaf_claim_id,
+            "primary_leaf_claim_id": metadata.get("primary_leaf_claim_id") or leaf_claim_id,
+            "target_leaf_claim_ids": metadata.get("target_leaf_claim_ids") or [leaf_claim_id],
+            "candidate_id": primary.get("candidate_id") or claim_id.split("_", 1)[0],
+            "required_domain": primary.get("required_domain") or primary.get("evidence_domain") or "genomic_score",
+            "strategy_class": primary.get("strategy_class") or "deterministic_base_search",
+            "leaf_registry_key": metadata.get("leaf_registry_key"),
+            "required_evidence_source_types": metadata.get("required_evidence_source_types") or [],
+            "source_types_attempted": metadata.get("source_types_attempted") or [],
+            "target_reachable_under_current_plan": metadata.get("target_reachable_under_current_plan", True),
+            "confidence_ceiling_under_current_evidence": metadata.get("confidence_ceiling_under_current_evidence"),
+            "next_required_source_type": metadata.get("next_required_source_type"),
+            "required_route": metadata.get("required_route") or route_from(primary, slot_id),
+            "action_type": metadata.get("action_type"),
+            "action_id": metadata.get("action_id"),
+            "action_executor": metadata.get("action_executor"),
+            "action_result_trace": metadata.get("action_result_trace") or [],
+            "proposal_source": metadata.get("proposal_source") or "deterministic",
+            "iteration": iteration,
+            "position": position_from(slot_id),
+            "state": "executed" if executed else "skipped",
+            "budget_source": budget_source,
+            "extension_reason": "adaptive_extension_novel_strategy_registered" if budget_source == "adaptive_extension" else None,
+            "logical_query_id": logical_id if executed else primary.get("logical_query_id") or logical_id,
+            "query_text": query_text,
+            "normalized_query": normalized,
+            "normalized_query_hash": primary.get("normalized_query_hash") or query_hash(normalized),
+            "source": primary.get("source") or primary.get("database") or "fetch_attempt_manifest",
+            "route": route_from(primary, slot_id),
+            "backend_requests": backend_requests,
+            "run_id": primary.get("run_id") or current_run_id,
+            "scope": (
+                primary.get("scope")
+                if primary.get("scope") in {"current_run", "reused_history"}
+                else "current_run"
+            ),
+            "stop_reason": (
+                None if executed and any(int(item.get("records_found") or 0) for item in attempts)
+                else next((item.get("status") for item in attempts if item.get("status")), "executed" if executed else "skipped")
+            ),
+        }
+        if budget_source == "base":
+            slot.pop("extension_reason", None)
+        return slot
+
+    current_slots = [slot_from_attempts(slot_id, attempts) for slot_id, attempts in grouped.items()]
+    existing_slots = list((plan.get("query_deduplication") or {}).get("query_slot_records") or [])
+    current_ids = {row.get("slot_id") for row in current_slots}
+    retained_slots = [
+        canonicalize_planner_query_slot(
+            row,
+            run_id=current_run_id,
+        )
+        for row in existing_slots
+        if row.get("slot_id") not in current_ids
+    ]
+    slots = deduplicate_query_slot_records(retained_slots + current_slots)
+    generated_slots = [row for row in slots if row.get("state") in {"generated", "executed"}]
+    skipped_slots = [row for row in slots if row.get("state") == "skipped"]
+    generated_texts = {normalize_query_text(row.get("query_text")) for row in generated_slots if row.get("query_text")}
+    query_counts = plan.setdefault("query_deduplication", {})
+    query_counts.update({
+        "planned_query_slots": len(slots),
+        "generated_query_pairs": len(generated_slots),
+        "logical_queries_generated": len(generated_slots),
+        "planned_query_pairs": len(generated_slots),
+        "unique_query_variants": len(generated_texts),
+        "duplicate_query_variants": max(0, len(generated_slots) - len(generated_texts)),
+        "planned_queries": len(slots) * 2,
+        "ungenerated_query_slots": len(skipped_slots),
+        "ungenerated_slot_records": [
+            {**row, "reason": row.get("reason") or row.get("stop_reason") or "slot_not_executed"}
+            for row in skipped_slots
+        ],
+        "planned_backend_requests": len(slots) * 2,
+        "backend_requests_planned": len(slots) * 2,
+        "logical_query_ids": sorted({row.get("logical_query_id") for row in generated_slots if row.get("logical_query_id")}),
+        "query_slot_records": slots,
+    })
+
+    replanner = plan.setdefault("llm_query_replanner", {})
+    items = replanner.get("items") or []
+    for item in items:
+        claim_slots = [row for row in generated_slots if row.get("claim_id") == item.get("claim_id")]
+        item["canonical_slot_ids"] = [row.get("slot_id") for row in claim_slots if row.get("slot_id")]
+        item["logical_queries_executed"] = len({row.get("logical_query_id") for row in claim_slots if row.get("logical_query_id")})
+        item["backend_requests_executed"] = sum(len(row.get("backend_requests") or []) for row in claim_slots)
+        refined = sorted({
+            row.get("query_text") for row in claim_slots
+            if int(row.get("iteration") or 1) > 1 and row.get("query_text")
+        })
+        if refined:
+            item["refined_query_variants"] = refined
+            item["materialized_variant_count"] = len(refined)
+    contract = replanner.setdefault("execution_contract", {})
+    contract["canonical_slot_ids"] = [row.get("slot_id") for row in slots if row.get("slot_id")]
+    contract["materialized_variant_count"] = max(
+        int(contract.get("materialized_variant_count") or 0),
+        sum(1 for row in generated_slots if int(row.get("iteration") or 1) > 1),
+    )
+
+    plan_text = json.dumps(plan, indent=2, ensure_ascii=False)
+    (outputs_dir / "evidence_need_plan.json").write_text(plan_text, encoding="utf-8")
+    artifacts_dir = outputs_dir / "audit_integrity_artifacts"
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    (artifacts_dir / "evidence_need_plan.json").write_text(plan_text, encoding="utf-8")
+    return plan
+
+
+def run_targeted_fetch_phase(args, evidence_need_plan: dict, score_file_by_path: dict, iteration=1):
+    if args.skip_fetch:
+        return {
+            "skipped": True,
+            "reason": "--skip-fetch was supplied",
+            "completed": [],
+            "failures": [],
+            "reaudit_score_files": [],
+        }
+
+    samples_to_fetch = []
+    database_jobs = []
+    for sample_plan in evidence_need_plan.get("samples", []):
+        executable_requests = []
+        for request in sample_plan.get("requests") or []:
+            route_type = request.get("required_evidence_route") or request.get("route_type") or "external_literature_route"
+            executor = executor_for_route(route_type)
+            if route_type == "external_literature_route" and executor.get("available"):
+                executable_requests.append(request)
+        if executable_requests:
+            samples_to_fetch.append({
+                **sample_plan,
+                "requests": executable_requests,
+                "high_priority_fetchable_request_count": len(executable_requests),
+            })
+        for request in sample_plan.get("database_requests") or []:
+            if (
+                request.get("required_evidence_route") == "external_database_route"
+                and request.get("executor_available") is True
+            ):
+                database_jobs.append({
+                    "sample": sample_plan.get("sample"),
+                    "request": request,
+                    "run_id": getattr(args, "current_run_id", None),
+                })
+    slot_records = {
+        row.get("slot_id"): row
+        for row in (evidence_need_plan.get("query_deduplication") or {}).get("query_slot_records") or []
+        if row.get("slot_id")
+    }
+    registration_errors = []
+    for sample_plan in samples_to_fetch:
+        for request in sample_plan.get("requests") or []:
+            for query in request.get("suggested_queries") or []:
+                slot_id = query.get("slot_id") if isinstance(query, dict) else None
+                slot = slot_records.get(slot_id)
+                missing = [
+                    field for field in query_utils.CANONICAL_QUERY_RECORD_REQUIRED_FIELDS
+                    if not isinstance(query, dict)
+                    or query.get(field) in (None, "")
+                    or (field in {"source_types_attempted", "backend_request_ids", "action_result_trace"}
+                        and not isinstance(query.get(field), list))
+                ]
+                if not slot:
+                    missing.append("registered_slot")
+                elif slot.get("state") not in {"generated", "executed"}:
+                    missing.append("slot_state_generated_or_executed")
+                if missing:
+                    registration_errors.append({
+                        "claim_id": request.get("claim_id"),
+                        "slot_id": slot_id,
+                        "missing": sorted(set(missing)),
+                    })
+    for job in database_jobs:
+        request = job["request"]
+        for query in request.get("suggested_queries") or []:
+            slot_id = query.get("slot_id") if isinstance(query, dict) else None
+            slot = slot_records.get(slot_id)
+            missing = [
+                field for field in query_utils.CANONICAL_QUERY_RECORD_REQUIRED_FIELDS
+                if not isinstance(query, dict)
+                or query.get(field) in (None, "")
+                or (field in {"source_types_attempted", "backend_request_ids", "action_result_trace"}
+                    and not isinstance(query.get(field), list))
+            ]
+            if not slot:
+                missing.append("registered_slot")
+            elif slot.get("state") not in {"generated", "executed"}:
+                missing.append("slot_state_generated_or_executed")
+            if missing:
+                registration_errors.append({
+                    "claim_id": request.get("claim_id"),
+                    "slot_id": slot_id,
+                    "missing": sorted(set(missing)),
+                })
+    if registration_errors:
+        raise RuntimeError(
+            "canonical query registration failed before backend execution: "
+            + json.dumps(registration_errors, sort_keys=True)
+        )
+    if not samples_to_fetch and not database_jobs:
+        return {
+            "skipped": True,
+            "reason": "No unresolved high-priority policy-fetchable evidence gaps.",
+            "completed": [],
+            "failures": [],
+            "reaudit_score_files": [],
+        }
+
+    database_completed = []
+    database_failures = []
+    database_artifact_dir = Path(args.outputs_dir) / "targeted_genome_database_metadata"
+    for job in database_jobs:
+        request = job["request"]
+        query = next(iter(request.get("suggested_queries") or []), {})
+        try:
+            result = genome_database.execute_database_request(request, database_artifact_dir)
+            manifest_path, attempt = append_database_attempt(
+                Path(args.outputs_dir),
+                job["sample"],
+                request,
+                query,
+                result,
+                run_id=job.get("run_id"),
+            )
+            database_completed.append({
+                "sample": job["sample"],
+                "claim_id": request.get("claim_id"),
+                "leaf_claim_id": request.get("leaf_claim_id") or request.get("claim_id"),
+                "artifact_path": result.get("artifact_path"),
+                "fetch_attempt_manifest": str(manifest_path),
+                "terminal_reason": result.get("terminal_reason"),
+                "backend_requests_executed": len(result.get("backend_requests") or []),
+                "attempt_id": attempt.get("canonical_record_id"),
+            })
+        except Exception as exc:
+            database_failures.append({
+                "sample": job["sample"],
+                "claim_id": request.get("claim_id"),
+                "error": str(exc),
+            })
+            print(f"Authoritative database lookup failed for {job['sample']}: {exc}")
+            if not args.continue_on_audit_error:
+                raise
+
+    completed = []
+    failures = []
+    reaudit_score_files = []
+    jobs = []
+
+    for index, sample_plan in enumerate(samples_to_fetch, start=1):
+        sample = sample_plan["sample"]
+        score_file = score_file_by_path[sample_plan["score_file"]]
+        query_plan = Path(sample_plan["targeted_query_plan"])
+        auto_dir = fetch_papers.BATCH_RUNS_DIR / evidence_audit.safe_filename(sample)
+        print(f"\n[{index}/{len(samples_to_fetch)}] Targeted fetch for {sample}: {query_plan}")
+        jobs.append({
+            "sample": sample,
+            "score_file_key": str(score_file),
+            "score_file": str(Path(score_file).resolve()),
+            "query_plan": str(query_plan.resolve()),
+            "auto_dir": str(auto_dir.resolve()),
+            "max_results": min(
+                int(args.max_results),
+                int(getattr(args, "max_records_per_iteration", None) or args.max_results),
+            ),
+            "top_missing": args.top_missing,
+            "max_queries_per_claim": args.max_queries_per_claim,
+            "refresh_literature_cache": getattr(args, "refresh_literature_cache", False),
+            "no_literature_cache": getattr(args, "no_literature_cache", False),
+            "triggered_request_count": sample_plan.get("high_priority_fetchable_request_count", 0),
+            "triggered_requests": sample_plan.get("requests", []),
+            "run_id": getattr(args, "current_run_id", None),
+        })
+
+    worker_count = max(
+        1,
+        min(
+            int(getattr(args, "targeted_fetch_workers", getattr(args, "fetch_workers", 1)) or 1),
+            len(jobs),
+        ),
+    )
+    print(f"Running targeted fetch for {len(jobs)} sample(s) with {worker_count} worker(s).")
+
+    def handle_success(job, summary):
+        accepted_count = summary.get("accepted_count", 0)
+        impact = summarize_fetch_impact(summary, unresolved_requests=job.get("triggered_requests", []))
+        snapshot_dir = Path(args.outputs_dir) / "targeted_fetch_metadata"
+        snapshot_dir.mkdir(parents=True, exist_ok=True)
+        snapshot = load_fetch_metadata(summary)
+        snapshot_path = snapshot_dir / f"{evidence_audit.safe_filename(job['sample'])}_iter{int(iteration)}.json"
+        if snapshot:
+            snapshot_path.write_text(json.dumps(snapshot, indent=2, ensure_ascii=False), encoding="utf-8")
+        manifest_path = append_fetch_attempts(
+            Path(args.outputs_dir),
+            job["sample"],
+            summary,
+            int(getattr(args, "fetch_retry_after_days", DEFAULT_FETCH_RETRY_AFTER_DAYS) or DEFAULT_FETCH_RETRY_AFTER_DAYS),
+            unresolved_requests=job.get("triggered_requests", []),
+            run_id=getattr(args, "current_run_id", None),
+        )
+        completed.append({
+            **summary,
+            "targeted_query_plan": job["query_plan"],
+            "triggered_request_count": job.get("triggered_request_count", 0),
+            "fetch_impact": impact,
+            "fetch_attempt_manifest": str(manifest_path),
+            "metadata_snapshot": str(snapshot_path) if snapshot else None,
+        })
+        if accepted_count > 0 and impact.get("recheck_required"):
+            reaudit_score_files.append(job["score_file_key"])
+
+    def handle_failure(job, exc):
+        failures.append({
+            "sample": job["sample"],
+            "score_file": job["score_file_key"],
+            "targeted_query_plan": job["query_plan"],
+            "error": str(exc),
+        })
+        print(f"Targeted fetch failed for {job['sample']}: {exc}")
+
+    if worker_count == 1:
+        for job in jobs:
+            try:
+                handle_success(job, _targeted_fetch_worker(job))
+            except Exception as exc:
+                handle_failure(job, exc)
+                if not args.continue_on_audit_error:
+                    raise
+    else:
+        with ProcessPoolExecutor(max_workers=worker_count) as executor:
+            future_to_job = {
+                executor.submit(_targeted_fetch_worker, job): job
+                for job in jobs
+            }
+            for future in as_completed(future_to_job):
+                job = future_to_job[future]
+                try:
+                    handle_success(job, future.result())
+                except Exception as exc:
+                    handle_failure(job, exc)
+                    if not args.continue_on_audit_error:
+                        raise
+
+    completed.sort(key=lambda item: item.get("sample", ""))
+    failures.sort(key=lambda item: item.get("sample", ""))
+
+    return {
+        "skipped": False,
+        "workers": worker_count,
+        "completed_count": len(completed),
+        "failed_count": len(failures),
+        "completed": completed,
+        "failures": failures,
+        "database_completed_count": len(database_completed),
+        "database_failed_count": len(database_failures),
+        "database_completed": database_completed,
+        "database_failures": database_failures,
+        "reaudit_score_files": sorted(set(reaudit_score_files)),
+    }
+
+
+def run_fetch_phase(args):
+    if args.skip_fetch:
+        return {
+            "skipped": True,
+            "reason": "--skip-fetch was supplied",
+        }
+
+    return fetch_papers.fetch_all_reports(
+        reports_dir=Path(args.reports_dir),
+        max_results_per_query=args.max_results,
+        reset=not args.no_reset_fetch,
+        top_missing=args.top_missing,
+        workers=args.fetch_workers,
+        refresh_literature_cache=getattr(args, "refresh_literature_cache", False),
+        no_literature_cache=getattr(args, "no_literature_cache", False),
+    )
+
+
+def _audit_phase_worker(job: dict):
+    args = argparse.Namespace(**job["args"])
+    score_file = Path(job["score_file"])
+    sample = job["sample"]
+    audit_mode = job.get("audit_mode", "full")
+    started = job["started_at_utc"]
+    sample_start = time.time()
+
+    evidence_audit.OUTPUTS_DIR = Path(args.outputs_dir)
+    evidence_audit.EMBED_MODEL = args.embed_model
+    evidence_audit.EMBED_MODEL_REVISION = getattr(args, "embedding_model_revision", evidence_audit.EMBED_MODEL_REVISION)
+    evidence_audit.EMBEDDING_BATCH_SIZE = max(1, int(getattr(args, "embedding_batch_size", evidence_audit.EMBEDDING_BATCH_SIZE) or 1))
+    evidence_audit.TOP_K = args.top_k
+    evidence_audit.REBUILD_CACHE = bool(getattr(args, "rebuild_cache", False) or getattr(args, "force_full_cache_rebuild", False))
+    evidence_audit.INCREMENTAL_CACHE = bool(getattr(args, "incremental_cache", True))
+    evidence_audit.FORCE_FULL_CACHE_REBUILD = bool(getattr(args, "force_full_cache_rebuild", False))
+    evidence_audit.configure_llm_judge_candidate_limits(
+        global_limit=getattr(args, "llm_judge_max_candidates", None),
+        safety=getattr(args, "llm_judge_max_candidates_safety", None),
+        pipeline=getattr(args, "llm_judge_max_candidates_pipeline", None),
+        host=getattr(args, "llm_judge_max_candidates_host", None),
+        therapy=getattr(args, "llm_judge_max_candidates_therapy", None),
+        ranking=getattr(args, "llm_judge_max_candidates_ranking", None),
+        contradiction=getattr(args, "llm_judge_max_candidates_contradiction", None),
+    )
+    if hasattr(evidence_audit, "configure_llm_judge_runtime_limits"):
+        evidence_audit.configure_llm_judge_runtime_limits(
+            max_live_calls_total=getattr(args, "max_live_llm_calls_total", None),
+            max_timeouts=getattr(args, "max_llm_timeouts_per_run", None),
+            disable_after_timeout_rate=getattr(args, "disable_live_llm_after_timeout_rate", None),
+        )
+    backend = evidence_audit.run_audit(
+        score_file,
+        include_manual_papers=not args.ignore_manual_papers,
+        use_rag=args.use_rag,
+        use_llm_judge=job["use_llm_judge"],
+        llm_judge_model=job["llm_judge_model"],
+        llm_timeout=getattr(args, "llm_timeout", evidence_audit.LLM_JUDGE_TIMEOUT_SECONDS),
+        verify_metadata_online=args.verify_metadata_online,
+        refresh_llm_judge_cache=getattr(args, "refresh_llm_judge_cache", False),
+        no_llm_judge_cache=getattr(args, "no_llm_judge_cache", False),
+        judge_finalists_only=getattr(args, "judge_finalists_only", True),
+        allow_non_finalist_llm_debug_judging=getattr(args, "allow_non_finalist_llm_debug_judging", False),
+        audit_mode=audit_mode,
+        rag_context_path=job.get("rag_context_path"),
+        rag_claim_ids=job.get("rag_claim_ids"),
+    )
+    manifest_path = None
+    if audit_mode == "full" and job.get("manifest"):
+        manifest_path = write_run_manifest(Path(args.outputs_dir), sample, job["manifest"])
+    seconds = round(time.time() - sample_start, 3)
+    counters = backend.get("performance_counters", {}) if isinstance(backend, dict) else {}
+    llm_counters = counters.get("llm_judge", {})
+    audit_subtimers = counters.get("audit_subtimers", {})
+    rag_execution = counters.get("rag_execution", {})
+    outputs = audit_output_paths(Path(args.outputs_dir), sample)
+    if audit_mode == "plan_only":
+        outputs = {
+            "plan_only_backend_json": str(Path(args.outputs_dir) / f"{evidence_audit.safe_filename(sample)}_plan_only_audit_backend.json"),
+            "missing_evidence_requests": str(request_path_for_sample(Path(args.outputs_dir), sample)),
+        }
+    request_consistency = (
+        audit_request_consistency(Path(args.outputs_dir), sample)
+        if audit_mode == "full"
+        else {}
+    )
+    completed = {
+        "sample": sample,
+        "score_file": str(score_file),
+        "audit_mode": audit_mode,
+        "started_at_utc": started,
+        "completed_at_utc": utc_now(),
+        "skipped_unchanged_sample": False,
+        "seconds": seconds,
+        "outputs": outputs,
+    }
+    if request_consistency:
+        completed["request_consistency"] = request_consistency
+    if manifest_path:
+        completed["manifest"] = str(manifest_path)
+    timing = {
+        "sample": sample,
+        "stage": job["phase_name"],
+        "audit_mode": audit_mode,
+        "seconds": seconds,
+        "skipped_unchanged_sample": False,
+        "llm_judge_calls": llm_counters.get("llm_judge_calls", 0),
+        "llm_judge_cache_hits": llm_counters.get("llm_judge_cache_hits", 0),
+        "llm_judge_cache_misses": llm_counters.get("llm_judge_cache_misses", 0),
+        "llm_judge_timeouts": llm_counters.get("llm_judge_timeouts", 0),
+        "llm_judge_errors": llm_counters.get("llm_judge_errors", 0),
+        "llm_judge_cached_timeouts": llm_counters.get("llm_judge_cached_timeouts", 0),
+        "llm_judge_cached_errors": llm_counters.get("llm_judge_cached_errors", 0),
+        "llm_judge_seconds": llm_counters.get("llm_judge_seconds", 0.0),
+        "number_of_missing_evidence_requests_generated": len(
+            (backend.get("iterative_evidence_requests", {}) if isinstance(backend, dict) else {}).get("requests", [])
+        ),
+        "number_of_targeted_fetches_run": 0,
+        "rag_requested": rag_execution.get("rag_requested"),
+        "rag_enabled": rag_execution.get("rag_enabled"),
+        "rag_execution_required": rag_execution.get("rag_execution_required"),
+        "rag_executed": rag_execution.get("rag_executed"),
+        "rag_consuming_stages": rag_execution.get("rag_consuming_stages") or [],
+        "rag_skip_reason": rag_execution.get("rag_skip_reason"),
+        **audit_subtimers,
+        **request_consistency,
+    }
+    return completed, timing
+
+
+def run_audit_phase(
+    args,
+    score_files,
+    phase_name="audit",
+    force=False,
+    audit_mode="full",
+    rag_execution_plan=None,
+):
+    if args.skip_audit:
+        return {
+            "skipped": True,
+            "reason": "--skip-audit was supplied",
+            "completed": [],
+            "failures": [],
+        }
+
+    use_llm_judge = args.use_llm_judge or args.use_qwen8_judge
+    llm_judge_model = QWEN8_JUDGE_MODEL if args.use_qwen8_judge else args.llm_judge_model
+
+    completed = []
+    failures = []
+    timing = []
+    jobs = []
+
+    if args.force_audit and audit_mode == "full":
+        print("manifest skipping disabled by --force-audit")
+
+    for index, score_file in enumerate(score_files, start=1):
+        sample = sample_from_score(score_file)
+        started = utc_now()
+        sample_start = time.time()
+        print(f"\n[{index}/{len(score_files)}] Auditing {sample}: {score_file} ({audit_mode})")
+
+        try:
+            manifest = build_run_manifest(args, score_file, sample, use_llm_judge, llm_judge_model) if audit_mode == "full" else None
+            outputs_dir = Path(args.outputs_dir)
+            if audit_mode == "full" and not force and not args.force_audit and audit_can_skip(outputs_dir, sample, manifest):
+                seconds = round(time.time() - sample_start, 3)
+                print(f"Skipping unchanged sample audit for {sample}; existing backend and manifest match.")
+                counters = audit_backend_counters(outputs_dir, sample)
+                request_consistency = audit_request_consistency(outputs_dir, sample)
+                report_regeneration = regenerate_report_outputs_from_backend(outputs_dir, sample)
+                completed.append({
+                    "sample": sample,
+                    "score_file": str(score_file),
+                    "started_at_utc": started,
+                    "completed_at_utc": utc_now(),
+                    "skipped_unchanged_sample": True,
+                    "seconds": seconds,
+                    "outputs": audit_output_paths(outputs_dir, sample),
+                    "request_consistency": request_consistency,
+                    "report_regeneration": report_regeneration,
+                })
+                timing.append({
+                    "sample": sample,
+                    "stage": phase_name,
+                    "seconds": seconds,
+                    "skipped_unchanged_sample": True,
+                    "llm_judge_calls": counters.get("llm_judge", {}).get("llm_judge_calls", 0),
+                    "llm_judge_cache_hits": counters.get("llm_judge", {}).get("llm_judge_cache_hits", 0),
+                    "llm_judge_cache_misses": counters.get("llm_judge", {}).get("llm_judge_cache_misses", 0),
+                    "llm_judge_timeouts": counters.get("llm_judge", {}).get("llm_judge_timeouts", 0),
+                    "llm_judge_errors": counters.get("llm_judge", {}).get("llm_judge_errors", 0),
+                    "llm_judge_cached_timeouts": counters.get("llm_judge", {}).get("llm_judge_cached_timeouts", 0),
+                    "llm_judge_cached_errors": counters.get("llm_judge", {}).get("llm_judge_cached_errors", 0),
+                    "llm_judge_seconds": counters.get("llm_judge", {}).get("llm_judge_seconds", 0.0),
+                    "number_of_missing_evidence_requests_generated": counters.get("missing_evidence_request_count", 0),
+                    "number_of_targeted_fetches_run": 0,
+                    **request_consistency,
+                })
+                continue
+
+            jobs.append({
+                "args": vars(args),
+                "sample": sample,
+                "score_file": str(score_file),
+                "started_at_utc": started,
+                "phase_name": phase_name,
+                "audit_mode": audit_mode,
+                "use_llm_judge": use_llm_judge,
+                "llm_judge_model": llm_judge_model,
+                "manifest": manifest,
+                "rag_context_path": (rag_execution_plan or {}).get("context_path"),
+                "rag_claim_ids": ((rag_execution_plan or {}).get("candidate_claim_ids") or {}).get(sample, []),
+            })
+        except Exception as exc:
+            failure = {
+                "sample": sample,
+                "score_file": str(score_file),
+                "started_at_utc": started,
+                "failed_at_utc": utc_now(),
+                "error": str(exc),
+            }
+            failures.append(failure)
+            print(f"Audit failed for {sample}: {exc}")
+            if not args.continue_on_audit_error:
+                raise
+
+    worker_count = 0
+    if jobs:
+        if use_llm_judge:
+            worker_count = 1
+            print(f"Starting serialized {phase_name} phase because LLM judge is enabled.")
+        else:
+            worker_count = max(1, min(int(getattr(args, "audit_workers", 4) or 1), len(jobs)))
+            print(f"Starting {phase_name} phase with {worker_count} deterministic audit worker(s).")
+
+    def handle_job_result(result):
+        completed_item, timing_item = result
+        completed.append(completed_item)
+        timing.append(timing_item)
+
+    if jobs and worker_count == 1:
+        for job in jobs:
+            try:
+                handle_job_result(_audit_phase_worker(job))
+            except Exception as exc:
+                failure = {
+                    "sample": job["sample"],
+                    "score_file": job["score_file"],
+                    "started_at_utc": job["started_at_utc"],
+                    "failed_at_utc": utc_now(),
+                    "error": str(exc),
+                }
+                failures.append(failure)
+                print(f"Audit failed for {job['sample']}: {exc}")
+                if not args.continue_on_audit_error:
+                    raise
+    elif jobs:
+        try:
+            executor_cm = ProcessPoolExecutor(max_workers=worker_count)
+        except PermissionError as exc:
+            print(f"Process audit workers unavailable ({exc}); falling back to sequential audit.")
+            executor_cm = None
+        if executor_cm is None:
+            for job in jobs:
+                try:
+                    handle_job_result(_audit_phase_worker(job))
+                except Exception as exc:
+                    failure = {
+                        "sample": job["sample"],
+                        "score_file": job["score_file"],
+                        "started_at_utc": job["started_at_utc"],
+                        "failed_at_utc": utc_now(),
+                        "error": str(exc),
+                    }
+                    failures.append(failure)
+                    print(f"Audit failed for {job['sample']}: {exc}")
+                    if not args.continue_on_audit_error:
+                        raise
+        else:
+            with executor_cm as executor:
+                future_to_job = {
+                    executor.submit(_audit_phase_worker, job): job
+                    for job in jobs
+                }
+                for future in as_completed(future_to_job):
+                    job = future_to_job[future]
+                    try:
+                        handle_job_result(future.result())
+                    except Exception as exc:
+                        failure = {
+                            "sample": job["sample"],
+                            "score_file": job["score_file"],
+                            "started_at_utc": job["started_at_utc"],
+                            "failed_at_utc": utc_now(),
+                            "error": str(exc),
+                        }
+                        failures.append(failure)
+                        print(f"Audit failed for {job['sample']}: {exc}")
+                        if not args.continue_on_audit_error:
+                            raise
+
+    completed.sort(key=lambda item: item.get("sample", ""))
+    failures.sort(key=lambda item: item.get("sample", ""))
+    timing.sort(key=lambda item: item.get("sample", ""))
+
+    return {
+        "skipped": False,
+        "audit_mode": audit_mode,
+        "workers": worker_count,
+        "llm_workers": 1 if use_llm_judge and jobs else 0,
+        "completed_count": len(completed),
+        "failed_count": len(failures),
+        "completed": completed,
+        "failures": failures,
+        "timing": timing,
+    }
+
+
+def final_validation_reuse_row(args, score_file: Path, reusable: dict):
+    outputs_dir = Path(args.outputs_dir)
+    sample = sample_from_score(score_file)
+    use_llm_judge = args.use_llm_judge or args.use_qwen8_judge
+    llm_judge_model = QWEN8_JUDGE_MODEL if args.use_qwen8_judge else args.llm_judge_model
+    manifest = build_run_manifest(args, score_file, sample, use_llm_judge, llm_judge_model)
+    if not reusable or not audit_backend_is_current(outputs_dir, sample, manifest):
+        return None
+
+    request_consistency = audit_request_consistency(outputs_dir, sample)
+    outputs = audit_output_paths(outputs_dir, sample)
+    counters = audit_backend_counters(outputs_dir, sample)
+    llm_counters = counters.get("llm_judge", {})
+    report_regeneration = regenerate_report_outputs_from_backend(outputs_dir, sample)
+    completed = {
+        "sample": sample,
+        "score_file": str(score_file),
+        "audit_mode": "full",
+        "started_at_utc": utc_now(),
+        "completed_at_utc": utc_now(),
+        "skipped": True,
+        "skipped_unchanged_sample": True,
+        "skip_reason": "reused_current_post_fetch_full_audit",
+        "reused_stage": reusable.get("stage", "post_fetch_audit"),
+        "seconds": 0.0,
+        "outputs": outputs,
+        "request_consistency": request_consistency,
+        "report_regeneration": report_regeneration,
+    }
+    timing = {
+        "sample": sample,
+        "stage": "final_validation_audit",
+        "audit_mode": "full",
+        "skipped": True,
+        "skip_reason": "reused_current_post_fetch_full_audit",
+        "reused_stage": reusable.get("stage", "post_fetch_audit"),
+        "seconds": 0.0,
+        "skipped_unchanged_sample": True,
+        "llm_judge_calls": 0,
+        "llm_judge_cache_hits": 0,
+        "llm_judge_cache_misses": 0,
+        "llm_judge_timeouts": 0,
+        "llm_judge_errors": 0,
+        "llm_judge_cached_timeouts": 0,
+        "llm_judge_cached_errors": 0,
+        "llm_judge_seconds": 0.0,
+        "llm_live_seconds": 0.0,
+        "llm_cache_lookup_seconds": 0.0,
+        "reused_llm_judge_calls": llm_counters.get("llm_judge_calls", 0),
+        "reused_llm_judge_cache_hits": llm_counters.get("llm_judge_cache_hits", 0),
+        "reused_llm_judge_cache_misses": llm_counters.get("llm_judge_cache_misses", 0),
+        "reused_llm_judge_timeouts": llm_counters.get("llm_judge_timeouts", 0),
+        "reused_llm_judge_errors": llm_counters.get("llm_judge_errors", 0),
+        "reused_llm_judge_seconds": llm_counters.get("llm_judge_seconds", 0.0),
+        "number_of_missing_evidence_requests_generated": counters.get("missing_evidence_request_count", 0),
+        "number_of_targeted_fetches_run": 0,
+        **request_consistency,
+    }
+    return completed, timing
+
+
+def run_final_validation_phase(
+    args,
+    score_files,
+    reusable_full_audits=None,
+    rag_execution_plan=None,
+):
+    reusable_full_audits = reusable_full_audits or {}
+    reused_completed = []
+    reused_timing = []
+    remaining_score_files = []
+
+    for score_file in score_files:
+        sample = sample_from_score(score_file)
+        reused = final_validation_reuse_row(args, score_file, reusable_full_audits.get(sample))
+        if reused:
+            completed, timing = reused
+            print(f"Reusing current post-fetch full audit for final validation of {sample}.")
+            reused_completed.append(completed)
+            reused_timing.append(timing)
+        else:
+            remaining_score_files.append(score_file)
+
+    run_phase = run_audit_phase(
+        args,
+        remaining_score_files,
+        phase_name="final_validation_audit",
+        audit_mode="full",
+        rag_execution_plan=rag_execution_plan,
+    ) if remaining_score_files else {
+        "skipped": False,
+        "audit_mode": "full",
+        "workers": 0,
+        "llm_workers": 0,
+        "completed_count": 0,
+        "failed_count": 0,
+        "completed": [],
+        "failures": [],
+        "timing": [],
+    }
+
+    completed = reused_completed + run_phase.get("completed", [])
+    failures = run_phase.get("failures", [])
+    timing = reused_timing + run_phase.get("timing", [])
+    completed.sort(key=lambda item: item.get("sample", ""))
+    failures.sort(key=lambda item: item.get("sample", ""))
+    timing.sort(key=lambda item: item.get("sample", ""))
+
+    return {
+        **run_phase,
+        "skipped": False,
+        "audit_mode": "full",
+        "completed_count": len(completed),
+        "failed_count": len(failures),
+        "reused_count": len(reused_completed),
+        "completed": completed,
+        "failures": failures,
+        "timing": timing,
+    }
+
+
+def run_compare_phase(args):
+    if args.skip_compare:
+        return {
+            "skipped": True,
+            "reason": "--skip-compare was supplied",
+        }
+
+    policy = execution_policy_for(args)
+    outputs_dir = Path(args.outputs_dir)
+    compare_scores.generate_report(
+        outputs_dir,
+        report_detail=getattr(args, "report_detail", "standard"),
+        report_mode=policy.mode,
+        run_profile=policy.run_profile,
+        speed_profile=getattr(args, "speed_profile", "standard"),
+        report_audience=policy.report_audience,
+    )
+    return {
+        "skipped": False,
+        "outputs_dir": str(outputs_dir),
+        "json": str(outputs_dir / "ranking_validation_report.json"),
+        "markdown": str(outputs_dir / "ranking_validation_report.md"),
+    }
+
+
+def score_validation_state_for_optional_rag(outputs_dir, sample):
+    """Return whether optional therapeutic retrieval is permitted for a sample.
+
+    The report is the only durable source for the candidate-level verdict.
+    On a cold run no report exists yet, so therapeutic RAG remains deferred
+    instead of embedding every paper before score-critical retrieval finishes.
+    """
+    report_path = Path(outputs_dir) / "ranking_validation_report.json"
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return "score_validation_pending"
+    phage = next(
+        (
+            row for row in report.get("ranked_phages") or []
+            if row.get("phage_id") == sample
+        ),
+        None,
+    )
+    route = (phage or {}).get("external_evidence_route") or {}
+    verdict = route.get("score_vs_literature_verdict") or {}
+    # Search coverage is not score validation. Optional therapeutic RAG may
+    # follow only an evidence-backed candidate verdict, or an explicit hard
+    # research block below.
+    if verdict.get("external_validation_achieved") is True:
+        return "score_verdict_target_reached"
+    hard_stops = {
+        "hard_global_budget_reached",
+        "hard_global_budget_exhausted",
+        "blocked_missing_database_executor",
+        "blocked_exact_accession_required",
+    }
+    leaf_routes = route.get("leaf_routes") or {}
+    if leaf_routes and all(
+        str(leaf.get("terminal_state") or "") in hard_stops
+        for leaf in leaf_routes.values()
+    ):
+        return "required_score_research_hard_blocked"
+    return "score_validation_pending"
+
+
+def build_rag_execution_plan(args, score_files):
+    """Decide retrieval consumers before any embedding work is allowed to start."""
+    policy = execution_policy_for(args)
+    rag_requested = policy.use_rag
+    cached_report_only = policy.cached_report_only
+    broad_profile = (
+        policy.run_profile == "full-phage-literature-profile"
+        or policy.include_optional_separator_evidence
+    )
+    stage_plan = [
+        {
+            "stage": "query_replanner",
+            "scheduled": bool(getattr(args, "llm_query_replanner_enabled", False)),
+            "consumes_rag": False,
+        },
+        {
+            "stage": "borderline_triage",
+            "scheduled": bool(getattr(args, "llm_triage_enabled", False)),
+            "consumes_rag": False,
+        },
+        {
+            "stage": "finalist_judge",
+            "scheduled": bool(getattr(args, "use_llm_judge", False) or getattr(args, "use_qwen8_judge", False)),
+            "consumes_rag": False,
+        },
+    ]
+    candidate_claim_ids = {}
+    deferred_candidate_claim_ids = {}
+    candidate_score_validation_states = {}
+    skipped_hard_redflags = []
+    if rag_requested and not cached_report_only and broad_profile:
+        for score_file in score_files:
+            score_file = Path(score_file)
+            try:
+                payload = json.loads(score_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            sample = sample_from_score(score_file)
+            warning_types = {
+                warning.get("warning_type")
+                for warning in evidence_audit.internal_consistency_checks(payload)
+            }
+            if {"temperate_phage_risk", "safety_red_flag"} & warning_types:
+                skipped_hard_redflags.append(sample)
+                continue
+            therapeutic_claim_ids = [
+                claim.get("claim_id")
+                for claim in evidence_audit.extract_claims_from_score(payload)
+                if claim.get("claim_type") == "therapeutic_interpretation" and claim.get("claim_id")
+            ]
+            if therapeutic_claim_ids:
+                validation_state = score_validation_state_for_optional_rag(args.outputs_dir, sample)
+                candidate_score_validation_states[sample] = validation_state
+                if validation_state in {
+                    "score_verdict_target_reached",
+                    "required_score_research_hard_blocked",
+                }:
+                    candidate_claim_ids[sample] = therapeutic_claim_ids
+                else:
+                    deferred_candidate_claim_ids[sample] = therapeutic_claim_ids
+    stage_plan.append({
+        "stage": "therapeutic_evidence_retrieval",
+        "scheduled": bool(candidate_claim_ids),
+        "consumes_rag": bool(candidate_claim_ids),
+        "candidate_count": len(candidate_claim_ids),
+        "deferred_candidate_count": len(deferred_candidate_claim_ids),
+        "deferred_until": "candidate_score_vs_literature_verdict_reaches_target_or_score_research_hits_a_genuine_hard_stop",
+    })
+    rag_execution_required = bool(rag_requested and candidate_claim_ids)
+    if not rag_requested:
+        skip_reason = "not_requested"
+    elif cached_report_only:
+        skip_reason = "cached_reused_mode"
+    elif not broad_profile:
+        skip_reason = "no_rag_consuming_stage_scheduled"
+    elif deferred_candidate_claim_ids:
+        skip_reason = "score_validation_pending"
+    elif not candidate_claim_ids and skipped_hard_redflags:
+        skip_reason = "hard_therapeutic_redflag"
+    elif not candidate_claim_ids:
+        skip_reason = "no_rag_consuming_stage_scheduled"
+    else:
+        skip_reason = None
+    return {
+        "schema_version": "2026-07-17.rag-execution-plan-v1",
+        "execution_policy_schema_version": policy.schema_version,
+        "rag_requested": rag_requested,
+        "rag_enabled": bool(rag_requested and not cached_report_only),
+        "rag_execution_required": rag_execution_required,
+        "rag_executed": False,
+        "rag_consuming_stages": [
+            stage["stage"] for stage in stage_plan if stage.get("consumes_rag") and stage.get("scheduled")
+        ],
+        "rag_skip_reason": skip_reason,
+        "stages": stage_plan,
+        "candidate_claim_ids": candidate_claim_ids,
+        "deferred_candidate_claim_ids": deferred_candidate_claim_ids,
+        "candidate_score_validation_states": candidate_score_validation_states,
+        "hard_redflag_skipped_candidates": skipped_hard_redflags,
+        "context_path": None,
+        "lineage_path": None,
+        "embedding_cache_reuse_policy": policy.embedding_cache_reuse_policy,
+        "timing": {
+            "chunk_preparation_seconds": 0.0,
+            "embedding_cache_lookup_seconds": 0.0,
+            "embedding_compute_seconds": 0.0,
+            "embedding_mapping_seconds": 0.0,
+        },
+    }
+
+
+def prepare_rag_execution_plan(args, score_files):
+    """Build the complete RAG plan, then prepare a single shared index if needed."""
+    plan = build_rag_execution_plan(args, score_files)
+    if plan["rag_execution_required"]:
+        evidence_audit.OUTPUTS_DIR = Path(args.outputs_dir)
+        evidence_audit.EMBED_MODEL = args.embed_model
+        evidence_audit.EMBED_MODEL_REVISION = getattr(
+            args, "embedding_model_revision", evidence_audit.EMBED_MODEL_REVISION,
+        )
+        evidence_audit.EMBEDDING_BATCH_SIZE = max(
+            1, int(getattr(args, "embedding_batch_size", evidence_audit.EMBEDDING_BATCH_SIZE) or 1),
+        )
+        evidence_audit.REBUILD_CACHE = bool(
+            getattr(args, "rebuild_cache", False) or getattr(args, "force_full_cache_rebuild", False)
+        )
+        result = evidence_audit.prepare_global_rag_context(
+            score_files,
+            outputs_dir=Path(args.outputs_dir),
+            candidate_claim_ids=plan["candidate_claim_ids"],
+            include_manual_papers=not getattr(args, "ignore_manual_papers", False),
+            embedding_batch_size=evidence_audit.EMBEDDING_BATCH_SIZE,
+            model_revision=evidence_audit.EMBED_MODEL_REVISION,
+            preserve_embedding_cache=(
+                True
+            ),
+            reuse_embedding_cache=(
+                execution_policy_for(args).embedding_cache_reuse_policy
+                == "reuse_valid_keyed_vectors"
+            ),
+        )
+        plan.update({
+            "context_path": result.get("context_path"),
+            "lineage_path": result.get("lineage_path"),
+            "screening_path": result.get("screening_path"),
+            "rag_executed": bool(result.get("rag_executed")),
+            "rag_skip_reason": result.get("rag_skip_reason"),
+            "timing": result.get("timing") or plan["timing"],
+            "embedding_chunks": result.get("chunks", 0),
+            "embedding_screened_out_chunks": result.get("screened_out_chunks", 0),
+            "embedding_unique_texts": result.get("unique_texts", 0),
+            "embedding_fresh_vectors": result.get("fresh_vectors", 0),
+            "embedding_cache_vectors": result.get("cache_vectors", 0),
+            "embedding_batch_size": result.get("embedding_batch_size", evidence_audit.EMBEDDING_BATCH_SIZE),
+            "embedding_batch_count": result.get("embedding_batch_count", 0),
+            "embedding_http_session_initializations": result.get("embedding_http_session_initializations", 0),
+            "embedding_model_initialization_count": result.get("embedding_model_initialization_count"),
+            "embedding_model_initialization_count_reason": result.get("embedding_model_initialization_count_reason"),
+            "embedding_cache_reuse_policy": result.get("embedding_cache_reuse_policy"),
+            "total_seconds": result.get("total_seconds", 0.0),
+        })
+    args._rag_execution_plan = plan
+    return plan
+
+
+def rag_timing_rows(plan):
+    timing = plan.get("timing") or {}
+    return [
+        {
+            "sample": None,
+            "stage": stage,
+            "seconds": float(timing.get(key) or 0.0),
+            "skipped": not bool(plan.get("rag_execution_required")),
+            "rag_execution_required": bool(plan.get("rag_execution_required")),
+            "rag_executed": bool(plan.get("rag_executed")),
+            "rag_skip_reason": plan.get("rag_skip_reason"),
+        }
+        for stage, key in (
+            ("rag_chunk_preparation", "chunk_preparation_seconds"),
+            ("rag_embedding_cache_lookup", "embedding_cache_lookup_seconds"),
+            ("rag_embedding_compute", "embedding_compute_seconds"),
+            ("rag_embedding_mapping", "embedding_mapping_seconds"),
+        )
+    ]
+
+
+def write_pipeline_execution_context(args, outputs_dir: Path):
+    policy = execution_policy_for(args)
+    use_llm = bool(getattr(args, "use_llm_judge", False) or getattr(args, "use_qwen8_judge", False))
+    llm_max = int(getattr(args, "max_llm_judgments_per_pair", 0) or 0)
+    llm_budget_scope = "claim_and_pair"
+    if getattr(args, "max_live_llm_calls_total", None) is not None:
+        llm_max = int(getattr(args, "max_live_llm_calls_total") or 0)
+        llm_budget_scope = "total"
+    requested_precision_profile = getattr(args, "requested_precision_profile", getattr(args, "precision_profile", "standard"))
+    literature_attempt_source = (
+        "literature_90" if requested_precision_profile == "literature-90" else
+        "force_literature_fetch" if getattr(args, "force_literature_fetch", False) else
+        "optional_separator_fetch" if getattr(args, "include_optional_separator_evidence", False) else
+        "ranking_critical_fetch" if getattr(args, "fetch_missing_ranking_critical", False) else
+        None
+    )
+    rag_execution_plan = dict(getattr(args, "_rag_execution_plan", {}) or {})
+    context = {
+        "schema_version": "2026-07-18.pipeline-execution-context-v2",
+        "run_id": getattr(args, "current_run_id", None),
+        "execution_policy": policy.to_dict(),
+        "run_profile": policy.run_profile,
+        "ranking_first": policy.ranking_first,
+        "required_leaf_first": policy.required_leaf_first,
+        "precision_profile": getattr(args, "precision_profile", "standard"),
+        "requested_precision_profile": requested_precision_profile,
+        "effective_precision_profile": getattr(
+            args,
+            "effective_precision_profile",
+            "literature-90" if literature_attempt_source else requested_precision_profile,
+        ),
+        "literature_attempt_source": literature_attempt_source,
+        "literature_90_attempt_source": literature_attempt_source,
+        "attempt_literature_90_for_targetable_claims": bool(getattr(args, "attempt_literature_90_for_targetable_claims", False)),
+        "speed_profile": getattr(args, "speed_profile", "standard"),
+        "speed_debug_profile": bool(getattr(args, "speed_debug_profile", False)),
+        "report_audience": policy.report_audience,
+        "cached_report_only": policy.cached_report_only,
+        "fetch_missing_ranking_critical": bool(getattr(args, "fetch_missing_ranking_critical", False)),
+        "fetch_missing_ranking_critical_requested": bool(getattr(args, "fetch_missing_ranking_critical_requested", getattr(args, "fetch_missing_ranking_critical", False))),
+        "ranking_critical_fetch_requested": bool(getattr(args, "fetch_missing_ranking_critical", False) or getattr(args, "full_clean_rebuild", False)),
+        "optional_separator_fetch_requested": bool(getattr(args, "include_optional_separator_evidence", False)),
+        "include_optional_separator_evidence": bool(getattr(args, "include_optional_separator_evidence", False)),
+        "full_clean_fetch_requested": bool(getattr(args, "full_clean_rebuild", False)),
+        "fresh_fetch_requested_by_cli": bool(
+            getattr(args, "full_clean_rebuild_requested", False)
+            or getattr(args, "fetch_missing_ranking_critical_requested", False)
+            or getattr(args, "force_fetch", False)
+        ),
+        "full_clean_rebuild": bool(getattr(args, "full_clean_rebuild", False)),
+        "full_clean_rebuild_requested": bool(getattr(args, "full_clean_rebuild_requested", getattr(args, "full_clean_rebuild", False))),
+        "full_clean_rebuild_effective": bool(getattr(args, "full_clean_rebuild", False) and getattr(args, "force_audit", False) and getattr(args, "force_fetch", False)),
+        "full_clean_rebuild_downgraded": bool(getattr(args, "full_clean_rebuild_requested", False) and not getattr(args, "full_clean_rebuild", False)),
+        "full_clean_rebuild_downgrade_reason": None if getattr(args, "full_clean_rebuild", False) else ("not_requested" if not getattr(args, "full_clean_rebuild_requested", False) else "mode_conflict_or_parser_downgrade"),
+        "use_existing_cache": bool(getattr(args, "use_existing_cache", False)),
+        "no_global_cache_refresh": bool(getattr(args, "no_global_cache_refresh", False)),
+        "cache_refresh_requested": bool(getattr(args, "rebuild_cache", False) or getattr(args, "force_full_cache_rebuild", False)),
+        "literature_cache_refresh_requested": bool(getattr(args, "refresh_literature_cache", False)),
+        "judge_cache_refresh_requested": bool(getattr(args, "refresh_llm_judge_cache", False)),
+        "fresh_fetch_requested": bool(getattr(args, "full_clean_rebuild", False) or getattr(args, "fetch_missing_ranking_critical", False) or getattr(args, "force_fetch", False)),
+        "llm_budget_enabled": use_llm and llm_max > 0,
+        "llm_judge_requested": bool(use_llm or getattr(args, "llm_rejudge_ranking_finalists", False)),
+        "llm_judge_enabled": use_llm,
+        "llm_budget_max_calls": llm_max,
+        "llm_max_calls_per_claim_or_category": llm_max,
+        "llm_total_live_call_budget": llm_max if llm_budget_scope == "total" else None,
+        "llm_budget_max_calls_per_claim": int(getattr(args, "max_llm_calls_per_claim", 0) or 0),
+        "llm_budget_max_calls_per_pair": int(getattr(args, "max_llm_judgments_per_pair", 0) or 0),
+        "llm_budget_scope": llm_budget_scope,
+        "llm_rejudge_ranking_finalists": bool(getattr(args, "llm_rejudge_ranking_finalists", False)),
+        "llm_rejudge_ranking_finalists_requested": bool(getattr(args, "llm_rejudge_ranking_finalists_requested", getattr(args, "llm_rejudge_ranking_finalists", False))),
+        "judge_finalists_only": bool(getattr(args, "judge_finalists_only", True)),
+        "allow_non_finalist_llm_debug_judging": bool(getattr(args, "allow_non_finalist_llm_debug_judging", False)),
+        "llm_triage_enabled": bool(getattr(args, "llm_triage_enabled", False)),
+        "llm_triage_disabled_reason": getattr(args, "llm_triage_disabled_reason", None),
+        "max_llm_triage_calls_per_claim": int(getattr(args, "max_llm_triage_calls_per_claim", 1) or 0),
+        "max_llm_triage_calls_total": int(getattr(args, "max_llm_triage_calls_total", 6) or 0),
+        "llm_query_replanner_enabled": bool(getattr(args, "llm_query_replanner_enabled", False)),
+        "max_llm_query_replans_per_claim": int(getattr(args, "max_llm_query_replans_per_claim", 1) or 0),
+        "max_llm_query_replans_total": int(getattr(args, "max_llm_query_replans_total", 12) or 0),
+        "enable_iterative_fetch": bool(getattr(args, "enable_iterative_fetch", False)),
+        "iterative_fetch_enabled": bool(getattr(args, "enable_iterative_fetch", False)),
+        "iterative_fetch_disabled_reason": getattr(args, "iterative_fetch_disabled_reason", None),
+        "force_literature_fetch": bool(getattr(args, "force_literature_fetch", False)),
+        "max_fetch_iterations_per_claim": getattr(args, "max_fetch_iterations_per_claim", None),
+        "max_queries_per_iteration": getattr(args, "max_queries_per_iteration", None),
+        "query_budget_definition": getattr(args, "query_budget_definition", "max_queries_per_iteration is total logical query pairs per claim per iteration; each pair permits up to two backend calls"),
+        "max_backend_calls_per_logical_query": 2,
+        "max_records_per_iteration": getattr(args, "max_records_per_iteration", None),
+        "max_fulltexts_per_claim": getattr(args, "max_fulltexts_per_claim", None),
+        "max_live_llm_per_claim": getattr(args, "max_live_llm_per_claim", None),
+        "llm_category_budgets": {
+            "global": getattr(args, "llm_judge_max_candidates", None),
+            "safety": getattr(args, "llm_judge_max_candidates_safety", None),
+            "pipeline": getattr(args, "llm_judge_max_candidates_pipeline", None),
+            "host": getattr(args, "llm_judge_max_candidates_host", None),
+            "therapy": getattr(args, "llm_judge_max_candidates_therapy", None),
+            "ranking": getattr(args, "llm_judge_max_candidates_ranking", None),
+            "contradiction": getattr(args, "llm_judge_max_candidates_contradiction", None),
+        },
+        "use_rag": bool(getattr(args, "use_rag", False)),
+        "embedding_batch_size": int(getattr(args, "embedding_batch_size", evidence_audit.EMBEDDING_BATCH_SIZE) or 1),
+        "embedding_model_revision": getattr(args, "embedding_model_revision", evidence_audit.EMBED_MODEL_REVISION),
+        "rag_execution": rag_execution_plan or {
+            "rag_requested": bool(getattr(args, "use_rag", False)),
+            "rag_enabled": bool(getattr(args, "use_rag", False)),
+            "rag_execution_required": False,
+            "rag_executed": False,
+            "rag_consuming_stages": [],
+            "rag_skip_reason": "execution_plan_not_built",
+        },
+        "llm_timeout_budget": int(getattr(args, "max_llm_timeouts_per_run", 0) or 0),
+        "llm_disable_after_timeout_rate": float(getattr(args, "disable_live_llm_after_timeout_rate", 0.5) or 0.0),
+        "literature_target_confidence": float(getattr(args, "literature_target_confidence", getattr(args, "customer_grade_target_confidence", 0.90)) or 0.90),
+        "max_literature_escalation_queries_per_claim": getattr(args, "max_literature_escalation_queries_per_claim", None),
+        "max_literature_escalation_records_per_claim": getattr(args, "max_literature_escalation_records_per_claim", None),
+        "max_fulltext_per_claim": getattr(args, "max_fulltext_per_claim", None),
+        "max_llm_finalists_per_claim": getattr(args, "max_llm_finalists_per_claim", None),
+        "max_backend_queries_per_claim": getattr(args, "max_backend_queries_per_claim", None),
+        "max_backend_queries_per_candidate": getattr(args, "max_backend_queries_per_candidate", None),
+        "max_backend_queries_total": getattr(args, "max_backend_queries_total", None),
+        "max_seconds_per_candidate": getattr(args, "max_seconds_per_candidate", None),
+        "max_queries_per_candidate": getattr(args, "max_queries_per_candidate", None),
+        "max_records_per_candidate": getattr(args, "max_records_per_candidate", None),
+        "pairwise_scheduling": getattr(args, "pairwise_scheduling", "ranking-critical"),
+        "max_pairs_to_audit": getattr(args, "max_pairs_to_audit", None),
+        "evidence_revalidation_mode": "deterministic_cached_revalidation",
+        "cached_evidence_deterministically_revalidated": True,
+        "verify_audit_integrity": bool(getattr(args, "verify_audit_integrity", False)),
+        "strict_audit_integrity": bool(getattr(args, "strict_audit_integrity", False)),
+    }
+    path = outputs_dir / "pipeline_execution_context.json"
+    path.write_text(json.dumps(context, indent=2, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def run_audit_integrity_phase(args):
+    outputs_dir = Path(args.outputs_dir)
+    if not getattr(args, "verify_audit_integrity", False) and not getattr(args, "strict_audit_integrity", False):
+        return {
+            "skipped": True,
+            "reason": "audit integrity verification was not requested",
+        }
+    report_json = outputs_dir / "ranking_validation_report.json"
+    markdown = outputs_dir / "ranking_validation_report.md"
+    artifacts_dir = outputs_dir / "audit_integrity_artifacts"
+    errors = verify_audit_integrity.verify(
+        report_json,
+        markdown,
+        artifacts_dir,
+        strict=False,
+    )
+    return {
+        "skipped": False,
+        "strict": bool(getattr(args, "strict_audit_integrity", False)),
+        "passed": not errors,
+        "error_count": len(errors),
+        "errors": errors,
+        "artifacts_dir": str(artifacts_dir),
+    }
+
+
+def sync_honesty_operation_status(markdown_text: str, operation_ledger: dict):
+    status = compare_scores.honesty_operation_status(operation_ledger)
+    replacements = {
+        "Executed": status["executed"],
+        "Requested but not executed": status["requested_not_executed"],
+        "Failed operations": status["failed"],
+        "Requested targets not achieved": status["targets_not_achieved"],
+    }
+    text = markdown_text
+    for label, value in replacements.items():
+        text = re.sub(
+            rf"^- \*\*{re.escape(label)}:\*\*.*$",
+            lambda _match, label=label, value=value: f"- **{label}:** {value}.",
+            text,
+            flags=re.MULTILINE,
+        )
+    llm_line = f"- **LLM use:** {status['llm_text']}" if status.get("llm_text") else None
+    if re.search(r"^- \*\*LLM use:\*\*.*$", text, flags=re.MULTILINE):
+        text = re.sub(
+            r"^- \*\*LLM use:\*\*.*$",
+            lambda _match: llm_line or "",
+            text,
+            flags=re.MULTILINE,
+        )
+    elif llm_line:
+        text = re.sub(
+            r"(^- \*\*Requested but not executed:\*\*.*$)",
+            lambda match: match.group(1) + "\n" + llm_line,
+            text,
+            count=1,
+            flags=re.MULTILINE,
+        )
+    return text
+
+
+def write_report_verification_status(outputs_dir: Path, validated: bool, errors: list, strict: bool):
+    report_json = outputs_dir / "ranking_validation_report.json"
+    markdown = outputs_dir / "ranking_validation_report.md"
+    manifest_path = outputs_dir / "audit_integrity_artifacts" / "audit_manifest.json"
+    operation_path = outputs_dir / "audit_integrity_artifacts" / "operation_execution_ledger.json"
+    operation_ledger = {}
+    if report_json.exists():
+        report = json.loads(report_json.read_text(encoding="utf-8"))
+        pipeline_run = {}
+        pipeline_run_path = outputs_dir / "evidence_pipeline_run.json"
+        if pipeline_run_path.exists():
+            try:
+                pipeline_run = json.loads(pipeline_run_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                pipeline_run = {}
+        current_run_id = pipeline_run.get("run_id") or report.get("current_run_id")
+        report["current_run_id"] = current_run_id
+        structural_valid = bool(validated and strict)
+        # Missing eligibility metadata is never permission to publish.  Real
+        # report generation always writes this explicit flag; defaulting an
+        # incomplete/legacy draft to false keeps failed verification states
+        # conservative while preserving the independent report-generation
+        # ledger semantics for fully described reports.
+        client_publishable = bool(report.get("client_publishable"))
+        report["current_run_valid"] = structural_valid
+        report["current_run_errors"] = [] if validated else list(errors or [])
+        report["current_run_error_count"] = 0 if validated else len(errors or [])
+        report["last_valid_run_id"] = current_run_id if structural_valid and client_publishable else report.get("last_valid_run_id")
+        report["last_valid_generated_at"] = report.get("generated_at_utc") if structural_valid and client_publishable else report.get("last_valid_generated_at")
+        report["integrity_valid"] = structural_valid
+        report["report_validated_by_strict_verifier"] = structural_valid
+        report["report_valid"] = structural_valid
+        report["publication_state"] = (
+            "customer_ready" if structural_valid and client_publishable else
+            "structurally_valid_draft" if structural_valid else
+            "invalid_draft"
+        )
+        if not (structural_valid and client_publishable):
+            report["report_audience"] = "developer"
+        report["client_ready"] = bool(structural_valid and client_publishable)
+        report["verifier_errors"] = [] if validated else list(errors or [])
+        operation_ledger = report.get("operation_execution_ledger") or {}
+        operations = operation_ledger.get("operations") or []
+        for row in operations:
+            if row.get("operation_id") == "strict_verification":
+                verification_succeeded = bool(validated)
+                verification_target = bool(validated and strict)
+                row.update({
+                    "requested": True,
+                    "planned": True,
+                    "executed": True,
+                    "succeeded": verification_succeeded,
+                    "achieved_target": verification_target,
+                    "execution_completed": True,
+                    "execution_error": not verification_succeeded,
+                    "objective_achieved": verification_target,
+                    "usable_output_created": verification_target,
+                    "skipped_reason": None,
+                    "failure_reason": None if validated else "; ".join(errors or ["strict verification failed"]),
+                    "actuals": {"strict_requested": bool(strict), "error_count": 0 if validated else len(errors or [])},
+                })
+            elif row.get("operation_id") == "report_generation":
+                # Report generation and strict verification are separate
+                # operations.  A completed customer-eligible report remains a
+                # completed generation even if a later verification rejects
+                # it; otherwise the verifier contradicts its own status write.
+                report_target = bool(client_publishable)
+                row.update({
+                    "achieved_target": report_target,
+                    "execution_completed": True,
+                    "execution_error": False,
+                    "objective_achieved": report_target,
+                    "usable_output_created": report_target,
+                })
+                row.setdefault("actuals", {}).update({
+                    "report_valid": structural_valid,
+                    "client_ready": bool(structural_valid and client_publishable),
+                })
+        if structural_valid and client_publishable:
+            # The first compare pass may only create invalid drafts because
+            # strict verification has not completed yet.  Regenerate the
+            # customer artifacts from this finalized report after the gate
+            # passes, then hash the exact published report below.
+            report["final_short_descriptions"] = compare_scores.write_final_short_descriptions(
+                report,
+                outputs_dir,
+            )
+        report_json.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+        if operation_ledger:
+            operation_path.write_text(json.dumps(operation_ledger, indent=2, ensure_ascii=False), encoding="utf-8")
+        if report.get("canonical_state_hash"):
+            # Updating the operation status must not strip the canonical
+            # identity envelope that was stamped during compare generation.
+            compare_scores.apply_canonical_run_state_metadata(
+                outputs_dir,
+                finalized_at_utc=report.get("finalized_at_utc"),
+            )
+    if markdown.exists():
+        text = markdown.read_text(encoding="utf-8")
+        if operation_ledger:
+            text = sync_honesty_operation_status(text, operation_ledger)
+        text = re.sub(
+            r"^> Strict audit integrity verification (?:passed|failed)[^\n]*\n\n",
+            "",
+            text,
+        )
+        marker = (
+            "> Strict audit integrity verification passed; this report is marked valid for the audited scope.\n\n"
+            if structural_valid and client_publishable else
+            "> Strict audit integrity verification passed, but required external score validation is incomplete or inconclusive; this is a structurally valid draft and is not client-publishable.\n\n"
+            if structural_valid else
+            "> Strict audit integrity verification failed; this report is invalid and not client-ready. "
+            "Use JSON verifier_errors and the last-valid snapshot before relying on it.\n\n"
+        )
+        markdown.write_text(marker + text, encoding="utf-8")
+    if manifest_path.exists():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["report_json_hash"] = sha256_file(report_json)
+        manifest["markdown_hash"] = sha256_file(markdown)
+        manifest["report_validated_by_strict_verifier"] = bool(validated and strict)
+        manifest["verifier_error_count"] = 0 if validated else len(errors or [])
+        manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    return {
+        "report_json": str(report_json),
+        "markdown": str(markdown),
+        "validated": bool(validated and strict),
+        "error_count": 0 if validated else len(errors or []),
+    }
+
+
+def snapshot_last_valid_report(outputs_dir: Path):
+    report_json = outputs_dir / "ranking_validation_report.json"
+    markdown = outputs_dir / "ranking_validation_report.md"
+    if not report_json.exists():
+        return None
+    try:
+        report = json.loads(report_json.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if report.get("report_validated_by_strict_verifier") is not True or report.get("client_publishable") is False:
+        return None
+    snapshot_json = outputs_dir / "ranking_validation_report.last_valid.json"
+    snapshot_markdown = outputs_dir / "ranking_validation_report.last_valid.md"
+    shutil.copy2(report_json, snapshot_json)
+    if markdown.exists():
+        shutil.copy2(markdown, snapshot_markdown)
+    return {"json": str(snapshot_json), "markdown": str(snapshot_markdown) if snapshot_markdown.exists() else None}
+
+
+def isolate_invalid_report_and_restore_last_valid(outputs_dir: Path, snapshot: dict | None, errors: list):
+    """Keep failed output in a debug namespace and leave customer paths last-valid."""
+    outputs_dir = Path(outputs_dir)
+    invalid_dir = outputs_dir / "invalid_drafts"
+    invalid_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("ranking_validation_report.json", "ranking_validation_report.md"):
+        source = outputs_dir / name
+        if source.exists():
+            shutil.copy2(source, invalid_dir / name)
+    (invalid_dir / "verification_errors.json").write_text(
+        json.dumps({"report_valid": False, "errors": list(errors or [])}, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    if snapshot and Path(snapshot.get("json") or "").exists():
+        shutil.copy2(snapshot["json"], outputs_dir / "ranking_validation_report.json")
+        if snapshot.get("markdown") and Path(snapshot["markdown"]).exists():
+            shutil.copy2(snapshot["markdown"], outputs_dir / "ranking_validation_report.md")
+        restored_path = outputs_dir / "ranking_validation_report.json"
+        try:
+            restored = json.loads(restored_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            restored = {}
+        pipeline_run = {}
+        pipeline_run_path = outputs_dir / "evidence_pipeline_run.json"
+        if pipeline_run_path.exists():
+            try:
+                pipeline_run = json.loads(pipeline_run_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                pipeline_run = {}
+        historical_run_id = restored.get("current_run_id") or restored.get("last_valid_run_id")
+        if pipeline_run:
+            restored.update({
+                "current_run_id": pipeline_run.get("run_id"),
+                "current_run_valid": False,
+                "current_run_errors": list(errors or []),
+                "current_run_error_count": len(errors or []),
+                "last_valid_run_id": historical_run_id,
+                "last_valid_generated_at": restored.get("generated_at_utc") or restored.get("last_valid_generated_at"),
+                "report_valid": False,
+                "report_validated_by_strict_verifier": False,
+                "integrity_valid": False,
+                "client_ready": False,
+                "publication_state": "last_valid_preserved_historical",
+                "historical_last_valid_report": str(snapshot.get("json")),
+                "historical_last_valid_label": "This artifact is from the last valid run, not the current run.",
+                "verifier_errors": list(errors or []),
+            })
+            restored_path.write_text(json.dumps(restored, indent=2, ensure_ascii=False), encoding="utf-8")
+        return {
+            "publication_state": "last_valid_preserved",
+            "invalid_draft_dir": str(invalid_dir),
+            "last_valid_report": str(snapshot.get("json")),
+            "current_run_report": str(restored_path),
+            "historical_last_valid_preserved": True,
+        }
+    return {
+        "publication_state": "invalid_draft_only",
+        "invalid_draft_dir": str(invalid_dir),
+        "last_valid_report": None,
+    }
+
+
+def pipeline_timing_notes():
+    return {
+        "broad fetch time": "Legacy broad/batch fetch time; skipped by default in score-first mode.",
+        "preflight audit time": "Local score/evidence audit before any targeted online fetch.",
+        "targeted fetch time": "Online searches only for unresolved policy-fetchable evidence gaps.",
+        "post-fetch audit time": "Forced reruns only for samples where targeted fetch accepted records.",
+        "final validation reuse": "If post-fetch produced the current full backend for a sample, final validation records a skipped/reused row instead of rerunning the audit.",
+        "audit sub-timers": "Audit subfields are sibling timings; deterministic_checks_seconds excludes LLM live/cache time, while llm_live_seconds is also reported as llm_judge_seconds.",
+        "LLM judge time": "Included inside audit seconds and separated per sample as llm_judge_seconds, calls, cache hits, misses, timeouts, and errors.",
+    }
+
+
+def write_pipeline_state(outputs_dir: Path, summary: dict, timing_rows: list, started: float, status: str):
+    snapshot = dict(summary)
+    snapshot["status"] = status
+    snapshot["elapsed_seconds"] = round(time.perf_counter() - started, 3)
+    snapshot["wall_clock_runtime_seconds"] = snapshot["elapsed_seconds"]
+    snapshot["pipeline_runtime_seconds"] = snapshot["elapsed_seconds"]
+    if status == "completed":
+        snapshot["completed_at_utc"] = utc_now()
+    summary_path = outputs_dir / "evidence_pipeline_run.json"
+    summary_path.write_text(json.dumps(snapshot, indent=2, ensure_ascii=False), encoding="utf-8")
+    phase_seconds = round(sum(float(row.get("seconds") or 0.0) for row in timing_rows), 3)
+    timing_report = {
+        "run_id": snapshot.get("run_id"),
+        "generated_at_utc": utc_now(),
+        "pipeline_elapsed_seconds": snapshot["elapsed_seconds"],
+        "wall_clock_runtime_seconds": snapshot["wall_clock_runtime_seconds"],
+        "pipeline_runtime_seconds": snapshot["pipeline_runtime_seconds"],
+        "rows": timing_rows,
+        "phase_reconciliation": {
+            "phase_seconds_sum": phase_seconds,
+            "pipeline_elapsed_seconds": snapshot["elapsed_seconds"],
+            "difference_seconds": round(snapshot["elapsed_seconds"] - phase_seconds, 3),
+            "note": "Phase rows are wall-clock stage measurements; parallel sample rows can make their sum exceed pipeline elapsed time.",
+        },
+        "notes": pipeline_timing_notes(),
+    }
+    timing_path = outputs_dir / "pipeline_timing_report.json"
+    timing_path.write_text(json.dumps(timing_report, indent=2, ensure_ascii=False), encoding="utf-8")
+    return snapshot, summary_path, timing_path
+
+
+def build_run_completion(outputs_dir: Path, run_id: str, runtime_seconds: float, integrity_valid: bool, timing_rows=None):
+    """Derive the terminal CLI state from the verified report, never from prose."""
+    outputs_dir = Path(outputs_dir)
+    report_path = outputs_dir / "ranking_validation_report.json"
+    report = load_json_file(report_path) if report_path.exists() else {}
+    ranked_phages = report.get("ranked_phages") or []
+    proof_rows = report.get("literature_database_proof_rows") or []
+    llm_events = (report.get("llm_event_ledger") or {}).get("events") or []
+    required_leaves = []
+    for phage in ranked_phages:
+        candidate_id = phage.get("phage_id") or "unknown_candidate"
+        leaf_routes = ((phage.get("external_evidence_route") or {}).get("leaf_routes") or {})
+        for leaf_claim_id, leaf_route in leaf_routes.items():
+            required_leaves.append({
+                "candidate_id": candidate_id,
+                "leaf_claim_id": leaf_claim_id,
+                "terminal": bool(leaf_route.get("leaf_audits_terminal") is True),
+                "status": leaf_route.get("status"),
+                "confidence": float(leaf_route.get("confidence") or 0.0),
+                "terminal_state": leaf_route.get("terminal_state"),
+                "externally_resolved": bool(leaf_route.get("external_validation_achieved") is True),
+            })
+
+    publication_gate = report.get("score_leaf_publication_gate") or {}
+    evidence_invariants_satisfied = (
+        publication_gate.get("evidence_validation_invariants_satisfied") is True
+    )
+    candidate_verdict_counts = publication_gate.get("candidate_score_vs_literature_counts") or {}
+    blocked_leaves = []
+    seen_blockers = set()
+    for blocker in publication_gate.get("publication_blockers") or []:
+        leaf_claim_id = blocker.get("leaf_claim_id") or blocker.get("candidate_id") or "unknown_leaf"
+        reason = blocker.get("reason") or "publication_blocked"
+        key = (leaf_claim_id, reason)
+        if key not in seen_blockers:
+            seen_blockers.add(key)
+            blocked_leaves.append({"leaf_claim_id": leaf_claim_id, "reason": reason})
+    if not evidence_invariants_satisfied:
+        key = ("score_validation", "external_validation_evidence_missing")
+        if key not in seen_blockers:
+            blocked_leaves.append({
+                "leaf_claim_id": "score_validation",
+                "reason": "external_validation_evidence_missing",
+            })
+
+    llm_counts = {"replanner": 0, "triage": 0, "judge": 0}
+    stage_map = {
+        "query_replanner": "replanner",
+        "borderline_triage": "triage",
+        "final_judge": "judge",
+        "finalist_judge": "judge",
+    }
+    for event in llm_events:
+        if event.get("run_id") not in {None, run_id} or not event.get("attempted"):
+            continue
+        count_key = stage_map.get(event.get("stage"))
+        if count_key:
+            llm_counts[count_key] += 1
+
+    audit_complete = report.get("audit_complete") is True and evidence_invariants_satisfied
+    client_publishable = report.get("client_publishable") is True and evidence_invariants_satisfied
+    external_validation_achieved = (
+        report.get("external_validation_achieved") is True and evidence_invariants_satisfied
+    )
+    target_confidence_achieved = (
+        report.get("target_confidence_achieved") is True and evidence_invariants_satisfied
+    )
+    leaf_counts = {
+        "externally_resolved": sum(leaf["externally_resolved"] for leaf in required_leaves),
+        "supported": sum(leaf["status"] == "externally_supported" for leaf in required_leaves),
+        "weakened": sum(leaf["status"] == "weakened" for leaf in required_leaves),
+        "contradicted": sum(leaf["status"] == "contradicted" for leaf in required_leaves),
+        "terminal_unresolved": sum(leaf["terminal_state"] == "terminal_unresolved" for leaf in required_leaves),
+        "blocked": sum(bool(str(leaf["terminal_state"] or "").startswith("blocked_")) for leaf in required_leaves),
+        "confidence_at_or_above_090": sum(leaf["confidence"] >= 0.90 for leaf in required_leaves),
+    }
+    candidate_score_validation = []
+    consistency_by_candidate = {
+        str(row.get("candidate_id")): row
+        for row in report.get("candidate_score_consistency") or []
+        if row.get("candidate_id")
+    }
+    for phage in ranked_phages:
+        candidate_id = str(phage.get("phage_id") or "unknown_candidate")
+        route = phage.get("external_evidence_route") or {}
+        verdict = route.get("score_vs_literature_verdict") or phage.get("score_vs_literature_verdict") or {}
+        consistency = consistency_by_candidate.get(candidate_id, {})
+        coverage = verdict.get("search_coverage_trace") or []
+        candidate_proofs = [
+            row for row in proof_rows
+            if str(row.get("candidate_id") or row.get("candidate") or row.get("phage_id") or "") == candidate_id
+        ]
+        candidate_events = [
+            event for event in llm_events
+            if candidate_id in {
+                str(event.get("candidate_id") or ""),
+                str(event.get("candidate") or ""),
+                str(event.get("sample") or ""),
+            }
+        ]
+        hard_stop_reasons = [
+            reason for reason in verdict.get("insufficient_coverage_reasons") or []
+            if any(token in str(reason) for token in (
+                "hard_global_budget", "blocked_", "executor", "identity",
+            ))
+        ]
+        candidate_score_validation.append({
+            "candidate": candidate_id,
+            "reported_delfi_score": consistency.get("reported_delfi_score", (
+                (phage.get("reported_score_basis") or {}).get("reported_genomic_safety_score")
+                if isinstance(phage.get("reported_score_basis"), dict)
+                else None
+            ) or phage.get("genomic_safety_score")),
+            "verdict": verdict.get("verdict", "not_classified"),
+            "score_consistency_verdict": consistency.get(
+                "score_consistency_verdict",
+                verdict.get("score_consistency_verdict", "not_enough_external_evidence"),
+            ),
+            "verdict_confidence": float(verdict.get("verdict_confidence") or 0.0),
+            "external_validation_confidence": float(
+                consistency.get(
+                    "external_validation_confidence",
+                    verdict.get("external_validation_confidence") or 0.0,
+                )
+            ),
+            "search_coverage_confidence": float(
+                consistency.get(
+                    "search_coverage_confidence",
+                    verdict.get("search_coverage_confidence") or 0.0,
+                )
+            ),
+            "classification_target": float(verdict.get("classification_target") or 0.90),
+            "material_claims_addressed": list(consistency.get(
+                "material_claims_addressed",
+                verdict.get("material_score_claims_addressed") or [],
+            )),
+            "material_claims_total": int(consistency.get(
+                "material_claims_total",
+                len(verdict.get("material_score_claim_ids") or []),
+            ) or 0),
+            "material_claims_not_addressed": list(verdict.get("material_score_claims_not_addressed") or []),
+            "supporting_evidence_ids": list(consistency.get(
+                "supporting_evidence_ids", verdict.get("supporting_evidence_ids") or [],
+            )),
+            "weakening_evidence_ids": list(consistency.get(
+                "weakening_evidence_ids", verdict.get("weakening_evidence_ids") or [],
+            )),
+            "contradicting_evidence_ids": list(consistency.get(
+                "contradicting_evidence_ids", verdict.get("contradicting_evidence_ids") or [],
+            )),
+            "consumed_resolving_evidence_link_ids": list(consistency.get(
+                "consumed_resolving_evidence_link_ids",
+                verdict.get("consumed_resolving_evidence_link_ids") or [],
+            )),
+            "search_strategies_completed": sorted({
+                strategy
+                for row in coverage
+                for strategy in row.get("strategy_formulations") or []
+            }),
+            "iterations": sum(len((route.get("leaf_routes") or {}).get(leaf_id, {}).get("iteration_traces") or []) for leaf_id in route.get("leaf_routes") or {}),
+            "queries": sum(int(row.get("literature_search_actions_executed") or 0) for row in coverage),
+            "fulltexts_checked": int(consistency.get("fulltexts_obtained") or 0) or sum(
+                1 for row in candidate_proofs
+                if row.get("fulltext_checked") is True
+                or row.get("snippet_source_type") in {"full_text", "local_pdf"}
+            ),
+            "judgments_consumed": int(consistency.get("judgments_consumed") or 0),
+            "llm_judgments_consumed": int(consistency.get("llm_judgments_consumed") or 0) or sum(
+                1 for event in candidate_events
+                if event.get("stage") in {"final_judge", "finalist_judge"}
+                and event.get("consumed") is True
+            ),
+            "score_impact": consistency.get("score_impact"),
+            "final_stop_reason": (
+                consistency.get("final_stop_reason") or (
+                    hard_stop_reasons[0] if hard_stop_reasons else
+                "target_confidence_reached" if verdict.get("classification_target_achieved") is True else
+                "score_vs_literature_below_target"
+                )
+            ),
+        })
+    pairwise_rows = report.get("pairwise_ranking_matrix") or []
+    exact_ranking_validated = bool(pairwise_rows) and all(
+        bool(row.get("direct_separator_found"))
+        and float(row.get("confidence_in_exact_order") or 0.0) >= 0.90
+        for row in pairwise_rows
+    )
+    context = load_json_file(outputs_dir / "pipeline_execution_context.json") or {}
+    rag_execution = context.get("rag_execution") or {}
+    canonical_state_path = outputs_dir / "audit_integrity_artifacts" / "canonical_run_state.json"
+    manifest_path = outputs_dir / "audit_integrity_artifacts" / "audit_manifest.json"
+    manifest = load_json_file(manifest_path) if manifest_path.exists() else {}
+    if integrity_valid:
+        exit_status = 0 if audit_complete and client_publishable else 2
+    else:
+        exit_status = 1
+    if timing_rows is None:
+        timing_rows = ((load_json_file(outputs_dir / "pipeline_timing_report.json") or {}).get("rows") or [])
+    slowest_phases = sorted(
+        (
+            {
+                "stage": row.get("stage") or "unknown",
+                "sample": row.get("sample"),
+                "seconds": round(float(row.get("seconds") or 0.0), 3),
+            }
+            for row in timing_rows
+            if row.get("stage")
+        ),
+        key=lambda row: (-row["seconds"], str(row["stage"]), str(row.get("sample") or "")),
+    )[:5]
+    candidate_score_consistency_counts = {
+        "total": len(candidate_score_validation),
+        "externally_validated": sum(
+            row.get("score_consistency_verdict") in {
+                "consistent_with_external_evidence", "conflicts_with_external_evidence",
+            }
+            and row.get("external_validation_confidence", 0.0) >= row.get("classification_target", 0.90)
+            for row in candidate_score_validation
+        ),
+        "not_enough_external_evidence": sum(
+            row.get("score_consistency_verdict") == "not_enough_external_evidence"
+            for row in candidate_score_validation
+        ),
+        "partially_consistent": sum(
+            row.get("score_consistency_verdict") == "partially_consistent_with_external_evidence"
+            for row in candidate_score_validation
+        ),
+        "conflicts": sum(
+            row.get("score_consistency_verdict") == "conflicts_with_external_evidence"
+            for row in candidate_score_validation
+        ),
+        "fulltexts_examined": sum(
+            int(row.get("fulltexts_checked") or 0) for row in candidate_score_validation
+        ),
+        "evidence_judgments_consumed": sum(
+            int(row.get("judgments_consumed") or 0) for row in candidate_score_validation
+        ),
+        "llm_judgments_consumed": sum(
+            int(row.get("llm_judgments_consumed") or 0) for row in candidate_score_validation
+        ),
+    }
+    return {
+        "schema_version": "2026-07-19.pipeline-completion-v2",
+        "run_id": run_id,
+        "integrity_valid": bool(integrity_valid),
+        "audit_complete": audit_complete,
+        "external_validation_achieved": external_validation_achieved,
+        "target_confidence_achieved": target_confidence_achieved,
+        "exact_ranking_validated": exact_ranking_validated,
+        "client_publishable": client_publishable,
+        "required_score_leaves": {
+            "terminal": sum(1 for leaf in required_leaves if leaf["terminal"]),
+            "total": len(required_leaves),
+        },
+        "required_leaf_counts": leaf_counts,
+        "candidate_score_vs_literature_counts": candidate_verdict_counts,
+        "candidate_score_validation": candidate_score_validation,
+        "candidate_score_consistency_counts": candidate_score_consistency_counts,
+        "rag_cache": {
+            "hits": int(rag_execution.get("embedding_cache_vectors") or 0),
+            "fresh": int(rag_execution.get("embedding_fresh_vectors") or 0),
+        },
+        "canonical_state": str(canonical_state_path),
+        "persistent_run_directory": str(outputs_dir),
+        "artifact_manifest": str(manifest_path),
+        "artifact_hashes": {
+            "report_json": manifest.get("report_json_hash"),
+            "markdown": manifest.get("markdown_hash"),
+        },
+        "blocked_leaves": blocked_leaves,
+        "llm_calls": llm_counts,
+        "runtime_seconds": round(float(runtime_seconds), 3),
+        "slowest_phases": slowest_phases,
+        "report": str(report_path),
+        "exit_status": exit_status,
+    }
+
+
+def write_run_completion(outputs_dir: Path, completion: dict):
+    """Persist and print the one canonical terminal completion block."""
+    outputs_dir = Path(outputs_dir)
+    outputs_dir.mkdir(parents=True, exist_ok=True)
+    completion_path = outputs_dir / "run_completion.json"
+    completion_path.write_text(json.dumps(completion, indent=2, ensure_ascii=False), encoding="utf-8")
+    leaves = completion["required_score_leaves"]
+    blocked = completion.get("blocked_leaves") or []
+    blocked_text = "; ".join(
+        f"{row['leaf_claim_id']}: {row['reason']}" for row in blocked
+    ) or "none"
+    llm_calls = completion["llm_calls"]
+    print("\n=== EVIDENCE PIPELINE COMPLETE ===")
+    print(f"Run ID: {completion['run_id']}")
+    print(f"Integrity verification: {'PASS' if completion['integrity_valid'] else 'FAIL'}")
+    print(f"Required score leaves: {leaves['terminal']}/{leaves['total']}")
+    counts = completion.get("required_leaf_counts") or {}
+    print(f"Externally resolved leaves: {counts.get('externally_resolved', 0)}/{leaves['total']}")
+    print(f"Supported: {counts.get('supported', 0)}")
+    print(f"Weakened: {counts.get('weakened', 0)}")
+    print(f"Contradicted: {counts.get('contradicted', 0)}")
+    print(f"Terminal unresolved: {counts.get('terminal_unresolved', 0)}")
+    print(f"Confidence >= 0.90: {counts.get('confidence_at_or_above_090', 0)}/{leaves['total']}")
+    print(f"Audit complete: {'YES' if completion['audit_complete'] else 'NO'}")
+    print(f"External score validation achieved: {'YES' if completion.get('external_validation_achieved') else 'NO'}")
+    print(f"Exact ranking validated: {'YES' if completion.get('exact_ranking_validated') else 'NO'}")
+    print(f"Client publishable: {'YES' if completion['client_publishable'] else 'NO'}")
+    candidate_rows = completion.get("candidate_score_validation") or []
+    candidate_counts = completion.get("candidate_score_vs_literature_counts") or {}
+    consistency_counts = completion.get("candidate_score_consistency_counts") or {}
+    # Keep the historical section marker for log parsers while the following
+    # block exposes the stricter candidate-level score-consistency contract.
+    print("\n=== SCORE VS LITERATURE VALIDATION ===")
+    for row in candidate_rows:
+        legacy_verdict = {
+            "matches_literature": "MATCHES",
+            "conflicts_with_literature": "CONFLICTS",
+            "literature_insufficient": "INSUFFICIENT",
+        }.get(row["verdict"], "NOT_CLASSIFIED")
+        print(
+            f"{row['candidate']}: {legacy_verdict} ({row['verdict_confidence']:.2f}); "
+            f"reported DELFI score={row.get('reported_delfi_score')}; "
+            f"addressed={len(row['material_claims_addressed'])}; "
+            f"not_addressed={len(row['material_claims_not_addressed'])}; "
+            f"support_ids={len(row['supporting_evidence_ids'])}; "
+            f"contradiction_ids={len(row['contradicting_evidence_ids'])}; "
+            f"strategies={len(row['search_strategies_completed'])}; "
+            f"iterations={row['iterations']}; queries={row['queries']}; "
+            f"fulltexts={row['fulltexts_checked']}; llm_judgments={row['llm_judgments_consumed']}; "
+            f"stop={row['final_stop_reason']}"
+        )
+    print(
+        "Candidates classified: "
+        f"{candidate_counts.get('classified', 0)}/{candidate_counts.get('total', len(candidate_rows))}"
+    )
+    all_candidate_verdicts_target = bool(candidate_rows) and all(
+        row["verdict"] in {"matches_literature", "conflicts_with_literature", "literature_insufficient"}
+        and row["verdict_confidence"] >= row["classification_target"]
+        for row in candidate_rows
+    )
+    print(f"All candidate verdicts >= 0.90: {'YES' if all_candidate_verdicts_target else 'NO'}")
+    print("\n=== JSON SCORE VS EXTERNAL EVIDENCE ===")
+    for row in candidate_rows:
+        compact_verdict = {
+            "consistent_with_external_evidence": "CONSISTENT",
+            "partially_consistent_with_external_evidence": "PARTIAL",
+            "conflicts_with_external_evidence": "CONFLICTS",
+            "not_enough_external_evidence": "NOT ENOUGH EVIDENCE",
+        }.get(row.get("score_consistency_verdict"), "NOT ENOUGH EVIDENCE")
+        print(
+            f"{row['candidate']}: {compact_verdict} ({row['external_validation_confidence']:.2f}); "
+            f"reported DELFI score={row.get('reported_delfi_score')}; "
+            f"material claims addressed={len(row['material_claims_addressed'])}/{row.get('material_claims_total', 0)}; "
+            f"support_ids={len(row['supporting_evidence_ids'])}; "
+            f"weakening_ids={len(row.get('weakening_evidence_ids') or [])}; "
+            f"contradiction_ids={len(row['contradicting_evidence_ids'])}; "
+            f"fulltexts obtained={row['fulltexts_checked']}; "
+            f"judgments consumed={row.get('judgments_consumed', 0)}; "
+            f"LLM judgments consumed={row['llm_judgments_consumed']}; "
+            f"search coverage confidence={row['search_coverage_confidence']:.2f}; "
+            f"external-validation confidence={row['external_validation_confidence']:.2f}; "
+            f"stop={row['final_stop_reason']}"
+        )
+    print(f"Externally validated candidates: {consistency_counts.get('externally_validated', 0)}/{consistency_counts.get('total', len(candidate_rows))}")
+    print(f"Not enough external evidence: {consistency_counts.get('not_enough_external_evidence', 0)}")
+    print(f"Full texts examined: {consistency_counts.get('fulltexts_examined', 0)}")
+    print(f"Evidence judgments consumed: {consistency_counts.get('evidence_judgments_consumed', 0)}")
+    print(f"LLM judgments consumed: {consistency_counts.get('llm_judgments_consumed', 0)}")
+    print(
+        "Search-coverage confidence: separate field; "
+        "External-validation confidence: separate field"
+    )
+    print(f"Audit complete: {'YES' if completion['audit_complete'] else 'NO'}")
+    rag_cache = completion.get("rag_cache") or {}
+    print(f"RAG cache: hits={rag_cache.get('hits', 0)}, fresh={rag_cache.get('fresh', 0)}")
+    print(f"Canonical state: {completion.get('canonical_state')}")
+    print(f"Persistent run directory: {completion.get('persistent_run_directory')}")
+    print(f"Blocked leaves: {blocked_text}")
+    print(
+        "LLM calls: "
+        f"replanner={llm_calls['replanner']}, triage={llm_calls['triage']}, judge={llm_calls['judge']}"
+    )
+    slowest = completion.get("slowest_phases") or []
+    if slowest:
+        print(
+            "Slowest phases: " + "; ".join(
+                f"{row['stage']}={row['seconds']:.3f}s"
+                + (f" ({row['sample']})" if row.get("sample") else "")
+                for row in slowest
+            )
+        )
+    print(f"Runtime: {completion['runtime_seconds']:.3f}s")
+    print(f"Report: {completion['report']}")
+    print(f"Exit status: {completion['exit_status']}")
+    return completion_path
+
+
+def run_pipeline(args):
+    apply_pipeline_mode(args)
+    started = time.perf_counter()
+    timing_rows = []
+    reports_dir = Path(args.reports_dir)
+    outputs_dir = Path(args.outputs_dir)
+    outputs_dir.mkdir(parents=True, exist_ok=True)
+    if getattr(args, "full_clean_rebuild", False):
+        targeted_snapshot_dir = outputs_dir / "targeted_fetch_metadata"
+        if targeted_snapshot_dir.exists():
+            shutil.rmtree(targeted_snapshot_dir)
+    if getattr(args, "cached_report_only", False) or (
+        getattr(args, "skip_fetch", False)
+        and not (getattr(args, "use_llm_judge", False) or getattr(args, "use_qwen8_judge", False))
+    ):
+        print("Running cached/reused report mode. No fresh evidence improvement or LLM judging will be performed.")
+
+    score_files = fetch_papers.discover_report_score_files(reports_dir)
+    if not score_files:
+        raise FileNotFoundError(f"No *_score.json files found in {reports_dir}")
+    customer_scope, scoped_score_files = filter_score_files_for_customer_scope(
+        score_files,
+        min_genomic_safety_score=getattr(args, "min_genomic_safety_score", DEFAULT_MIN_GENOMIC_SAFETY_SCORE),
+    )
+
+    run_started_at_utc = utc_now()
+    args.current_run_started_at_utc = run_started_at_utc
+    args.current_run_id = f"run-{uuid.uuid4().hex}"
+    args._llm_query_replanner_items = []
+    preserved_last_valid_client_output = False
+    summary = {
+        "run_id": args.current_run_id,
+        "started_at_utc": run_started_at_utc,
+        "reports_dir": str(reports_dir),
+        "outputs_dir": str(outputs_dir),
+        "score_files": [str(p) for p in score_files],
+        "customer_scope": customer_scope,
+        "phases": {},
+    }
+
+    if args.fetch_first:
+        fetch_start = time.time()
+        summary["phases"]["broad_fetch"] = run_fetch_phase(args)
+        timing_rows.append({
+            "sample": None,
+            "stage": "broad_fetch",
+            "seconds": round(time.time() - fetch_start, 3),
+            "skipped": bool(summary["phases"]["broad_fetch"].get("skipped")),
+            "number_of_targeted_fetches_run": 0,
+        })
+    else:
+        summary["phases"]["broad_fetch"] = {
+            "skipped": True,
+            "reason": "Score-first default defers online fetching until the evidence need plan.",
+        }
+        timing_rows.append({
+            "sample": None,
+            "stage": "broad_fetch",
+            "seconds": 0,
+            "skipped": True,
+            "number_of_targeted_fetches_run": 0,
+        })
+
+    summary["phases"]["preflight_audit"] = run_audit_phase(
+        args,
+        scoped_score_files,
+        phase_name="preflight_audit",
+        audit_mode="plan_only",
+    )
+    timing_rows.extend(summary["phases"]["preflight_audit"].get("timing", []))
+    for excluded in customer_scope.get("excluded", []):
+        timing_rows.append({
+            "sample": excluded.get("sample"),
+            "stage": "preflight_audit",
+            "seconds": 0,
+            "skipped": True,
+            "skip_reason": excluded.get("reason"),
+            "genomic_safety_score": excluded.get("genomic_safety_score"),
+            "minimum_genomic_safety_score": excluded.get("minimum_genomic_safety_score"),
+            "llm_judge_calls": 0,
+            "llm_judge_cache_hits": 0,
+            "llm_judge_cache_misses": 0,
+            "number_of_missing_evidence_requests_generated": 0,
+            "number_of_targeted_fetches_run": 0,
+        })
+
+    score_file_by_path = {str(p): p for p in scoped_score_files}
+    max_iterations = int(getattr(args, "max_targeted_iterations", 1) or 1)
+    if not getattr(args, "iterative", False):
+        max_iterations = 1
+    max_iterations = max(1, max_iterations)
+    base_max_iterations = min(
+        max_iterations,
+        int(getattr(args, "base_max_targeted_iterations", max_iterations) or max_iterations),
+    )
+    adaptive_max_iterations = max(
+        max_iterations,
+        int(getattr(args, "adaptive_max_targeted_iterations", max_iterations) or max_iterations),
+    )
+    if getattr(args, "adaptive_extension_enabled", False) and getattr(args, "iterative", False):
+        max_iterations = adaptive_max_iterations
+    iterative_state = {
+        "enabled": bool(getattr(args, "iterative", False)),
+        "iterative_fetch_enabled": bool(getattr(args, "enable_iterative_fetch", False)),
+        "disabled_reason": getattr(args, "iterative_fetch_disabled_reason", None),
+        "max_targeted_iterations": max_iterations,
+        "base_max_targeted_iterations": base_max_iterations,
+        "adaptive_max_targeted_iterations": adaptive_max_iterations,
+        "adaptive_extension_enabled": bool(getattr(args, "adaptive_extension_enabled", False)),
+        "adaptive_extension_granted": False,
+        "adaptive_extension_reasons": [],
+        "adaptive_extension_denied": [],
+        "base_budget_used": {},
+        "hard_global_budget_exhausted": False,
+        "no_novel_strategy": False,
+        "literature_not_resolvable": [],
+        "target_reached": False,
+        "iterations_run": 0,
+        "stop_reason": None,
+        "claim_traces": [],
+        "evidence_processing_priority": [],
+    }
+    reusable_post_fetch_full_audits = {}
+    prior_iteration_outcomes = {}
+
+    for iteration in range(1, max_iterations + 1):
+        if iteration > base_max_iterations and iterative_state.get("adaptive_extension_granted"):
+            args.max_records_per_iteration = int(getattr(args, "adaptive_max_records_per_iteration", 8) or 8)
+            args.max_records_per_claim = int(getattr(args, "adaptive_max_records_per_iteration", 8) or 8)
+            args.max_sources_per_claim = int(getattr(args, "adaptive_max_records_per_iteration", 8) or 8)
+            args.max_fulltexts_per_claim = int(getattr(args, "adaptive_max_fulltexts_per_claim", 3) or 3)
+            args.max_fulltext_per_claim = int(getattr(args, "adaptive_max_fulltexts_per_claim", 3) or 3)
+            args.max_live_llm_per_claim = int(getattr(args, "adaptive_max_live_llm_per_claim", 2) or 2)
+            args.max_llm_triage_calls_per_claim = 2
+        suffix = "" if iteration == 1 else f"_iter{iteration}"
+        plan_start = time.time()
+        evidence_need_plan = build_evidence_need_plan(
+            args,
+            scoped_score_files,
+            iteration=iteration,
+            prior_iteration_outcomes=prior_iteration_outcomes,
+        )
+        for event in evidence_need_plan.get("query_cap_events") or []:
+            if int(event.get("query_pairs_remaining") or 0) == 0 and int(event.get("dropped_query_pairs") or 0) > 0:
+                iterative_state["hard_global_budget_exhausted"] = True
+        for sample_plan in evidence_need_plan.get("samples") or []:
+            for request in sample_plan.get("requests") or []:
+                claim_id = request.get("claim_id")
+                if claim_id:
+                    iterative_state["base_budget_used"][claim_id] = int(
+                        iterative_state["base_budget_used"].get(claim_id, 0)
+                    ) + len(request.get("suggested_queries") or [])
+        plan_seconds = round(time.time() - plan_start, 3)
+        plan_phase = {
+            "skipped": False,
+            "iteration": iteration,
+            "path": str(outputs_dir / "evidence_need_plan.json"),
+            "seconds": plan_seconds,
+            "targeted_fetch_required_count": evidence_need_plan.get("targeted_fetch_required_count", 0),
+            "targeted_score_files": evidence_need_plan.get("targeted_score_files", []),
+            "query_deduplication": evidence_need_plan.get("query_deduplication", {}),
+        }
+        summary["phases"][f"evidence_need_plan{suffix}"] = plan_phase
+        if iteration == 1:
+            summary["phases"]["evidence_need_plan"] = plan_phase
+        timing_rows.append({
+            "sample": None,
+            "stage": f"evidence_need_plan{suffix}",
+            "seconds": plan_seconds,
+            "skipped": False,
+            "targeted_fetch_required_count": evidence_need_plan.get("targeted_fetch_required_count", 0),
+            "queries_generated": evidence_need_plan.get("query_deduplication", {}).get("planned_query_pairs", 0),
+            "queries_deduplicated": evidence_need_plan.get("query_deduplication", {}).get("deduplicated_queries", 0),
+        })
+        if (
+            iteration == 1
+            and getattr(args, "full_clean_rebuild_requested", False)
+            and int(evidence_need_plan.get("targeted_fetch_required_count") or 0) == 0
+            and not getattr(args, "force_literature_fetch", False)
+            and getattr(args, "precision_profile", "standard") != "literature-90"
+        ):
+            warning = (
+                "full-clean rebuilt/revalidated artifacts but no new literature fetch is planned; "
+                "use --force-literature-fetch or --precision-profile literature-90 "
+                "--include-optional-separator-evidence to force fresh literature gathering."
+            )
+            print(f"Warning: {warning}")
+            plan_phase["full_clean_no_fresh_literature_warning"] = warning
+
+        targeted_fetch_start = time.time()
+        targeted_fetch_phase = run_targeted_fetch_phase(
+            args,
+            evidence_need_plan,
+            score_file_by_path,
+            iteration=iteration,
+        )
+        summary["phases"][f"targeted_fetch{suffix}"] = targeted_fetch_phase
+        if iteration == 1:
+            summary["phases"]["targeted_fetch"] = targeted_fetch_phase
+        timing_rows.append({
+            "sample": None,
+            "stage": f"targeted_fetch{suffix}",
+            "seconds": round(time.time() - targeted_fetch_start, 3),
+            "skipped": bool(targeted_fetch_phase.get("skipped")),
+            "number_of_targeted_fetches_run": len(targeted_fetch_phase.get("completed", [])),
+            "queries_deduplicated": evidence_need_plan.get("query_deduplication", {}).get("deduplicated_queries", 0),
+        })
+
+        triage_start = time.time()
+        triage_phase = run_llm_borderline_triage_phase(args, targeted_fetch_phase, iteration)
+        summary["phases"][f"llm_borderline_triage{suffix}"] = triage_phase
+        if iteration == 1:
+            summary["phases"]["llm_borderline_triage"] = triage_phase
+        timing_rows.append({
+            "sample": None,
+            "stage": f"llm_borderline_triage{suffix}",
+            "seconds": round(time.time() - triage_start, 3),
+            "skipped": not bool(triage_phase.get("llm_triage_calls_attempted") or triage_phase.get("llm_triage_cache_hits")),
+            "llm_triage_candidates": triage_phase.get("llm_triage_candidates", 0),
+            "llm_triage_calls_attempted": triage_phase.get("llm_triage_calls_attempted", 0),
+        })
+
+        iteration_traces, current_iteration_outcomes = build_iteration_fetch_traces(
+            targeted_fetch_phase,
+            iteration,
+            max_iterations if iterative_state.get("adaptive_extension_granted") else base_max_iterations,
+        )
+        iterative_state["claim_traces"].extend(iteration_traces)
+        if current_iteration_outcomes:
+            prior_iteration_outcomes = current_iteration_outcomes
+            if any(
+                int(outcome.get("records_after_directness_filter") or 0) > 0
+                for outcome in current_iteration_outcomes.values()
+            ):
+                iterative_state["target_reached"] = True
+
+        iterative_state["iterations_run"] = iteration
+        if targeted_fetch_phase.get("skipped"):
+            retry_outcomes = current_iteration_outcomes or prior_iteration_outcomes
+            retryable_claims = [
+                claim_id for claim_id, outcome in retry_outcomes.items()
+                if int(outcome.get("records_after_directness_filter") or 0) == 0
+            ]
+            if (
+                retryable_claims
+                and iteration < max_iterations
+                and bool(getattr(args, "iterative", False))
+            ):
+                extension_reasons = adaptive_extension_reasons(retry_outcomes)
+                if iteration < base_max_iterations or extension_reasons:
+                    if extension_reasons and iteration >= base_max_iterations:
+                        iterative_state["adaptive_extension_granted"] = True
+                        iterative_state["adaptive_extension_reasons"] = extension_reasons
+                    iterative_state["stop_reason"] = None
+                    iterative_state["retryable_claims_after_iteration"] = retryable_claims
+                    continue
+                iterative_state["no_novel_strategy"] = True
+                iterative_state["adaptive_extension_denied"].append({
+                    "iteration": iteration,
+                    "reason": "no_materially_novel_strategy_after_replanner_execution",
+                    "claims": retryable_claims,
+                })
+                iterative_state["stop_reason"] = (
+                    "zero_records_after_retry"
+                    if retry_outcomes and all(int(outcome.get("records_found") or 0) == 0 for outcome in retry_outcomes.values())
+                    else
+                    "no_direct_candidates_after_retry"
+                    if retry_outcomes and all(int(outcome.get("records_after_directness_filter") or 0) == 0 for outcome in retry_outcomes.values())
+                    else
+                    "no_materially_novel_strategy_after_replanner_execution"
+                )
+            elif iteration > 1 and retry_outcomes:
+                iterative_state["stop_reason"] = "literature_cannot_resolve_claim"
+            else:
+                iterative_state["stop_reason"] = targeted_fetch_phase.get("reason") or "no_high_priority_actionable_requests"
+            post_fetch_phase = {
+                "skipped": True,
+                "reason": "No targeted fetch accepted new records.",
+                "completed": [],
+                "failures": [],
+            }
+            summary["phases"][f"post_fetch_audit{suffix}"] = post_fetch_phase
+            if iteration == 1:
+                summary["phases"]["post_fetch_audit"] = post_fetch_phase
+            break
+
+        reaudit_score_files = [
+            score_file_by_path[path]
+            for path in targeted_fetch_phase.get("reaudit_score_files", [])
+            if path in score_file_by_path
+        ]
+        if reaudit_score_files:
+            post_fetch_phase = run_audit_phase(
+                args,
+                reaudit_score_files,
+                phase_name=f"post_fetch_audit{suffix}",
+                force=True,
+                audit_mode="full",
+            )
+            timing_rows.extend(post_fetch_phase.get("timing", []))
+        else:
+            post_fetch_phase = {
+                "skipped": True,
+                "reason": "No targeted fetch accepted claim-affecting records.",
+                "completed": [],
+                "failures": [],
+            }
+            iterative_state["stop_reason"] = "no_new_evidence"
+
+        summary["phases"][f"post_fetch_audit{suffix}"] = post_fetch_phase
+        if iteration == 1:
+            summary["phases"]["post_fetch_audit"] = post_fetch_phase
+        for completed_audit in post_fetch_phase.get("completed", []) or []:
+            if (
+                completed_audit.get("audit_mode", "full") == "full"
+                and not completed_audit.get("skipped")
+                and not completed_audit.get("skipped_unchanged_sample")
+            ):
+                reusable_post_fetch_full_audits[completed_audit.get("sample")] = {
+                    "stage": f"post_fetch_audit{suffix}",
+                    "completed": completed_audit,
+                }
+
+        processing_gate = evidence_processing_backlog(outputs_dir, targeted_fetch_phase)
+        processing_gate["iteration"] = iteration
+        iterative_state["evidence_processing_priority"].append(processing_gate)
+        # Never issue a second search strategy while exact-phage evidence
+        # recovered by the first strategy still needs a full-text attempt or
+        # a passage-level claim judgment.  This is a control-flow invariant,
+        # not a confidence or publication shortcut.
+        if not processing_gate["clear_for_replan"]:
+            iterative_state["stop_reason"] = "evidence_processing_pending_before_replan"
+            iterative_state["pending_evidence_processing"] = processing_gate["pending"]
+            break
+
+        if post_fetch_phase.get("skipped"):
+            retryable_claims = [
+                claim_id for claim_id, outcome in current_iteration_outcomes.items()
+                if int(outcome.get("records_after_directness_filter") or 0) == 0
+            ]
+            if (
+                iteration < max_iterations
+                and bool(getattr(args, "iterative", False))
+                and retryable_claims
+            ):
+                extension_reasons = adaptive_extension_reasons(current_iteration_outcomes)
+                if iteration < base_max_iterations or extension_reasons:
+                    if extension_reasons and iteration >= base_max_iterations:
+                        iterative_state["adaptive_extension_granted"] = True
+                        iterative_state["adaptive_extension_reasons"] = extension_reasons
+                    iterative_state["stop_reason"] = None
+                    iterative_state["retryable_claims_after_iteration"] = retryable_claims
+                    continue
+                iterative_state["no_novel_strategy"] = True
+                iterative_state["adaptive_extension_denied"].append({
+                    "iteration": iteration,
+                    "reason": "no_materially_novel_strategy_after_replanner_execution",
+                    "claims": retryable_claims,
+                })
+                iterative_state["stop_reason"] = (
+                    "zero_records_after_retry"
+                    if current_iteration_outcomes and all(int(outcome.get("records_found") or 0) == 0 for outcome in current_iteration_outcomes.values())
+                    else
+                    "no_direct_candidates_after_retry"
+                    if current_iteration_outcomes and all(int(outcome.get("records_after_directness_filter") or 0) == 0 for outcome in current_iteration_outcomes.values())
+                    else
+                    "no_materially_novel_strategy_after_replanner_execution"
+                )
+                break
+            if iteration > 1 and current_iteration_outcomes:
+                iterative_state["stop_reason"] = (
+                    "zero_records_after_retry"
+                    if all(int(outcome.get("records_found") or 0) == 0 for outcome in current_iteration_outcomes.values()) else
+                    "no_direct_candidates_after_retry"
+                    if all(int(outcome.get("records_after_directness_filter") or 0) == 0 for outcome in current_iteration_outcomes.values()) else
+                    "query_budget_exhausted"
+                )
+            elif current_iteration_outcomes and all(
+                int(outcome.get("records_after_directness_filter") or 0) > 0
+                for outcome in current_iteration_outcomes.values()
+            ):
+                iterative_state["stop_reason"] = "direct_evidence_found"
+            break
+        if iteration >= base_max_iterations and iteration < max_iterations:
+            extension_reasons = adaptive_extension_reasons(current_iteration_outcomes)
+            if extension_reasons:
+                iterative_state["adaptive_extension_granted"] = True
+                iterative_state["adaptive_extension_reasons"] = extension_reasons
+                iterative_state["stop_reason"] = None
+                continue
+            iterative_state["stop_reason"] = "no_materially_novel_strategy_after_replanner_execution"
+            iterative_state["no_novel_strategy"] = True
+            iterative_state["adaptive_extension_denied"].append({
+                "iteration": iteration,
+                "reason": "no_materially_novel_strategy_after_replanner_execution",
+            })
+            break
+        if iteration == max_iterations:
+            if iterative_state.get("hard_global_budget_exhausted"):
+                iterative_state["stop_reason"] = "hard_global_API_budget_reached"
+            elif current_iteration_outcomes and all(
+                int(outcome.get("records_found") or 0) == 0
+                for outcome in current_iteration_outcomes.values()
+            ):
+                iterative_state["stop_reason"] = "zero_records_after_retry"
+            elif current_iteration_outcomes and all(
+                int(outcome.get("records_after_directness_filter") or 0) == 0
+                for outcome in current_iteration_outcomes.values()
+            ):
+                iterative_state["stop_reason"] = "no_direct_candidates_after_retry"
+            else:
+                # Reaching the adaptive safety ceiling is not itself a
+                # scientific terminal state.  Preserve the claim-level
+                # uncertainty and require a materially new strategy before
+                # calling the literature route exhausted.
+                iterative_state["no_novel_strategy"] = True
+                iterative_state["stop_reason"] = "no_materially_novel_strategy_after_replanner_execution"
+
+    if not iterative_state["stop_reason"]:
+        iterative_state["stop_reason"] = "completed_single_pass"
+    summary["phases"]["iterative"] = iterative_state
+
+    # Reconcile the final plan with the fetch manifest before audits/reporting.
+    # This keeps executed slots, backend fan-out, and replan variants in one
+    # canonical ledger without treating planning metadata as evidence.
+    evidence_need_plan = reconcile_evidence_need_plan_with_fetch_manifest(
+        args,
+        load_json_file(outputs_dir / "evidence_need_plan.json"),
+    )
+
+    rag_execution_plan = prepare_rag_execution_plan(args, scoped_score_files)
+    summary["phases"]["rag_execution_plan"] = rag_execution_plan
+    timing_rows.extend(rag_timing_rows(rag_execution_plan))
+
+    final_audit_phase = run_final_validation_phase(
+        args,
+        scoped_score_files,
+        reusable_full_audits=reusable_post_fetch_full_audits,
+        rag_execution_plan=rag_execution_plan,
+    )
+    summary["phases"]["final_validation_audit"] = final_audit_phase
+    timing_rows.extend(final_audit_phase.get("timing", []))
+
+    write_pipeline_execution_context(args, outputs_dir)
+    write_pipeline_state(
+        outputs_dir,
+        summary,
+        timing_rows,
+        started,
+        "report_generation_pending",
+    )
+
+    summary["last_valid_report_snapshot"] = snapshot_last_valid_report(outputs_dir)
+    compare_start = time.time()
+    summary["phases"]["compare"] = run_compare_phase(args)
+    compare_seconds = round(time.time() - compare_start, 3)
+    summary["phases"]["compare"]["seconds"] = compare_seconds
+    summary["report_generation_runtime_seconds"] = compare_seconds
+    timing_rows.append({
+        "sample": None,
+        "stage": "compare_scores",
+        "seconds": compare_seconds,
+        "skipped": bool(summary["phases"]["compare"].get("skipped")),
+    })
+    write_pipeline_state(
+        outputs_dir,
+        summary,
+        timing_rows,
+        started,
+        "integrity_verification_pending",
+    )
+    verify_report_requested = (
+        not getattr(args, "skip_compare", False)
+        and (
+            getattr(args, "verify_audit_integrity", False)
+            or getattr(args, "strict_audit_integrity", False)
+        )
+    )
+    if verify_report_requested:
+        summary["phases"]["compare"]["refreshed_after_timing_state"] = True
+        refresh_start = time.time()
+        run_compare_phase(args)
+        refresh_seconds = round(time.time() - refresh_start, 3)
+        summary["phases"]["compare"]["timing_state_refresh_seconds"] = refresh_seconds
+        summary["report_generation_runtime_seconds"] = round(summary.get("report_generation_runtime_seconds", 0.0) + refresh_seconds, 3)
+        timing_rows.append({
+            "sample": None,
+            "stage": "compare_scores_timing_state_refresh",
+            "seconds": refresh_seconds,
+            "skipped": False,
+        })
+
+    verifier_start = time.time()
+    summary["phases"]["audit_integrity_verification"] = run_audit_integrity_phase(args)
+    verifier_seconds = round(time.time() - verifier_start, 3)
+    summary["phases"]["audit_integrity_verification"]["seconds"] = verifier_seconds
+    summary["verifier_runtime_seconds"] = verifier_seconds
+    timing_rows.append({
+        "sample": None,
+        "stage": "audit_integrity_verification",
+        "seconds": verifier_seconds,
+        "skipped": bool(summary["phases"]["audit_integrity_verification"].get("skipped")),
+    })
+
+    if verify_report_requested:
+        write_pipeline_state(
+            outputs_dir,
+            summary,
+            timing_rows,
+            started,
+            "final_report_refresh_pending",
+        )
+
+        summary["phases"]["compare"]["refreshed_after_verifier_timing"] = True
+        verifier_refresh_start = time.time()
+        run_compare_phase(args)
+        verifier_refresh_seconds = round(time.time() - verifier_refresh_start, 3)
+        summary["phases"]["compare"]["verifier_state_refresh_seconds"] = verifier_refresh_seconds
+        summary["report_generation_runtime_seconds"] = round(
+            summary.get("report_generation_runtime_seconds", 0.0) + verifier_refresh_seconds,
+            3,
+        )
+        timing_rows.append({
+            "sample": None,
+            "stage": "compare_scores_verifier_state_refresh",
+            "seconds": verifier_refresh_seconds,
+            "skipped": False,
+        })
+
+        write_pipeline_state(
+            outputs_dir,
+            summary,
+            timing_rows,
+            started,
+            "final_integrity_verification_pending",
+        )
+
+        # Regenerate once more so the user-facing report and strict verifier see
+        # the report-generation time spent refreshing after verifier timing.
+        run_compare_phase(args)
+        refreshed_verifier_start = time.time()
+        refreshed_verification = run_audit_integrity_phase(args)
+        refreshed_verifier_seconds = round(time.time() - refreshed_verifier_start, 3)
+        refreshed_verification["seconds"] = refreshed_verifier_seconds
+        refreshed_verification["report_status_update"] = write_report_verification_status(
+            outputs_dir,
+            validated=bool(refreshed_verification.get("passed")),
+            errors=refreshed_verification.get("errors") or [],
+            strict=bool(getattr(args, "strict_audit_integrity", False)),
+        )
+        # Verify the exact artifacts published by the status update. This
+        # catches stale descriptions or manifest hashes introduced after the
+        # pre-publication verification pass.
+        post_publication_verification = run_audit_integrity_phase(args)
+        refreshed_verification["post_publication_verification"] = post_publication_verification
+        if not post_publication_verification.get("passed"):
+            refreshed_verification["passed"] = False
+            refreshed_verification["errors"] = post_publication_verification.get("errors") or []
+            refreshed_verification["error_count"] = len(refreshed_verification["errors"])
+            refreshed_verification["report_status_update"] = write_report_verification_status(
+                outputs_dir,
+                validated=False,
+                errors=refreshed_verification["errors"],
+                strict=bool(getattr(args, "strict_audit_integrity", False)),
+            )
+            publication = isolate_invalid_report_and_restore_last_valid(
+                outputs_dir,
+                summary.get("last_valid_report_snapshot"),
+                refreshed_verification.get("errors") or [],
+            )
+            refreshed_verification["publication"] = publication
+            preserved_last_valid_client_output = publication.get("publication_state") == "last_valid_preserved"
+            # The primary customer path now contains the prior valid snapshot;
+            # keep this run failed so restoration cannot masquerade as success.
+            refreshed_verification["passed"] = False
+            refreshed_verification["post_publication_verification"] = {
+                "skipped": True,
+                "passed": False,
+                "reason": "invalid draft isolated; last-valid customer artifact preserved",
+            }
+        summary["phases"]["audit_integrity_verification_refreshed_report"] = refreshed_verification
+        timing_rows.append({
+            "sample": None,
+            "stage": "audit_integrity_verification_refreshed_report",
+            "seconds": refreshed_verifier_seconds,
+            "skipped": bool(refreshed_verification.get("skipped")),
+        })
+
+    final_verification = (
+        summary.get("phases", {}).get("audit_integrity_verification_refreshed_report")
+        or summary.get("phases", {}).get("audit_integrity_verification")
+        or {}
+    )
+    integrity_valid = bool(
+        getattr(args, "strict_audit_integrity", False)
+        and not final_verification.get("skipped")
+        and final_verification.get("passed") is True
+    )
+    completion = build_run_completion(
+        outputs_dir,
+        summary["run_id"],
+        time.perf_counter() - started,
+        integrity_valid=integrity_valid,
+        timing_rows=timing_rows,
+    )
+    summary.update({
+        "integrity_valid": completion["integrity_valid"],
+        "audit_complete": completion["audit_complete"],
+        "client_publishable": completion["client_publishable"],
+        "exit_status": completion["exit_status"],
+        "completion": completion,
+    })
+    final_status = (
+        "completed" if completion["exit_status"] == 0 else
+        "verified_incomplete_draft" if completion["exit_status"] == 2 else
+        "failed_integrity_verification" if getattr(args, "strict_audit_integrity", False) else
+        "integrity_unverified"
+    )
+    completed_snapshot, summary_path, timing_path = write_pipeline_state(
+        outputs_dir,
+        summary,
+        timing_rows,
+        started,
+        final_status,
+    )
+    summary.update(completed_snapshot)
+    canonical_finalized_at_utc = utc_now()
+    summary["canonical_run_state"] = (
+        {"publication_state": "last_valid_preserved"}
+        if preserved_last_valid_client_output else
+        compare_scores.apply_canonical_run_state_metadata(
+            outputs_dir,
+            finalized_at_utc=canonical_finalized_at_utc,
+        )
+    )
+    # Read the manifest only after the first canonical stamp.  This prevents
+    # run_completion.json from reporting pre-finalization report hashes.
+    completion = build_run_completion(
+        outputs_dir,
+        summary["run_id"],
+        time.perf_counter() - started,
+        integrity_valid=integrity_valid,
+        timing_rows=timing_rows,
+    )
+    summary.update({
+        "integrity_valid": completion["integrity_valid"],
+        "audit_complete": completion["audit_complete"],
+        "client_publishable": completion["client_publishable"],
+        "exit_status": completion["exit_status"],
+        "completion": completion,
+    })
+    completion["runtime_seconds"] = round(float(summary["elapsed_seconds"]), 3)
+    completion["pipeline_summary"] = str(summary_path)
+    completion["timing_report"] = str(timing_path)
+    summary["completion"] = completion
+    write_pipeline_state(outputs_dir, summary, timing_rows, started, final_status)
+    write_run_completion(outputs_dir, completion)
+    if not preserved_last_valid_client_output:
+        # The final state and completion files were just rewritten.  Stamp
+        # them with the same frozen timestamp so every projection agrees with
+        # the canonical state and the completion hash reflects the manifest.
+        summary["canonical_run_state"] = compare_scores.apply_canonical_run_state_metadata(
+            outputs_dir,
+            finalized_at_utc=canonical_finalized_at_utc,
+        )
+    return summary
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        description=(
+            "Audit score reports first, plan evidence needs, run targeted paper fetches "
+            "only for unresolved policy-approved gaps, then validate the ranking."
+        )
+    )
+    parser.add_argument("--reports-dir", default=str(REPORTS_DIR), help="Directory containing *_score.json files. Default: reports/.")
+    parser.add_argument("--outputs-dir", default=str(OUTPUTS_DIR), help="Directory for audit/ranking outputs. Default: outputs/.")
+    parser.add_argument(
+        "--mode",
+        choices=PIPELINE_MODES,
+        default="research",
+        help=(
+            "Validation mode. validate reuses cached backend audits and writes maturity-gated reports without fetch/LLM; "
+            "research runs targeted claim-specific fetch/audit; evidence-improve uses conservative bounded targeted review; "
+            "deep-research raises targeted query budget and permits optional LLM/RAG flags."
+        ),
+    )
+
+    parser.add_argument("--skip-fetch", action="store_true", help="Do not run broad or targeted online fetches; use existing local/archive evidence.")
+    parser.add_argument("--skip-audit", action="store_true", help="Do not regenerate per-phage audit files.")
+    parser.add_argument("--skip-compare", action="store_true", help="Do not regenerate ranking comparison outputs.")
+    parser.add_argument(
+        "--run-profile",
+        choices=["ranking-reliability", "full-phage-literature-profile"],
+        default="ranking-reliability",
+        help="Audit profile. ranking-reliability is ranking-first and bounded; full-phage-literature-profile opts into broader per-phage literature profiling.",
+    )
+    parser.add_argument("--precision-profile", choices=["standard", "literature-90"], default="standard", help="Precision behavior. literature-90 actively attempts 0.90 literature confirmation for targetable report claims.")
+    parser.add_argument("--attempt-literature-90-for-targetable-claims", action="store_true", help="Attempt 0.90 literature confirmation for literature-targetable claims that matter to the report.")
+    parser.add_argument("--speed-profile", choices=["fast", "standard", "deep", "full-clean"], default="standard", help="Runtime profile preset. Default: standard.")
+    parser.add_argument("--speed-debug-profile", action="store_true", help="Fail strict integrity verification if runtime profiling leaves more than 5%% or 10 seconds unaccounted.")
+    parser.add_argument("--report-audience", choices=["client", "developer"], default="client", help="Report audience metadata. Default: client.")
+    parser.add_argument("--cached-report-only", action="store_true", help="Reuse existing audit artifacts and only render/verify the ranking report.")
+    parser.add_argument("--fetch-missing-ranking-critical", action="store_true", help="Fetch only missing evidence that can affect ranking-critical claims or pairwise relations.")
+    parser.add_argument("--full-clean-rebuild", action="store_true", help="Force an expensive clean rebuild: refresh fetches/caches/audits and rerun the local judge.")
+    parser.add_argument("--force-literature-fetch", action="store_true", help="Force a fresh targeted literature-fetch pass for policy-fetchable ranking gaps.")
+    parser.add_argument("--include-optional-separator-evidence", action="store_true", help="Opt in to fetching optional host/therapeutic separator gaps in ranking-reliability mode.")
+    parser.add_argument("--use-existing-cache", action="store_true", help="Prefer existing local caches where valid. This is the default unless full clean rebuild is requested.")
+    parser.add_argument("--no-embedding-cache-reuse", action="store_true", help="Recompute every scheduled embedding for a cold validation while preserving unrelated keyed cache entries.")
+    parser.add_argument("--no-global-cache-refresh", action="store_true", help="Do not refresh broad literature or embedding caches; only use targeted ranking-critical work.")
+    parser.add_argument("--ranking-first", action="store_true", help="Explicitly run the ranking-first score/provenance -> evidence-gap -> pairwise-validation workflow.")
+    parser.add_argument("--fetch-ranking-critical-only", action="store_true", help="Fetch only evidence that can affect ranking reliability.")
+    parser.add_argument("--skip-non-ranking-critical-claims", action="store_true", help="Do not spend fetch/improvement budget on claims that cannot change inclusion, exclusion, score reliability, hard safety tier, pairwise order, or soft-tie status.")
+    parser.add_argument("--verify-audit-integrity", action="store_true", help="Record that anti-fake audit integrity verification is expected after report generation.")
+    parser.add_argument("--strict-audit-integrity", action="store_true", help="Record that audit integrity verification should fail closed in strict mode.")
+    parser.add_argument("--report-detail", choices=["summary", "standard", "full"], default="standard", help="Ranking Markdown detail level. Default: standard.")
+    parser.add_argument("--force-audit", action="store_true", help="Rerun audits even when the run manifest says existing outputs are unchanged.")
+    parser.add_argument("--force-fetch", action="store_true", help="Ignore outputs/fetch_attempt_manifest.json retry windows and rerun targeted searches.")
+    parser.add_argument("--force-research", action="store_true", help="Alias for forcing bounded evidence-improvement attempts despite recent claim/query cache entries.")
+    parser.add_argument("--fetch-first", action="store_true", help="Run the legacy broad all-report paper fetch before score-first preflight.")
+    parser.add_argument("--iterative", action="store_true", help="Repeat all-report targeted fetch and affected-sample re-audit until convergence or max iterations.")
+    parser.add_argument("--enable-iterative-fetch", action="store_true", help="Enable bounded iterative targeted fetching; also enabled by effective literature-90 precision.")
+    parser.add_argument("--disable-iterative-fetch", action="store_true", help="Explicitly disable iterative fetching even in effective literature-90 mode; the reason is recorded for strict verification.")
+    parser.add_argument("--max-targeted-iterations", type=int, default=2, help="Maximum all-report targeted fetch/re-audit iterations when --iterative is enabled. Default: 2.")
+    parser.add_argument("--max-fetch-iterations-per-claim", type=int, default=None, help="Precision-mode cap for targeted fetch iterations per claim. Default: 2 when supplied by literature-90 runs.")
+    parser.add_argument("--max-queries-per-iteration", type=int, default=6, help="Maximum targeted backend queries per iteration. Default: 6.")
+    parser.add_argument("--max-records-per-iteration", type=int, default=None, help="Precision-mode cap for records reviewed per iteration.")
+    parser.add_argument("--max-fulltexts-per-claim", type=int, default=None, help="Precision-mode cap for full texts reviewed per claim.")
+    parser.add_argument("--max-live-llm-per-claim", type=int, default=None, help="Precision-mode cap for live LLM finalist judgments per claim.")
+    parser.add_argument("--max-evidence-runtime-seconds", type=int, default=1800, help="Generous whole-run evidence runtime budget. Default: 1800.")
+    parser.add_argument("--max-backend-requests-total", type=int, default=600, help="Generous whole-run backend-request budget. Default: 600.")
+    parser.add_argument("--max-iterations-per-leaf", type=int, default=None, help="Opt in to an adaptive evidence-iteration cap per required score leaf.")
+    parser.add_argument("--max-fulltexts-per-leaf", type=int, default=None, help="Opt in to a full-text escalation cap per required score leaf.")
+    parser.add_argument("--max-llm-replans-per-leaf", type=int, default=None, help="Opt in to an LLM replan cap per required score leaf.")
+    parser.add_argument(
+        "--min-genomic-safety-score",
+        type=float,
+        default=DEFAULT_MIN_GENOMIC_SAFETY_SCORE,
+        help=(
+            "Only audit/fetch/validate phages with genomic_safety_score at or above this threshold. "
+            f"Default: {DEFAULT_MIN_GENOMIC_SAFETY_SCORE}."
+        ),
+    )
+
+    parser.add_argument("--fetch-workers", type=int, default=3, help="Concurrent workers for the fetch phase only.")
+    parser.add_argument("--targeted-fetch-workers", type=int, default=1, help="Concurrent workers for score-first targeted fetches. Default: 1, which keeps NCBI requests within the public rate limit.")
+    parser.add_argument("--audit-workers", type=int, default=4, help="Concurrent deterministic audit workers. LLM judge work remains serialized. Default: 4.")
+    parser.add_argument("--fetch-retry-after-days", type=int, default=DEFAULT_FETCH_RETRY_AFTER_DAYS, help=f"Days to wait before retrying a no-useful-record targeted fetch. Default: {DEFAULT_FETCH_RETRY_AFTER_DAYS}.")
+    parser.add_argument("--max-results", "--max-results-per-query", dest="max_results", type=int, default=8, help="Maximum Europe PMC/PubMed results to inspect per query during fetch. Default: 8.")
+    parser.add_argument("--top-missing", type=int, default=5, help="Maximum PDF-required records to put in each actionable top CSV. Default: 5.")
+    parser.add_argument("--no-reset-fetch", action="store_true", help="Do not reset per-sample batch fetch folders.")
+    parser.add_argument("--max-queries-per-claim", type=int, default=2, help="Maximum targeted query-plan searches to run per unresolved claim. Default: 2.")
+    parser.add_argument("--max-queries-per-pair", type=int, default=2, help="Maximum ranking-critical separator searches to run per pair. Default: 2.")
+    parser.add_argument("--max-queries-per-candidate", type=int, default=None, help="Alias for claim-level query budget in ranking-first candidate audits.")
+    parser.add_argument("--max-backend-queries-per-claim", type=int, default=None, help="Preferred cap for backend PubMed/Europe PMC query fan-out per claim.")
+    parser.add_argument("--max-backend-queries-per-candidate", type=int, default=None, help="Alias for claim-level backend query fan-out cap.")
+    parser.add_argument("--max-backend-queries-total", type=int, default=None, help="Whole-run backend query fan-out cap for targeted evidence planning.")
+    parser.add_argument("--max-sources-per-claim", type=int, default=5, help="Maximum sources to review per claim during bounded evidence improvement. Default: 5.")
+    parser.add_argument("--max-records-per-claim", type=int, default=None, help="Alias/preferred name for maximum records to review per claim. Default: 5.")
+    parser.add_argument("--max-records-per-pair", type=int, default=5, help="Maximum ranking-critical records to inspect per pair. Default: 5.")
+    parser.add_argument("--max-records-per-candidate", type=int, default=None, help="Alias for claim-level record budget in ranking-first candidate audits.")
+    parser.add_argument("--max-llm-calls-per-claim", type=int, default=1, help="Maximum optional LLM calls per claim during evidence improvement. Default: 1.")
+    parser.add_argument("--max-llm-judgments-per-claim", type=int, default=None, help="Alias/preferred name for maximum optional LLM judgments per claim. Default: 1.")
+    parser.add_argument("--max-llm-judgments-per-pair", type=int, default=1, help="Maximum optional LLM judgments per pair. Default: 1.")
+    parser.add_argument("--max-live-llm-calls-total", type=int, default=None, help="Total live LLM call ceiling for the whole run. Cached judge hits do not count.")
+    parser.add_argument("--max-seconds-per-claim", type=int, default=30, help="Wall-time budget per claim during bounded evidence improvement. Default: 30.")
+    parser.add_argument("--max-seconds-per-pair", type=int, default=30, help="Wall-time budget per pair in ranking-first mode. Default: 30.")
+    parser.add_argument("--max-seconds-per-candidate", type=int, default=None, help="Alias for claim-level runtime budget in ranking-first candidate audits.")
+    parser.add_argument("--max-total-improvement-seconds", type=int, default=180, help="Total bounded evidence-improvement wall-time budget. Default: 180.")
+    parser.add_argument("--max-total-runtime-seconds", type=int, default=None, help="Preferred alias for total bounded runtime budget. Default: 180 via --max-total-improvement-seconds.")
+    parser.add_argument("--min-expected-confidence-gain", type=float, default=0.05, help="Skip evidence routes whose expected ranking-confidence gain is below this threshold. Default: 0.05.")
+    parser.add_argument("--max-llm-timeouts-per-run", type=int, default=2, help="Stop optional LLM judging after this many timeouts. Default: 2.")
+    parser.add_argument("--max-llm-timeouts", type=int, default=None, help="Alias for --max-llm-timeouts-per-run.")
+    parser.add_argument("--disable-live-llm-after-timeout-rate", type=float, default=0.5, help="Disable further live LLM calls when timeout rate exceeds this value. Default: 0.5.")
+    parser.add_argument("--literature-target-confidence", type=float, default=None, help="Literature confirmation target confidence. Alias for the customer-grade target; default: 0.90.")
+    parser.add_argument("--max-literature-escalation-queries-per-claim", type=int, default=None, help="Tighten the per-claim literature escalation query cap.")
+    parser.add_argument("--max-literature-escalation-records-per-claim", type=int, default=None, help="Tighten the per-claim literature escalation record cap.")
+    parser.add_argument("--max-fulltext-per-claim", type=int, default=None, help="Maximum finalist full-text checks to record for a claim-level literature escalation.")
+    parser.add_argument("--max-llm-finalists-per-claim", type=int, default=None, help="Maximum finalist records per claim eligible for optional LLM judgment.")
+    parser.add_argument("--pairwise-scheduling", choices=["adjacent-first", "ranking-critical"], default="ranking-critical", help="Pairwise audit scheduling mode. Default: ranking-critical.")
+    parser.add_argument("--max-pairs-to-audit", type=int, default=None, help="Maximum pairwise relations to audit before marking the rest budget-limited.")
+    parser.add_argument("--deterministic-prefilter", action="store_true", default=True, help="Run deterministic duplicate/identity/domain prefilter before expensive judging. Default: enabled.")
+    parser.add_argument("--judge-finalists-only", action="store_true", default=True, help="Only send direct-looking finalists, contradictions, separators, or manual-review triggers to the optional judge. Default: enabled.")
+    parser.add_argument("--allow-non-finalist-llm-debug-judging", action="store_true", help="Developer-only escape hatch: permit strict verification of explicit non-finalist/rejected evidence LLM debug judging.")
+    parser.add_argument("--customer-grade-target-confidence", type=float, default=0.90, help="Customer-grade target confidence. Default: 0.90.")
+    parser.add_argument("--research-grade-min-confidence", type=float, default=0.75, help="Minimum research-grade provisional confidence. Default: 0.75.")
+    parser.add_argument("--max-reasonable-confidence-without-direct-evidence", type=float, default=0.70, help="Confidence cap when only indirect/context evidence is available. Default: 0.70.")
+    parser.add_argument("--amrfinder-executable", default=os.environ.get("AMRFINDER_EXECUTABLE"), help="Native AMRFinderPlus executable for the independent AMR/virulence screen. Defaults to AMRFINDER_EXECUTABLE.")
+    parser.add_argument("--amrfinder-database", default=os.environ.get("AMRFINDER_DATABASE"), help="Optional compatible AMRFinderPlus database directory. Defaults to AMRFINDER_DATABASE.")
+    parser.add_argument("--independent-screen-timeout", type=int, default=300, help="Seconds allowed for one independent sequence-screen execution. Default: 300.")
+
+    parser.add_argument("--embed-model", default=evidence_audit.EMBED_MODEL, help=f"Ollama embedding model for --use-rag. Default: {evidence_audit.EMBED_MODEL}.")
+    parser.add_argument("--embedding-model-revision", default=evidence_audit.EMBED_MODEL_REVISION, help="Embedding model revision/cache namespace (required with --use-rag). Change it when the local model weights change.")
+    parser.add_argument("--embedding-batch-size", type=int, default=evidence_audit.EMBEDDING_BATCH_SIZE, help=f"Maximum texts per Ollama embedding request. Default: {evidence_audit.EMBEDDING_BATCH_SIZE}.")
+    parser.add_argument("--top-k", type=int, default=evidence_audit.TOP_K, help=f"Number of retrieved chunks for RAG therapeutic review. Default: {evidence_audit.TOP_K}.")
+    parser.add_argument("--rebuild-cache", action="store_true", help="Rebuild cached evidence chunks/embeddings during audit.")
+    parser.add_argument("--incremental-cache", action="store_true", default=True, help="Prefer unchanged evidence chunk/cache reuse when safe. Default: enabled.")
+    parser.add_argument("--force-full-cache-rebuild", action="store_true", help="Force a full chunk/embedding cache rebuild.")
+    parser.add_argument("--ignore-manual-papers", action="store_true", help="Audit only papers_auto evidence; exclude manual PDFs/text files under papers/.")
+    parser.add_argument("--use-rag", action="store_true", help="Enable Ollama embedding/RAG during sequential audits.")
+    parser.add_argument("--use-llm-judge", action="store_true", help="Enable optional local Ollama paper-vs-JSON judge.")
+    parser.add_argument("--llm-rejudge-ranking-finalists", action="store_true", help="Use the optional LLM judge only on ranking-critical finalist evidence, contradictions, possible direct separators, and ambiguous domain cases.")
+    parser.add_argument("--llm-judge-model", default=evidence_audit.LLM_JUDGE_MODEL, help=f"Local Ollama model for --use-llm-judge. Default: {evidence_audit.LLM_JUDGE_MODEL}.")
+    parser.add_argument("--llm-timeout", type=float, default=evidence_audit.LLM_JUDGE_TIMEOUT_SECONDS, help=f"Seconds before an optional LLM judge call times out. Default: {evidence_audit.LLM_JUDGE_TIMEOUT_SECONDS}.")
+    parser.add_argument("--llm-judge-max-candidates", type=int, default=evidence_audit.LLM_JUDGE_MAX_CANDIDATES, help=f"Maximum evidence items per claim to send to the optional LLM judge. Default: {evidence_audit.LLM_JUDGE_MAX_CANDIDATES}.")
+    parser.add_argument("--llm-judge-max-candidates-safety", type=int, default=None, help="Maximum LLM candidates for safety claims. Default: 0.")
+    parser.add_argument("--llm-judge-max-candidates-pipeline", type=int, default=None, help="Maximum LLM candidates for raw pipeline claims. Default: 0.")
+    parser.add_argument("--llm-judge-max-candidates-host", type=int, default=None, help="Maximum LLM candidates for host-evidence claims. Default: 2.")
+    parser.add_argument("--llm-judge-max-candidates-therapy", type=int, default=None, help="Maximum LLM candidates for therapeutic-readiness claims. Default: 3.")
+    parser.add_argument("--llm-judge-max-candidates-ranking", type=int, default=None, help="Maximum LLM candidates for ranking tie-break claims. Default: 2.")
+    parser.add_argument("--llm-judge-max-candidates-contradiction", type=int, default=None, help="Maximum LLM candidates for contradiction candidates. Default: 3.")
+    parser.add_argument("--enable-llm-borderline-triage", action="store_true", help="Enable budgeted LLM routing of borderline directness candidates; enabled automatically when a local LLM judge is requested.")
+    parser.add_argument("--disable-llm-borderline-triage", action="store_true", help="Explicitly disable borderline LLM triage and preserve deterministic routing.")
+    parser.add_argument("--max-llm-triage-calls-per-claim", type=int, default=1, help="Maximum borderline LLM triage calls per claim. Default: 1.")
+    parser.add_argument("--max-llm-triage-calls-total", type=int, default=6, help="Maximum borderline LLM triage calls for the whole run. Default: 6.")
+    parser.add_argument("--max-llm-query-replans-per-claim", type=int, default=1, help="Maximum poor-recall LLM query replans per claim. Default: 1.")
+    parser.add_argument("--max-llm-query-replans-total", type=int, default=12, help="Maximum poor-recall LLM query replans for the whole run. Default: 12, reserved for unresolved score-critical leaves before optional claims.")
+    parser.add_argument("--refresh-llm-judge-cache", action="store_true", help="Refresh exact-match LLM judge cache entries.")
+    parser.add_argument("--no-llm-judge-cache", action="store_true", help="Disable exact-match LLM judge cache.")
+    parser.add_argument("--refresh-literature-cache", action="store_true", help="Refresh cached PubMed/Europe PMC query results.")
+    parser.add_argument("--no-literature-cache", action="store_true", help="Disable PubMed/Europe PMC search-result cache.")
+    parser.add_argument(
+        "--use-qwen8-judge",
+        action="store_true",
+        help=f"Enable the optional audit judge with local Ollama model {QWEN8_JUDGE_MODEL}.",
+    )
+    parser.add_argument("--verify-metadata-online", action="store_true", help="Reserved flag; current audit uses deterministic local metadata checks only.")
+    parser.add_argument(
+        "--continue-on-audit-error",
+        action="store_true",
+        help="Continue auditing remaining phages if one audit fails.",
+    )
+
+    return parser
+
+
+def apply_pipeline_mode(args):
+    mode = getattr(args, "mode", "research")
+    args.embedding_batch_size = max(
+        1, int(getattr(args, "embedding_batch_size", evidence_audit.EMBEDDING_BATCH_SIZE) or 1),
+    )
+    args.full_clean_rebuild_requested = bool(
+        getattr(args, "full_clean_rebuild", False)
+        or getattr(args, "speed_profile", "standard") == "full-clean"
+    )
+    if not hasattr(args, "precision_profile"):
+        args.precision_profile = "standard"
+    args.requested_precision_profile = getattr(args, "precision_profile", "standard")
+    precision_requested = precision_literature_mode_enabled(args)
+    args.attempt_literature_90_for_targetable_claims = precision_requested
+    if precision_requested:
+        args.fetch_missing_ranking_critical = True
+        args.include_optional_separator_evidence = True
+    if getattr(args, "force_literature_fetch", False):
+        args.fetch_missing_ranking_critical = True
+        args.force_fetch = True
+        args.include_optional_separator_evidence = True
+        args.attempt_literature_90_for_targetable_claims = True
+    if getattr(args, "include_optional_separator_evidence", False):
+        args.attempt_literature_90_for_targetable_claims = True
+    configure_effective_literature_iteration(args)
+    args.fetch_missing_ranking_critical_requested = bool(getattr(args, "fetch_missing_ranking_critical", False))
+    args.cached_report_only_requested = bool(getattr(args, "cached_report_only", False))
+    args.llm_rejudge_ranking_finalists_requested = bool(getattr(args, "llm_rejudge_ranking_finalists", False))
+    if getattr(args, "cached_report_only", False) and (
+        getattr(args, "fetch_missing_ranking_critical", False)
+        or getattr(args, "full_clean_rebuild", False)
+        or getattr(args, "speed_profile", "standard") == "full-clean"
+    ):
+        raise ValueError("--cached-report-only cannot be combined with fresh fetch or full-clean modes")
+    # A precision profile intentionally enables ranking-critical fetching. It
+    # is therefore valid for that derived flag to coexist with full-clean;
+    # full-clean remains the authoritative execution mode and forces the
+    # broader rebuild/refresh settings below.
+    if getattr(args, "max_total_runtime_seconds", None) is not None:
+        args.max_total_improvement_seconds = int(getattr(args, "max_total_runtime_seconds") or 180)
+    # Explicit evidence-controller aliases intentionally *raise* the legacy
+    # conservative caps.  They are not tightening aliases, unlike the older
+    # max-literature-escalation flags below.
+    if getattr(args, "max_evidence_runtime_seconds", None) is not None:
+        args.max_total_improvement_seconds = int(args.max_evidence_runtime_seconds)
+    if getattr(args, "max_backend_requests_total", None) is not None:
+        args.max_backend_queries_total = int(args.max_backend_requests_total)
+    if getattr(args, "max_iterations_per_leaf", None) is not None:
+        args.max_targeted_iterations = max(1, int(args.max_iterations_per_leaf))
+        args.max_fetch_iterations_per_claim = max(1, int(args.max_iterations_per_leaf))
+        args.adaptive_max_targeted_iterations = max(1, int(args.max_iterations_per_leaf))
+        args.adaptive_extension_enabled = True
+        args.iterative = True
+        args.enable_iterative_fetch = True
+    if getattr(args, "max_fulltexts_per_leaf", None) is not None:
+        args.max_fulltexts_per_claim = max(1, int(args.max_fulltexts_per_leaf))
+        args.max_fulltext_per_claim = max(1, int(args.max_fulltexts_per_leaf))
+        args.adaptive_max_fulltexts_per_claim = max(1, int(args.max_fulltexts_per_leaf))
+    if getattr(args, "max_llm_replans_per_leaf", None) is not None:
+        args.max_live_llm_per_claim = max(0, int(args.max_llm_replans_per_leaf))
+        args.max_llm_calls_per_claim = max(0, int(args.max_llm_replans_per_leaf))
+    if getattr(args, "literature_target_confidence", None) is not None:
+        args.customer_grade_target_confidence = float(getattr(args, "literature_target_confidence"))
+    else:
+        args.literature_target_confidence = float(getattr(args, "customer_grade_target_confidence", 0.90) or 0.90)
+    if getattr(args, "max_literature_escalation_queries_per_claim", None) is not None:
+        cap = int(getattr(args, "max_literature_escalation_queries_per_claim") or 0)
+        args.max_backend_queries_per_claim = min(
+            int(getattr(args, "max_backend_queries_per_claim", cap) or cap),
+            cap,
+        )
+        args.max_queries_per_claim = min(
+            int(getattr(args, "max_queries_per_claim", 2) or 2),
+            cap,
+        )
+    if getattr(args, "max_literature_escalation_records_per_claim", None) is not None:
+        cap = int(getattr(args, "max_literature_escalation_records_per_claim") or 0)
+        args.max_records_per_claim = min(
+            int(getattr(args, "max_records_per_claim", cap) or cap),
+            cap,
+        )
+    if getattr(args, "max_queries_per_iteration", None) is not None:
+        cap = int(getattr(args, "max_queries_per_iteration") or 0)
+        args.max_queries_per_claim = cap
+        args.max_backend_queries_per_claim = cap * 2
+        args.query_budget_definition = "max_queries_per_iteration is total logical query pairs per claim per iteration; each pair permits up to two backend calls"
+    if getattr(args, "max_records_per_iteration", None) is not None:
+        cap = int(getattr(args, "max_records_per_iteration") or 0)
+        args.max_records_per_claim = min(
+            int(getattr(args, "max_records_per_claim", cap) or cap),
+            cap,
+        )
+        args.max_sources_per_claim = min(
+            int(getattr(args, "max_sources_per_claim", cap) or cap),
+            cap,
+        )
+    if getattr(args, "max_fulltexts_per_claim", None) is not None:
+        cap = int(getattr(args, "max_fulltexts_per_claim") or 0)
+        args.max_fulltext_per_claim = min(
+            int(getattr(args, "max_fulltext_per_claim", cap) or cap),
+            cap,
+        )
+    if getattr(args, "max_live_llm_per_claim", None) is not None:
+        cap = int(getattr(args, "max_live_llm_per_claim") or 0)
+        args.max_llm_judgments_per_claim = min(
+            int(getattr(args, "max_llm_judgments_per_claim", cap) or cap),
+            cap,
+        )
+        args.max_llm_calls_per_claim = min(
+            int(getattr(args, "max_llm_calls_per_claim", cap) or cap),
+            cap,
+        )
+    if getattr(args, "max_llm_finalists_per_claim", None) is not None:
+        cap = int(getattr(args, "max_llm_finalists_per_claim") or 0)
+        args.max_llm_judgments_per_claim = min(
+            int(getattr(args, "max_llm_judgments_per_claim", cap) or cap),
+            cap,
+        )
+        args.max_llm_calls_per_claim = min(
+            int(getattr(args, "max_llm_calls_per_claim", cap) or cap),
+            cap,
+        )
+    if getattr(args, "max_queries_per_candidate", None) is not None:
+        args.max_queries_per_claim = int(getattr(args, "max_queries_per_candidate"))
+    if getattr(args, "max_backend_queries_per_candidate", None) is not None:
+        args.max_backend_queries_per_claim = int(getattr(args, "max_backend_queries_per_candidate"))
+    if getattr(args, "max_backend_queries_per_claim", None) is not None:
+        args.max_queries_per_claim = min(
+            int(getattr(args, "max_queries_per_claim", 2) or 2),
+            int(getattr(args, "max_backend_queries_per_claim") or 0),
+        )
+    if getattr(args, "max_records_per_candidate", None) is not None:
+        args.max_records_per_claim = int(getattr(args, "max_records_per_candidate"))
+    if getattr(args, "max_seconds_per_candidate", None) is not None:
+        args.max_seconds_per_claim = int(getattr(args, "max_seconds_per_candidate"))
+    if getattr(args, "max_llm_timeouts", None) is not None:
+        args.max_llm_timeouts_per_run = int(getattr(args, "max_llm_timeouts"))
+    if getattr(args, "cached_report_only", False):
+        mode = "validate"
+        args.mode = "validate"
+    elif getattr(args, "full_clean_rebuild", False) or getattr(args, "speed_profile", "standard") == "full-clean":
+        mode = "deep-research"
+        args.mode = "deep-research"
+        args.full_clean_rebuild = True
+        args.force_audit = True
+        args.force_fetch = True
+        args.rebuild_cache = True
+        args.force_full_cache_rebuild = True
+        args.refresh_literature_cache = True
+        args.refresh_llm_judge_cache = True
+        if not getattr(args, "use_llm_judge", False) and not getattr(args, "use_qwen8_judge", False):
+            args.use_qwen8_judge = True
+    elif getattr(args, "fetch_missing_ranking_critical", False):
+        mode = "research"
+        args.mode = "research"
+        args.skip_fetch = False
+        args.fetch_first = False
+        args.fetch_ranking_critical_only = True
+        args.skip_non_ranking_critical_claims = True
+    if getattr(args, "llm_rejudge_ranking_finalists", False):
+        args.use_llm_judge = True
+        args.judge_finalists_only = True
+        args.fetch_ranking_critical_only = True
+        args.skip_non_ranking_critical_claims = True
+    elif getattr(args, "speed_profile", "standard") == "fast":
+        args.max_results = min(int(getattr(args, "max_results", 8) or 8), 4)
+        args.max_queries_per_claim = min(int(getattr(args, "max_queries_per_claim", 2) or 2), 1)
+        args.max_queries_per_pair = min(int(getattr(args, "max_queries_per_pair", 2) or 2), 1)
+        args.max_sources_per_claim = min(int(getattr(args, "max_sources_per_claim", 5) or 5), 3)
+        args.max_records_per_pair = min(int(getattr(args, "max_records_per_pair", 5) or 5), 3)
+        args.max_llm_calls_per_claim = 0
+        args.max_llm_judgments_per_claim = 0
+        args.max_llm_judgments_per_pair = 0
+    elif getattr(args, "speed_profile", "standard") == "deep":
+        mode = "deep-research"
+        args.mode = "deep-research"
+    if getattr(args, "no_global_cache_refresh", False):
+        args.refresh_literature_cache = False
+        args.refresh_llm_judge_cache = False
+        if not getattr(args, "full_clean_rebuild", False):
+            args.force_full_cache_rebuild = False
+    if getattr(args, "max_records_per_claim", None) is not None:
+        args.max_sources_per_claim = int(getattr(args, "max_records_per_claim"))
+    else:
+        args.max_records_per_claim = int(getattr(args, "max_sources_per_claim", 5) or 5)
+    if getattr(args, "max_llm_judgments_per_claim", None) is not None:
+        args.max_llm_calls_per_claim = int(getattr(args, "max_llm_judgments_per_claim"))
+    else:
+        args.max_llm_judgments_per_claim = int(getattr(args, "max_llm_calls_per_claim", 1) or 1)
+    if getattr(args, "force_research", False):
+        args.force_fetch = True
+    if mode == "validate":
+        args.skip_fetch = True
+        args.skip_audit = True
+        args.fetch_first = False
+        args.iterative = False
+        args.enable_iterative_fetch = False
+        args.iterative_fetch_disabled_reason = "cached_report_only_mode"
+        args.use_rag = False
+        args.use_llm_judge = False
+        args.use_qwen8_judge = False
+    elif mode == "evidence-improve":
+        args.fetch_first = False
+        args.iterative = False
+        args.max_queries_per_claim = min(int(getattr(args, "max_queries_per_claim", 2) or 2), 2)
+        args.max_sources_per_claim = min(int(getattr(args, "max_sources_per_claim", 5) or 5), 5)
+        args.max_records_per_claim = args.max_sources_per_claim
+        args.max_llm_calls_per_claim = min(int(getattr(args, "max_llm_calls_per_claim", 1) or 1), 1)
+        args.max_llm_judgments_per_claim = args.max_llm_calls_per_claim
+        args.max_seconds_per_claim = min(int(getattr(args, "max_seconds_per_claim", 30) or 30), 30)
+        args.max_total_improvement_seconds = min(int(getattr(args, "max_total_improvement_seconds", 180) or 180), 180)
+    elif mode == "deep-research":
+        args.max_results = max(int(getattr(args, "max_results", 8) or 8), 20)
+        args.max_queries_per_claim = max(int(getattr(args, "max_queries_per_claim", 5) or 5), 10)
+    if getattr(args, "enable_iterative_fetch", False):
+        args.iterative = True
+        if getattr(args, "max_fetch_iterations_per_claim", None) is not None:
+            args.max_targeted_iterations = min(
+                int(getattr(args, "max_targeted_iterations", 2) or 2),
+                max(1, int(getattr(args, "max_fetch_iterations_per_claim") or 1)),
+            )
+    if getattr(args, "max_backend_queries_total", None) is not None:
+        args.max_targeted_backend_queries_total = int(getattr(args, "max_backend_queries_total") or 0)
+    if getattr(args, "run_profile", "ranking-reliability") == "full-phage-literature-profile":
+        # Breadth changes for the full profile, but required score leaves still
+        # have first scheduling priority and therefore share the same runtime
+        # profile contract as ranking-reliability runs.
+        args.ranking_first = True
+        args.fetch_ranking_critical_only = False
+        args.skip_non_ranking_critical_claims = False
+        args.include_optional_separator_evidence = True
+    elif getattr(args, "run_profile", "ranking-reliability") == "ranking-reliability":
+        args.ranking_first = True
+        args.fetch_ranking_critical_only = True
+        args.skip_non_ranking_critical_claims = True
+        args.fetch_first = False
+        args.max_queries_per_claim = min(
+            int(getattr(args, "max_queries_per_claim", 2) or 2),
+            int(getattr(args, "max_queries_per_pair", 2) or 2),
+        )
+        args.max_sources_per_claim = min(
+            int(getattr(args, "max_sources_per_claim", 5) or 5),
+            int(getattr(args, "max_records_per_pair", 5) or 5),
+        )
+        args.max_records_per_claim = args.max_sources_per_claim
+        llm_claim_budget = getattr(args, "max_llm_calls_per_claim", 1)
+        llm_pair_budget = getattr(args, "max_llm_judgments_per_pair", 1)
+        args.max_llm_calls_per_claim = min(
+            int(1 if llm_claim_budget is None else llm_claim_budget),
+            int(1 if llm_pair_budget is None else llm_pair_budget),
+        )
+        args.max_llm_judgments_per_claim = args.max_llm_calls_per_claim
+        args.max_seconds_per_claim = min(
+            int(getattr(args, "max_seconds_per_claim", 30) or 30),
+            int(getattr(args, "max_seconds_per_pair", 30) or 30),
+        )
+        args.deterministic_prefilter = True
+        args.judge_finalists_only = True
+
+    triage_requested = bool(
+        getattr(args, "enable_llm_borderline_triage", False)
+        or getattr(args, "use_llm_judge", False)
+        or getattr(args, "use_qwen8_judge", False)
+    )
+    args.llm_triage_enabled = bool(
+        triage_requested
+        and not getattr(args, "disable_llm_borderline_triage", False)
+        and mode != "validate"
+    )
+    args.llm_triage_disabled_reason = (
+        None if args.llm_triage_enabled else
+        "explicitly_disabled_by_cli" if getattr(args, "disable_llm_borderline_triage", False) else
+        "cached_report_only_mode" if mode == "validate" else
+        "local_llm_not_requested"
+    )
+    args.max_llm_triage_calls_per_claim = max(0, int(getattr(args, "max_llm_triage_calls_per_claim", 1) or 0))
+    args.max_llm_triage_calls_total = max(0, int(getattr(args, "max_llm_triage_calls_total", 6) or 0))
+    args.llm_query_replanner_enabled = bool(args.llm_triage_enabled and mode != "validate")
+    args.max_llm_query_replans_per_claim = max(0, int(getattr(args, "max_llm_query_replans_per_claim", 1) or 0))
+    args.max_llm_query_replans_total = max(0, int(getattr(args, "max_llm_query_replans_total", 12) or 0))
+    args.execution_policy = build_execution_policy(args)
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    started = time.perf_counter()
+    try:
+        summary = run_pipeline(args)
+        return int(summary.get("exit_status", 1))
+    except Exception as exc:
+        outputs_dir = Path(args.outputs_dir)
+        completion = {
+            "schema_version": "2026-07-17.pipeline-completion-v1",
+            "run_id": getattr(args, "current_run_id", None) or "run-uninitialized",
+            "integrity_valid": False,
+            "audit_complete": False,
+            "client_publishable": False,
+            "required_score_leaves": {"terminal": 0, "total": 0},
+            "blocked_leaves": [{"leaf_claim_id": "pipeline", "reason": str(exc)}],
+            "llm_calls": {"replanner": 0, "triage": 0, "judge": 0},
+            "runtime_seconds": round(time.perf_counter() - started, 3),
+            "report": str(outputs_dir / "ranking_validation_report.json"),
+            "exit_status": 1,
+        }
+        write_run_completion(outputs_dir, completion)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,4 +1,30 @@
+# Python/runtime environments
+.venv/
+venv/
 __pycache__/
-*.pyc
-tests/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.cache/
+
+# macOS/editor noise
 .DS_Store
+*.swp
+*.tmp
+
+# Pipeline-generated reports, caches, downloads, and benchmarks
+outputs/
+outputs_*/
+audit_integrity_artifacts/
+cache/
+papers_cache/
+papers_auto/
+*.log
+
+# Tests and their fixtures are source code and must remain trackable.
+!tests/
+!tests/**
+tests/.DS_Store
+tests/**/__pycache__/
+tests/**/*.py[cod]

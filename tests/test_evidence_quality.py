@@ -67,6 +67,56 @@ class EvidenceQualityTests(unittest.TestCase):
 
         self.assertEqual(payload["requests"], [])
 
+    def test_short_description_does_not_turn_high_score_into_literature_support(self):
+        score_json = {
+            "raw_fields": {"integrase": False, "lysogeny": False, "amr": False, "virulence": False},
+        }
+        score_audit = {
+            "score_audit": {
+                "reported_genomic_safety_score": 1.0,
+                "arithmetic_status": "consistent",
+                "score_interpretation": "High genomic score is a reported pipeline value, not literature validation.",
+            }
+        }
+
+        description = evidence_audit.generate_short_description(
+            sample="T7",
+            score_json=score_json,
+            validation_profile={},
+            classification={"genomic_safety_label": "high_genomic_safety", "validated_priority_class": "promising"},
+            warnings=[],
+            refs=[],
+            score_audit=score_audit,
+        )
+
+        self.assertIn("0 strict direct exact support source", description)
+        self.assertNotIn("paper/abstract", description.lower())
+        self.assertNotIn("clean direct", description.lower())
+
+    def test_short_description_does_not_use_context_paper_count_as_support(self):
+        refs = [
+            {
+                "source": "paper",
+                "citation": "T7 Phage as an Emerging Nanobiomaterial",
+                "claim_type": "host_evidence",
+                "claim_support_quality": "technical_context",
+                "paper_json_route": "supports_external_context_not_score_field",
+            },
+            {
+                "source": "paper",
+                "citation": "T7 phage display library detects classifiers",
+                "claim_type": "therapeutic_interpretation",
+                "claim_support_quality": "direct_support",
+                "paper_json_route": "supports_score_claim",
+            },
+        ]
+
+        signature = evidence_audit.build_candidate_evidence_signature("T7", refs, {"score_audit": {}})
+
+        self.assertEqual(signature["direct_exact_support_count"], 0)
+        self.assertGreaterEqual(signature["rejected_wrong_domain_count"], 1)
+        self.assertFalse(signature["paper_count_used_for_support"])
+
     def test_p22_query_pollution_is_rejected(self):
         polluted = chunk(
             "004_The_African_swine_fever_virus_p22_inhibits_JAK_STAT.txt",

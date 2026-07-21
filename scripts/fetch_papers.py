@@ -1,5 +1,7 @@
 import argparse
+from concurrent.futures import ProcessPoolExecutor, as_completed
 import csv
+import hashlib
 import json
 import os
 import re
@@ -10,6 +12,10 @@ from pathlib import Path
 from urllib.parse import quote, urlparse
 
 import requests
+
+import evidence_registry
+import query_utils
+import reference_identity
 
 try:
     import trafilatura
@@ -27,8 +33,28 @@ except Exception:
 # ============================================================
 
 BASE_DIR = Path.home() / "phage-evidence-ai"
+REPORTS_DIR = BASE_DIR / "reports"
 AUTO_DIR = BASE_DIR / "papers_auto" / "current"
 ARCHIVE_DIR = BASE_DIR / "papers_auto" / "archive"
+BATCH_RUNS_DIR = BASE_DIR / "papers_auto" / "batch_runs"
+LITERATURE_CACHE_DIR = BASE_DIR / ".cache" / "literature_search"
+PAPERS_CACHE_DIR = BASE_DIR / "papers_cache"
+LITERATURE_QUERY_PLAN_VERSION = "2026-07-17.canonical-query-plan-v2"
+FETCH_SCRIPT_VERSION = "2026-07-17.canonical-query-fetch-v2"
+LITERATURE_CACHE_SCHEMA_VERSION = "2026-07-17.literature-cache-v2"
+LITERATURE_CACHE_ENABLED = True
+LITERATURE_REFRESH_CACHE = False
+LITERATURE_CACHE_STATS = {
+    "query_cache_hits": 0,
+    "query_cache_misses": 0,
+    "query_cache_writes": 0,
+    "query_cache_invalidated": 0,
+}
+EVIDENCE_REGISTRY_STATS = {
+    "registry_hits": 0,
+    "registry_misses": 0,
+    "registry_writes": 0,
+}
 
 EUROPE_PMC_SEARCH = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
 UNPAYWALL_API = "https://api.unpaywall.org/v2"
@@ -37,8 +63,12 @@ PMC_BIOC_API = "https://www.ncbi.nlm.nih.gov/research/bionlp/RESTful/pmcoa.cgi/B
 
 NCBI_ESEARCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
 NCBI_EFETCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
+NCBI_ESUMMARY = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi"
 
 USER_AGENT = "phage-evidence-ai/1.0-html"
+NCBI_MIN_REQUEST_INTERVAL_SECONDS = 0.34
+NCBI_MAX_RATE_LIMIT_RETRIES = 3
+_ncbi_last_request_at = 0.0
 
 
 # ============================================================
@@ -51,20 +81,25 @@ def safe_filename(text: str, max_len: int = 120) -> str:
     return text[:max_len].strip("_")
 
 
-def reset_current_dir():
-    if AUTO_DIR.exists():
-        shutil.rmtree(AUTO_DIR)
+def reset_current_dir(auto_dir: Path = None):
+    target_dir = Path(auto_dir or AUTO_DIR)
+    if target_dir.exists():
+        shutil.rmtree(target_dir)
 
-    (AUTO_DIR / "pdfs").mkdir(parents=True, exist_ok=True)
-    (AUTO_DIR / "abstracts").mkdir(parents=True, exist_ok=True)
-    (AUTO_DIR / "fulltexts").mkdir(parents=True, exist_ok=True)
+    (target_dir / "pdfs").mkdir(parents=True, exist_ok=True)
+    (target_dir / "abstracts").mkdir(parents=True, exist_ok=True)
+    (target_dir / "fulltexts").mkdir(parents=True, exist_ok=True)
 
 
-def ensure_dirs():
-    (AUTO_DIR / "pdfs").mkdir(parents=True, exist_ok=True)
-    (AUTO_DIR / "abstracts").mkdir(parents=True, exist_ok=True)
-    (AUTO_DIR / "fulltexts").mkdir(parents=True, exist_ok=True)
+def ensure_dirs(auto_dir: Path = None):
+    target_dir = Path(auto_dir or AUTO_DIR)
+    (target_dir / "pdfs").mkdir(parents=True, exist_ok=True)
+    (target_dir / "abstracts").mkdir(parents=True, exist_ok=True)
+    (target_dir / "fulltexts").mkdir(parents=True, exist_ok=True)
     ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
+    BATCH_RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    LITERATURE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    evidence_registry.ensure_registry_dirs(PAPERS_CACHE_DIR)
 
 
 def load_score(score_file: Path):
@@ -159,6 +194,155 @@ def get_phage_aliases(sample: str):
             seen.add(key)
 
     return unique
+
+
+def bootstrap_candidate_identity(sample: str, auto_dir: Path):
+    """Resolve exact taxonomy/accession context before repeated literature searches."""
+    path = Path(auto_dir) / "identity_bootstrap.json"
+    # Exact named reference phages have a curated authoritative route.  Use
+    # it before broad NCBI search so a noisy result set cannot turn T3/T7 or
+    # phi29 into an artificial ambiguity.  This scope is candidate-level
+    # identity for literature/database retrieval only, never DELFI input
+    # sequence proof.
+    reference = reference_identity.canonical_reference_identity(sample, [sample])
+    if reference:
+        payload = {
+            "schema_version": "2026-07-19.identity-bootstrap-v2",
+            "sample": sample,
+            "status": "resolved_canonical_reference_entity",
+            "cache_reused": False,
+            "authoritative_sources": [reference["source"]],
+            "calls": [],
+            "identity_call_count": 0,
+            "taxonomy_ids": [],
+            "taxonomy_names": [reference["canonical_name"]],
+            "accessions": [reference["accession"]],
+            "host_candidates": [],
+            "candidate_aliases": list(reference.get("aliases") or []),
+            "canonical_reference_identity": reference,
+            "identity_scope": "canonical_reference_entity",
+            "exact_delfi_input_identity_proven": False,
+            "exact_delfi_input_hash": None,
+            "ambiguity_retained": False,
+            "failures": [],
+            "query_terms": {
+                "canonical_name": reference["canonical_name"],
+                "canonical_accession": reference["accession"],
+            },
+        }
+        Path(auto_dir).mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        return payload
+
+    if path.exists():
+        try:
+            cached = json.loads(path.read_text(encoding="utf-8"))
+            cached["cache_reused"] = True
+            return cached
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    calls = []
+    failures = []
+    taxonomy_ids = []
+    nucleotide_ids = []
+    taxonomy_names = []
+    accessions = []
+    host_candidates = []
+
+    def ncbi_json(endpoint, params, operation):
+        calls.append({"operation": operation, "database": params.get("db"), "executed": False})
+        try:
+            response = requests.get(
+                endpoint,
+                params={**params, "tool": "phage-evidence-ai", "email": "noreply@example.invalid"},
+                headers={"User-Agent": USER_AGENT},
+                timeout=20,
+            )
+            response.raise_for_status()
+            payload = response.json()
+            calls[-1]["executed"] = True
+            calls[-1]["status_code"] = response.status_code
+            return payload
+        except Exception as exc:
+            calls[-1]["error"] = str(exc)
+            failures.append({"operation": operation, "error": str(exc)})
+            return {}
+
+    taxonomy_query = f'"{sample}" AND (phage OR bacteriophage)'
+    taxonomy_search = ncbi_json(
+        NCBI_ESEARCH,
+        {"db": "taxonomy", "term": taxonomy_query, "retmode": "json", "retmax": 8},
+        "taxonomy_esearch",
+    )
+    taxonomy_ids = list(((taxonomy_search.get("esearchresult") or {}).get("idlist") or []))
+    if taxonomy_ids:
+        taxonomy_summary = ncbi_json(
+            NCBI_ESUMMARY,
+            {"db": "taxonomy", "id": ",".join(taxonomy_ids[:8]), "retmode": "json"},
+            "taxonomy_esummary",
+        )
+        result = taxonomy_summary.get("result") or {}
+        for tax_id in taxonomy_ids[:8]:
+            row = result.get(str(tax_id)) or {}
+            for field in ("scientificname", "commonname", "status"):
+                if row.get(field):
+                    taxonomy_names.append(str(row[field]))
+
+    nucleotide_query = f'"{sample}" AND (complete genome[Title] OR genome[Title])'
+    nucleotide_search = ncbi_json(
+        NCBI_ESEARCH,
+        {"db": "nuccore", "term": nucleotide_query, "retmode": "json", "retmax": 8},
+        "genbank_esearch",
+    )
+    nucleotide_ids = list(((nucleotide_search.get("esearchresult") or {}).get("idlist") or []))
+    if nucleotide_ids:
+        nucleotide_summary = ncbi_json(
+            NCBI_ESUMMARY,
+            {"db": "nuccore", "id": ",".join(nucleotide_ids[:8]), "retmode": "json"},
+            "genbank_esummary",
+        )
+        result = nucleotide_summary.get("result") or {}
+        for record_id in nucleotide_ids[:8]:
+            row = result.get(str(record_id)) or {}
+            accession = row.get("accessionversion") or row.get("caption")
+            if accession:
+                accessions.append(str(accession))
+            organism = str(row.get("organism") or "").strip()
+            if organism:
+                host_candidates.append(organism)
+
+    taxonomy_names = sorted(set(taxonomy_names))
+    accessions = sorted(set(accessions))
+    host_candidates = sorted(set(host_candidates))
+    if failures and not taxonomy_ids and not nucleotide_ids:
+        status = "external_lookup_failed"
+    elif len(taxonomy_ids) == 1 and len(accessions) == 1:
+        status = "resolved"
+    elif taxonomy_ids or accessions:
+        status = "ambiguous"
+    else:
+        status = "unresolved"
+    payload = {
+        "schema_version": "2026-07-12.identity-bootstrap-v1",
+        "sample": sample,
+        "status": status,
+        "cache_reused": False,
+        "authoritative_sources": ["NCBI Taxonomy", "NCBI GenBank/nuccore"],
+        "calls": calls,
+        "identity_call_count": sum(1 for call in calls if call.get("executed")),
+        "taxonomy_ids": taxonomy_ids,
+        "taxonomy_names": taxonomy_names,
+        "accessions": accessions,
+        "host_candidates": host_candidates,
+        "candidate_aliases": sorted(set(get_phage_aliases(sample) + taxonomy_names)),
+        "ambiguity_retained": status == "ambiguous",
+        "failures": failures,
+        "query_terms": {"taxonomy": taxonomy_query, "genbank": nucleotide_query},
+    }
+    Path(auto_dir).mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    return payload
 
 
 def fielded_europe_pmc_query(term: str):
@@ -296,11 +480,244 @@ def build_queries(score_json: dict):
     return unique
 
 
+def load_query_plan(query_plan: Path, max_queries_per_claim: int = 5, priorities=None, identity_bootstrap=None):
+    priorities = set(priorities or [])
+    with open(query_plan, "r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    query_pairs = []
+    seen = set()
+    identity_bootstrap = identity_bootstrap or {}
+    identity_terms = []
+    if identity_bootstrap.get("status") in {"resolved", "resolved_canonical_reference_entity"}:
+        identity_terms = list(identity_bootstrap.get("taxonomy_names") or [])[:2]
+        identity_terms.extend(list(identity_bootstrap.get("accessions") or [])[:2])
+        # Literature indexes commonly use the historical natural-phage name
+        # (for example, "bacteriophage T7") rather than the current taxonomy
+        # label.  These aliases resolve the same named canonical reference;
+        # they do not establish DELFI input-genome identity.
+        identity_terms.extend(list(identity_bootstrap.get("candidate_aliases") or []))
+        identity_terms = [
+            term for term in dict.fromkeys(str(term).strip() for term in identity_terms)
+            # Bare short labels such as T3/T7 are too ambiguous as a search
+            # filter.  Their phage-qualified aliases remain available.
+            if term and not (len(term) <= 3 and term.replace("-", "").isalnum())
+        ]
+
+    def leaf_claim_id_for_query(request, query_text):
+        explicit = request.get("leaf_claim_id")
+        if explicit:
+            return explicit
+        claim_id = str(request.get("claim_id") or "")
+        lowered = f"{claim_id} {query_text}".lower()
+        sample = claim_id.split(" ", 1)[0].split("_", 1)[0] or "unscoped_claim"
+        score_route = "score reliability" in claim_id.lower() or any(
+            token in claim_id.upper() for token in ("AMR_VIRULENCE", "LYSOGENY_MARKERS", "TRANSDUCTION_SAFETY")
+        )
+        if score_route and (
+            "transduction" in lowered
+            or "gene transfer" in lowered
+            or ("citation chaining" in lowered and "safety" in lowered)
+        ):
+            return f"{sample}_TRANSDUCTION_SAFETY"
+        if "AMR_VIRULENCE" in claim_id.upper():
+            return f"{sample}_AMR_VIRULENCE"
+        if "LYSOGENY_MARKERS" in claim_id.upper() or "lifestyle" in claim_id.lower() or "temperate" in claim_id.lower():
+            return f"{sample}_LYSOGENY_MARKERS"
+        return claim_id or None
+
+    for request in data.get("requests", []):
+        if priorities and request.get("priority") not in priorities:
+            continue
+        queries = request.get("suggested_queries", [])[:max_queries_per_claim]
+        for idx, query in enumerate(queries, start=1):
+            if isinstance(query, dict):
+                epmc_query = str(query.get("europe_pmc_query") or query.get("query") or "").strip()
+                pubmed_query = str(query.get("pubmed_query") or epmc_query).strip()
+                label_suffix = query.get("label") or idx
+            else:
+                epmc_query = str(query).strip()
+                pubmed_query = epmc_query
+                label_suffix = idx
+            if not epmc_query:
+                continue
+            if identity_terms:
+                identity_filter = " OR ".join(f'"{term}"' for term in identity_terms)
+                epmc_query = f"({epmc_query}) AND ({identity_filter})"
+                pubmed_query = f"({pubmed_query}) AND ({identity_filter})"
+            candidate_id = request.get("candidate_id") or data.get("sample") or "unscoped_candidate"
+            strategy_class = (
+                query.get("strategy_class") if isinstance(query, dict) else None
+            ) or request.get("strategy_class") or "deterministic_base_search"
+            key = (epmc_query.lower(), pubmed_query.lower(), candidate_id, strategy_class)
+            if key in seen:
+                continue
+            seen.add(key)
+            query_pairs.append(query_utils.with_logical_query_id({
+                "label": f"targeted {request.get('claim_id')} #{label_suffix}",
+                "slot_id": (
+                    query.get("slot_id")
+                    if isinstance(query, dict) and query.get("slot_id")
+                    else f"{request.get('claim_id')}::iteration-{int(data.get('iteration', data.get('query_iteration', 1)) or 1)}::position-{idx}"
+                ),
+                "slot_position": idx,
+                "europe_pmc_query": epmc_query,
+                "pubmed_query": pubmed_query,
+                "evidence_request_id": request.get("evidence_request_id"),
+                "triggered_by_claim_id": request.get("claim_id"),
+                "triggered_by_claim_type": request.get("claim_type"),
+                "claim_type": request.get("claim_type"),
+                "evidence_domain": request.get("evidence_domain"),
+                "required_section_domain": request.get("required_section_domain"),
+                "candidate_id": candidate_id,
+                "primary_leaf_claim_id": (
+                    query.get("primary_leaf_claim_id") if isinstance(query, dict) else None
+                ) or request.get("primary_leaf_claim_id") or request.get("leaf_claim_id"),
+                "required_domain": (
+                    query.get("required_domain") if isinstance(query, dict) else None
+                ) or request.get("required_domain") or request.get("evidence_domain"),
+                "strategy_class": strategy_class,
+                "normalized_query_hash": (
+                    query.get("normalized_query_hash") if isinstance(query, dict) else None
+                ),
+                "target_leaf_claim_ids": (
+                    query.get("target_leaf_claim_ids") if isinstance(query, dict) else None
+                ) or [request.get("leaf_claim_id") or request.get("claim_id")],
+                "evidence_need": "; ".join(request.get("needed_evidence_types", [])),
+                "query_iteration": data.get("iteration", data.get("query_iteration", 1)),
+                "query_plan_priority": request.get("priority"),
+                "query_plan_reason": request.get("reason"),
+                "refinement_reason": (
+                    query.get("refinement_reason") if isinstance(query, dict) else None
+                ) or request.get("refinement_reason"),
+                # The execution trace is a contract: every refinement after
+                # the initial plan needs its material difference and the
+                # observed outcome which triggered it.  Requests made by the
+                # score-leaf planner carry those fields even when an
+                # individual query variant does not.
+                "query_diff_reason": (
+                    query.get("query_diff_reason") if isinstance(query, dict) else None
+                ) or request.get("query_diff_reason") or (
+                    "initial_exact_candidate_domain_strategy"
+                    if int(data.get("iteration", data.get("query_iteration", 1)) or 1) == 1
+                    else "score_leaf_refinement_strategy"
+                ),
+                "refinement_trigger": (
+                    query.get("refinement_trigger") if isinstance(query, dict) else None
+                ) or request.get("refinement_trigger") or (
+                    "initial_query"
+                    if int(data.get("iteration", data.get("query_iteration", 1)) or 1) == 1
+                    else "unresolved_score_leaf"
+                ),
+                "terms_added": query.get("terms_added", []) if isinstance(query, dict) else [],
+                "terms_removed": query.get("terms_removed", []) if isinstance(query, dict) else [],
+                "expected_confidence_gain": request.get("expected_confidence_gain"),
+                "leaf_claim_id": (
+                    leaf_claim_id_for_query(request, epmc_query)
+                    or (query.get("leaf_claim_id") if isinstance(query, dict) else None)
+                    or request.get("claim_id")
+                ),
+                "identity_bootstrap_status": identity_bootstrap.get("status", "not_requested"),
+                "identity_bootstrap_accessions": identity_bootstrap.get("accessions", []),
+            }))
+
+    return query_pairs
+
+
+def build_query_pairs(score_json: dict, query_plan: Path = None, targeted_only: bool = False, max_queries_per_claim: int = 5):
+    targeted_pairs = []
+    if query_plan:
+        targeted_pairs = load_query_plan(
+            Path(query_plan),
+            max_queries_per_claim=max_queries_per_claim,
+            identity_bootstrap=score_json.get("_identity_bootstrap"),
+        )
+
+    if targeted_only:
+        return targeted_pairs
+
+    return build_queries(score_json) + targeted_pairs
+
+
 # ============================================================
 # Europe PMC
 # ============================================================
 
+def literature_cache_key(database: str, query: str, max_results: int) -> str:
+    return query_utils.query_cache_hash(
+        database,
+        query,
+        max_results,
+        LITERATURE_QUERY_PLAN_VERSION,
+        script_version=FETCH_SCRIPT_VERSION,
+    )
+
+
+def literature_cache_path(database: str, query: str, max_results: int) -> Path:
+    database_dir = safe_filename(str(database).lower().replace(" ", "_"))
+    path = LITERATURE_CACHE_DIR / database_dir
+    path.mkdir(parents=True, exist_ok=True)
+    return path / f"{literature_cache_key(database, query, max_results)}.json"
+
+
+def load_literature_cache(database: str, query: str, max_results: int):
+    if not LITERATURE_CACHE_ENABLED or LITERATURE_REFRESH_CACHE:
+        return None
+    path = literature_cache_path(database, query, max_results)
+    if not path.exists():
+        LITERATURE_CACHE_STATS["query_cache_misses"] += 1
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        required = {
+            "cache_schema_version": LITERATURE_CACHE_SCHEMA_VERSION,
+            "database": database,
+            "normalized_query": query_utils.normalize_query_text(query),
+            "max_results": int(max_results),
+            "query_plan_version": LITERATURE_QUERY_PLAN_VERSION,
+            "fetch_script_version": FETCH_SCRIPT_VERSION,
+        }
+        if any(payload.get(key) != value for key, value in required.items()):
+            # Old entries remain on disk for forensics, but are never exposed
+            # as evidence. The caller regenerates the backend result.
+            LITERATURE_CACHE_STATS["query_cache_invalidated"] += 1
+            LITERATURE_CACHE_STATS["query_cache_misses"] += 1
+            return None
+        if not isinstance(payload.get("results"), list):
+            LITERATURE_CACHE_STATS["query_cache_invalidated"] += 1
+            LITERATURE_CACHE_STATS["query_cache_misses"] += 1
+            return None
+        LITERATURE_CACHE_STATS["query_cache_hits"] += 1
+        return payload.get("results")
+    except Exception:
+        LITERATURE_CACHE_STATS["query_cache_misses"] += 1
+        return None
+
+
+def save_literature_cache(database: str, query: str, max_results: int, results):
+    if not LITERATURE_CACHE_ENABLED:
+        return
+    path = literature_cache_path(database, query, max_results)
+    payload = {
+        "database": database,
+        "query": query,
+        "normalized_query": query_utils.normalize_query_text(query),
+        "max_results": max_results,
+        "query_plan_version": LITERATURE_QUERY_PLAN_VERSION,
+        "fetch_script_version": FETCH_SCRIPT_VERSION,
+        "cache_schema_version": LITERATURE_CACHE_SCHEMA_VERSION,
+        "cached_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "results": results,
+    }
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    LITERATURE_CACHE_STATS["query_cache_writes"] += 1
+
+
 def search_europe_pmc(query: str, page_size: int = 8):
+    cached = load_literature_cache("Europe PMC", query, page_size)
+    if cached is not None:
+        return cached
+
     params = {
         "query": query,
         "format": "json",
@@ -318,7 +735,9 @@ def search_europe_pmc(query: str, page_size: int = 8):
     response.raise_for_status()
 
     data = response.json()
-    return data.get("resultList", {}).get("result", [])
+    results = data.get("resultList", {}).get("result", [])
+    save_literature_cache("Europe PMC", query, page_size, results)
+    return results
 
 
 def extract_pdf_urls_from_europe_pmc(record: dict):
@@ -370,6 +789,36 @@ def normalize_europe_pmc_record(record: dict, query_label: str, query_text: str)
 # PubMed fallback
 # ============================================================
 
+def ncbi_get(endpoint: str, *, params: dict, timeout: int):
+    """Issue a conservatively throttled NCBI request with bounded 429 retry.
+
+    A process-level delay is enough when the score-first controller uses its
+    single-worker default.  A failed response is still raised to the caller so
+    it is recorded as a source failure rather than converted to zero results.
+    """
+    global _ncbi_last_request_at
+    for attempt in range(NCBI_MAX_RATE_LIMIT_RETRIES):
+        wait_seconds = NCBI_MIN_REQUEST_INTERVAL_SECONDS - (time.monotonic() - _ncbi_last_request_at)
+        if wait_seconds > 0:
+            time.sleep(wait_seconds)
+        response = requests.get(
+            endpoint,
+            params=params,
+            timeout=timeout,
+            headers={"User-Agent": USER_AGENT},
+        )
+        _ncbi_last_request_at = time.monotonic()
+        if getattr(response, "status_code", None) != 429 or attempt + 1 == NCBI_MAX_RATE_LIMIT_RETRIES:
+            response.raise_for_status()
+            return response
+        retry_after = response.headers.get("Retry-After") if getattr(response, "headers", None) else None
+        try:
+            delay = max(1.0, float(retry_after))
+        except (TypeError, ValueError):
+            delay = float(attempt + 1)
+        time.sleep(delay)
+    raise RuntimeError("unreachable NCBI retry state")
+
 def search_pubmed(query: str, retmax: int = 8):
     params = {
         "db": "pubmed",
@@ -379,13 +828,7 @@ def search_pubmed(query: str, retmax: int = 8):
         "sort": "relevance",
     }
 
-    response = requests.get(
-        NCBI_ESEARCH,
-        params=params,
-        timeout=30,
-        headers={"User-Agent": USER_AGENT}
-    )
-    response.raise_for_status()
+    response = ncbi_get(NCBI_ESEARCH, params=params, timeout=30)
 
     data = response.json()
     return data.get("esearchresult", {}).get("idlist", [])
@@ -401,13 +844,7 @@ def fetch_pubmed_records(pmids):
         "retmode": "xml",
     }
 
-    response = requests.get(
-        NCBI_EFETCH,
-        params=params,
-        timeout=40,
-        headers={"User-Agent": USER_AGENT}
-    )
-    response.raise_for_status()
+    response = ncbi_get(NCBI_EFETCH, params=params, timeout=40)
 
     root = ET.fromstring(response.content)
     records = []
@@ -485,9 +922,13 @@ def fetch_pubmed_records(pmids):
 
 
 def pubmed_search_and_fetch(query: str, retmax: int = 8):
+    cached = load_literature_cache("PubMed", query, retmax)
+    if cached is not None:
+        return cached
+
     pmids = search_pubmed(query, retmax=retmax)
-    time.sleep(0.34)
     records = fetch_pubmed_records(pmids)
+    save_literature_cache("PubMed", query, retmax, records)
     return records
 
 
@@ -590,6 +1031,27 @@ def extract_text_from_bioc_json(data):
     return text if len(text) >= 1000 else None
 
 
+def structured_fulltext_matches_record(text: str, record: dict):
+    """Reject a PMC/BioC body when it is not the requested article.
+
+    PMC identifiers occasionally arrive through an upstream bibliographic
+    mapping that is stale or wrong.  The old structured-text branch accepted
+    any sufficiently long XML body and wrote the *requested* citation into
+    its header.  That lets an unrelated article look like exact-phage
+    full-text evidence.  Require meaningful title overlap before treating a
+    structured response as evidence for the requested record.
+    """
+    if not text:
+        return False, "empty structured text"
+    title = str(record.get("title") or "").strip()
+    if not title:
+        return False, "record has no title for structured-text identity check"
+    overlap = title_overlap_score(title, text)
+    if overlap < 0.50:
+        return False, f"structured-text title mismatch (overlap={overlap:.2f})"
+    return True, f"structured-text title overlap={overlap:.2f}"
+
+
 def fetch_pmc_fulltext(record: dict):
     """
     Try legal/open PMC full text as structured text.
@@ -615,7 +1077,10 @@ def fetch_pmc_fulltext(record: dict):
             if response.status_code == 200 and response.content:
                 text = extract_text_from_xml_bytes(response.content)
                 if text:
-                    return ("NCBI_EFetch_PMC_XML", text), "downloaded"
+                    matches, reason = structured_fulltext_matches_record(text, record)
+                    if matches:
+                        return ("NCBI_EFetch_PMC_XML", text), "downloaded"
+                    attempts.append({"source": "NCBI EFetch PMC XML", "error": reason})
         except Exception as e:
             attempts.append({"source": "NCBI EFetch PMC XML", "error": str(e)})
 
@@ -628,7 +1093,10 @@ def fetch_pmc_fulltext(record: dict):
             data = response.json()
             text = extract_text_from_bioc_json(data)
             if text:
-                return ("PMC_BioC_JSON", text), "downloaded"
+                matches, reason = structured_fulltext_matches_record(text, record)
+                if matches:
+                    return ("PMC_BioC_JSON", text), "downloaded"
+                attempts.append({"source": "PMC BioC JSON", "error": reason})
     except Exception as e:
         attempts.append({"source": "PMC BioC JSON", "error": str(e)})
 
@@ -1372,6 +1840,215 @@ def classify_abstract_sufficiency(record: dict, sample: str, score_json: dict):
     return record
 
 
+def new_pre_pdf_counters():
+    return {
+        "raw_records_found": 0,
+        "fresh_records_after_dedup": 0,
+        "records_after_metadata_identity_filter": 0,
+        "records_after_identity_filter": 0,
+        "records_after_domain_filter": 0,
+        "records_after_directness_prefilter": 0,
+        "records_selected_for_pdf": 0,
+        "pdfs_downloaded": 0,
+        "fulltexts_downloaded": 0,
+        "pdfs_skipped_no_directness": 0,
+        "pdfs_skipped_context_only": 0,
+        "pdfs_skipped_wrong_domain": 0,
+        "pdfs_skipped_identity_not_exact": 0,
+        "pdfs_skipped_tool_component": 0,
+        "pdfs_skipped_family_background": 0,
+        "fresh_records_rejected_metadata": 0,
+        "fresh_records_context_only": 0,
+        "fresh_records_wrong_domain": 0,
+        "fresh_records_wrong_identity": 0,
+        "fresh_records_tool_component": 0,
+        "fresh_records_family_background": 0,
+        "fresh_records_duplicate": 0,
+        "fresh_records_low_expected_gain": 0,
+        "fresh_records_metadata_conflict": 0,
+        "fresh_records_direct_candidates": 0,
+        "fresh_records_selected_for_pdf": 0,
+        "fresh_records_finalists": 0,
+        "reused_records_revalidated": 0,
+        "finalist_records": 0,
+}
+
+
+def terminal_fresh_record_fate_counts(counters):
+    return {
+        "direct_candidate": int(counters.get("fresh_records_direct_candidates") or 0)
+        - int(counters.get("fresh_records_finalists") or 0),
+        "context_only": int(counters.get("fresh_records_context_only") or 0),
+        "wrong_domain": int(counters.get("fresh_records_wrong_domain") or 0),
+        "wrong_identity": int(counters.get("fresh_records_wrong_identity") or 0),
+        "tool_component": int(counters.get("fresh_records_tool_component") or 0),
+        "family_background": int(counters.get("fresh_records_family_background") or 0),
+        "duplicate": int(counters.get("fresh_records_duplicate") or 0),
+        "low_expected_gain": int(counters.get("fresh_records_low_expected_gain") or 0),
+        "metadata_conflict": int(counters.get("fresh_records_metadata_conflict") or 0),
+        "finalist": int(counters.get("fresh_records_finalists") or 0),
+    }
+
+
+def text_contains_alias(text: str, aliases):
+    return any(
+        re.search(rf"(?<![A-Za-z0-9]){re.escape(alias)}(?![A-Za-z0-9])", text, flags=re.I)
+        for alias in aliases
+        if alias
+    )
+
+
+def title_is_engineered_derivative(title: str, sample: str):
+    title_text_value = " ".join(str(title or "").lower().split())
+    sample_text = " ".join(str(sample or "").lower().split())
+    explicit_terms = (
+        "recombinant phage", "engineered phage", "genetically modified phage",
+        "derivative phage", "chimeric phage", "hybrid phage", "continuous evolution",
+        f"{sample_text}-derived", f"{sample_text} derived",
+    )
+    if sample_text and any(term in title_text_value for term in explicit_terms):
+        return True
+    return bool(
+        sample_text
+        and (
+            re.search(rf"\b{re.escape(sample_text)}\s+mutants?\b", title_text_value)
+            or re.search(rf"\bmutant\s+(?:bacteriophage\s+|phage\s+)?{re.escape(sample_text)}\b", title_text_value)
+        )
+    )
+
+
+def pre_pdf_screen_record(record: dict, sample: str):
+    title = str(record.get("title") or "")
+    abstract = str(record.get("abstract") or "")
+    text = f"{title} {abstract}".lower()
+    aliases = get_phage_aliases(sample)
+    title_has_identity = text_contains_alias(title, aliases)
+    text_has_identity = text_contains_alias(text, aliases)
+    family_terms = (
+        "-like phage",
+        "phage-like",
+        "relative of",
+        "coevolution",
+        "diversification",
+        "host-dependent modification",
+    )
+    tool_component_terms = (
+        "rna polymerase",
+        "dna polymerase",
+        "promoter system",
+        "expression system",
+        "virus-like particle",
+        "nanoparticle",
+        "prna",
+        "capsid platform",
+        "delivery vector",
+    )
+    source_is_family_background = any(term in text for term in family_terms)
+    source_is_tool_component = any(term in text for term in tool_component_terms)
+    source_is_engineered_derivative = title_is_engineered_derivative(title, sample)
+    source_is_component_or_family = source_is_family_background or source_is_tool_component
+    identity_pass = bool(
+        record.get("evidence_scope") == "sample_specific"
+        and text_has_identity
+        and title_has_identity
+        and not source_is_component_or_family
+    )
+
+    roles = set(record.get("claim_roles") or [])
+    claim_type = str(record.get("triggered_by_claim_type") or "").lower()
+    host_roles = {"host_range_or_receptor_context"}
+    therapy_roles = {
+        "therapeutic_or_preclinical_context",
+        "phenotypic_killing_context",
+        "production_or_safety_methods_context",
+    }
+    risk_roles = {
+        "temperate_or_transduction_risk_context",
+        "score_risk_penalty_consistency_check",
+        "amr_or_virulence_context",
+    }
+    if claim_type == "host_evidence":
+        domain_pass = bool(roles & host_roles)
+    elif claim_type in {"therapeutic_interpretation", "therapeutic_readiness"}:
+        domain_pass = bool(roles & therapy_roles)
+    elif claim_type in {"ranking_claim", "pairwise_separator"}:
+        domain_pass = bool(roles & (host_roles | therapy_roles))
+    elif claim_type in {"lifestyle_safety", "amr_virulence", "manual_review"}:
+        domain_pass = bool(roles & risk_roles)
+    else:
+        domain_pass = bool(roles & (host_roles | therapy_roles | risk_roles))
+
+    direct_terms_by_claim = {
+        "host": (
+            "host range", "host-range", "efficiency of plating", " eop", "plaque assay",
+            "receptor", "adsorption", "susceptible strain", "restrictive strain", "permissive host",
+        ),
+        "therapy": (
+            "time-kill", "time kill", "cfu", "log reduction", "biofilm", "bacterial burden",
+            "survival", "in vivo", "murine", "mouse", "clinical isolate", "killing assay",
+            "endotoxin", "purity", "sterility", "toxicity",
+        ),
+        "risk": (
+            "lysogeny", "lysogenic", "integrase", "prophage", "transduction",
+            "antimicrobial resistance", "virulence gene",
+        ),
+    }
+    if claim_type == "host_evidence":
+        direct_terms = direct_terms_by_claim["host"]
+    elif claim_type in {"therapeutic_interpretation", "therapeutic_readiness"}:
+        direct_terms = direct_terms_by_claim["therapy"]
+    elif claim_type in {"lifestyle_safety", "amr_virulence", "manual_review"}:
+        direct_terms = direct_terms_by_claim["risk"]
+    else:
+        direct_terms = direct_terms_by_claim["host"] + direct_terms_by_claim["therapy"] + direct_terms_by_claim["risk"]
+    review_only = any(term in title.lower() for term in ("review", "guideline", "requirements", "perspective"))
+    directness_pass = bool(domain_pass and not review_only and any(term in text for term in direct_terms))
+
+    configured_gain = record.get("expected_confidence_gain")
+    if configured_gain is None:
+        configured_gain = 0.05 if directness_pass else 0.0
+    try:
+        expected_gain = float(configured_gain or 0.0)
+    except (TypeError, ValueError):
+        expected_gain = 0.0
+    expected_gain_pass = expected_gain > 0.0
+
+    if source_is_tool_component:
+        skip_reason = "tool_component"
+    elif source_is_family_background:
+        skip_reason = "family_background"
+    elif not identity_pass:
+        skip_reason = "wrong_identity"
+    elif not domain_pass:
+        skip_reason = "wrong_domain"
+    elif not directness_pass:
+        skip_reason = "no_directness"
+    elif not expected_gain_pass:
+        skip_reason = "no_expected_confidence_gain"
+    else:
+        skip_reason = None
+    return {
+        "metadata_identity_pass": identity_pass,
+        "candidate_identity_tier": (
+            "tool/component" if source_is_tool_component else
+            "related_phage" if source_is_family_background else
+            "engineered_or_recombinant_derivative" if source_is_engineered_derivative else
+            "exact_canonical_name" if identity_pass else
+            "ambiguous"
+        ),
+        "domain_pass": domain_pass,
+        "directness_pass": directness_pass,
+        "source_is_component_or_family": source_is_component_or_family,
+        "source_is_tool_component": source_is_tool_component,
+        "source_is_family_background": source_is_family_background,
+        "source_is_engineered_derivative": source_is_engineered_derivative,
+        "expected_confidence_gain": expected_gain,
+        "expected_confidence_gain_pass": expected_gain_pass,
+        "selected_for_expensive_fulltext": skip_reason is None and bool(record.get("pdf_required")),
+        "skip_reason": skip_reason,
+    }
+
+
 def relevance_score(record: dict, sample: str):
     """
     Scores records so only the best 3-5 truly PDF-required records are requested.
@@ -1510,6 +2187,95 @@ def select_top_pdf_required(records, sample: str, limit: int):
     return selected[:limit]
 
 
+METADATA_FIELDS = ("title", "year", "journal", "pmid", "doi", "pmcid")
+
+
+def _normalized_metadata_value(field, value):
+    if value is None:
+        return ""
+    text = " ".join(str(value).strip().split())
+    if field in {"title", "journal", "doi", "pmid", "pmcid"}:
+        text = text.lower()
+    if field == "doi":
+        text = re.sub(r"^https?://doi.org/", "", text)
+    if field == "pmcid" and text and not text.startswith("pmc"):
+        text = f"pmc{text}"
+    return text
+
+
+def _metadata_identity_tokens(record):
+    tokens = []
+    for field in ("pmcid", "pmid", "doi"):
+        value = _normalized_metadata_value(field, record.get(field))
+        if value:
+            tokens.append(f"{field}:{value}")
+    return tokens
+
+
+def validate_record_metadata(record, metadata_registry=None):
+    """Validate one backend record without merging metadata by response position."""
+    metadata_registry = metadata_registry if metadata_registry is not None else {}
+    malformed = []
+    title = _normalized_metadata_value("title", record.get("title"))
+    if not title:
+        malformed.append("title_missing")
+    if not _metadata_identity_tokens(record):
+        malformed.append("stable_identifier_missing")
+
+    year = _normalized_metadata_value("year", record.get("year"))
+    if year and not re.fullmatch(r"(?:18|19|20|21)\d{2}", year):
+        malformed.append("year_invalid")
+    doi = _normalized_metadata_value("doi", record.get("doi"))
+    if doi and not re.fullmatch(r"10\.\d+/\S+", doi):
+        malformed.append("doi_invalid")
+    pmid = _normalized_metadata_value("pmid", record.get("pmid"))
+    if pmid and not re.fullmatch(r"\d+", pmid):
+        malformed.append("pmid_invalid")
+    pmcid = _normalized_metadata_value("pmcid", record.get("pmcid"))
+    if pmcid and not re.fullmatch(r"pmc\d+", pmcid):
+        malformed.append("pmcid_invalid")
+    journal = _normalized_metadata_value("journal", record.get("journal"))
+    if journal and journal == title:
+        malformed.append("journal_equals_title")
+
+    snapshot = {
+        field: _normalized_metadata_value(field, record.get(field))
+        for field in METADATA_FIELDS
+    }
+    conflict_fields = set(malformed)
+    conflicting_records = []
+    for token in _metadata_identity_tokens(record):
+        entry = metadata_registry.setdefault(token, {"snapshot": snapshot, "records": []})
+        prior = entry.get("snapshot") or {}
+        for field in METADATA_FIELDS:
+            current_value = snapshot.get(field)
+            prior_value = prior.get(field)
+            if current_value and prior_value and current_value != prior_value:
+                conflict_fields.add(field)
+        conflicting_records.extend(entry.get("records") or [])
+        if not entry.get("records"):
+            entry["snapshot"] = snapshot
+        entry.setdefault("records", []).append(record)
+
+    conflict_fields = sorted(conflict_fields)
+    conflict = bool(conflict_fields)
+    details = []
+    if malformed:
+        details.extend(malformed)
+    if any(field in conflict_fields for field in METADATA_FIELDS):
+        details.append("cross_backend_metadata_disagreement")
+    record["metadata_validation"] = "conflict" if conflict else "passed"
+    record["metadata_conflict"] = conflict
+    record["metadata_conflict_fields"] = conflict_fields
+    record["metadata_blocked"] = conflict
+    record["metadata_manual_review"] = conflict
+    record["metadata_validation_notes"] = sorted(set(details))
+    record["metadata_identity_tokens"] = _metadata_identity_tokens(record)
+    if conflicting_records:
+        record["_metadata_conflicting_records"] = list(dict.fromkeys(map(id, conflicting_records)))
+    return not conflict
+
+
 # ============================================================
 # Saving outputs
 # ============================================================
@@ -1530,6 +2296,10 @@ PMCID: {record.get("pmcid")}
 Source: {record.get("source")}
 Query label: {record.get("query_label")}
 Query: {record.get("query")}
+Triggered by claim id: {record.get("triggered_by_claim_id")}
+Triggered by claim type: {record.get("triggered_by_claim_type")}
+Evidence need: {record.get("evidence_need")}
+Query iteration: {record.get("query_iteration")}
 Claim roles: {", ".join(record.get("claim_roles", []))}
 Abstract sufficiency: {record.get("abstract_sufficiency")}
 PDF required: {record.get("pdf_required")}
@@ -1566,6 +2336,16 @@ def csv_fieldnames():
         "evidence_scope",
         "query_label",
         "query",
+        "evidence_request_id",
+        "triggered_by_claim_id",
+        "triggered_by_claim_type",
+        "evidence_need",
+        "query_iteration",
+        "metadata_validation",
+        "metadata_conflict",
+        "metadata_conflict_fields",
+        "metadata_blocked",
+        "metadata_manual_review",
     ]
 
 
@@ -1597,6 +2377,16 @@ def write_records_csv(path: Path, records):
                 "evidence_scope": r.get("evidence_scope"),
                 "query_label": r.get("query_label"),
                 "query": r.get("query"),
+                "evidence_request_id": r.get("evidence_request_id"),
+                "triggered_by_claim_id": r.get("triggered_by_claim_id"),
+                "triggered_by_claim_type": r.get("triggered_by_claim_type"),
+                "evidence_need": r.get("evidence_need"),
+                "query_iteration": r.get("query_iteration"),
+                "metadata_validation": r.get("metadata_validation"),
+                "metadata_conflict": r.get("metadata_conflict"),
+                "metadata_conflict_fields": "; ".join(r.get("metadata_conflict_fields") or []),
+                "metadata_blocked": r.get("metadata_blocked"),
+                "metadata_manual_review": r.get("metadata_manual_review"),
             })
 
 
@@ -1643,6 +2433,14 @@ def try_download_for_record(record: dict, raw_europe_pmc_record: dict | None, re
     fulltext_result, fulltext_message = fetch_pmc_fulltext(record)
     if fulltext_result:
         source_label, text = fulltext_result
+        # A successful structured-text retrieval is a real full-text attempt.
+        # Record it explicitly so the audit ledger does not report a obtained
+        # PMC article as an unattempted full-text candidate.
+        record["fulltext_attempts"].append({
+            "source": source_label,
+            "ok": True,
+            "message": "Structured full text obtained.",
+        })
         path = save_fulltext(record, record_index, text, source_label)
         if path:
             print(f"    Structured full text saved: {path.name}")
@@ -1752,7 +2550,63 @@ def try_download_for_record(record: dict, raw_europe_pmc_record: dict | None, re
 # Main fetch logic
 # ============================================================
 
-def process_record(record, raw_record, sample, score_json, record_index, seen_keys, accepted_records, rejected_records, missing_full_text):
+def process_record(
+    record,
+    raw_record,
+    sample,
+    score_json,
+    record_index,
+    seen_keys,
+    accepted_records,
+    rejected_records,
+    missing_full_text,
+    screening_counters=None,
+    metadata_registry=None,
+):
+    process_started = time.time()
+    screening_counters = screening_counters if screening_counters is not None else new_pre_pdf_counters()
+    metadata_registry = metadata_registry if metadata_registry is not None else {}
+    metadata_valid = validate_record_metadata(record, metadata_registry)
+    conflicting_ids = set(record.pop("_metadata_conflicting_records", []) or [])
+    for prior in list(accepted_records) + list(rejected_records):
+        if id(prior) not in conflicting_ids:
+            continue
+        prior["metadata_validation"] = "conflict"
+        prior["metadata_conflict"] = True
+        prior["metadata_conflict_fields"] = sorted(set(
+            (prior.get("metadata_conflict_fields") or []) + (record.get("metadata_conflict_fields") or [])
+        ))
+        prior["metadata_blocked"] = True
+        prior["metadata_manual_review"] = True
+        prior["metadata_validation_notes"] = sorted(set(
+            (prior.get("metadata_validation_notes") or []) + ["cross_backend_metadata_disagreement"]
+        ))
+        if prior in accepted_records:
+            accepted_records.remove(prior)
+            if prior in missing_full_text:
+                missing_full_text.remove(prior)
+            if prior not in rejected_records:
+                rejected_records.append(prior)
+
+    if not metadata_valid:
+        screening_counters["fresh_records_after_dedup"] += 1
+        screening_counters["fresh_records_rejected_metadata"] += 1
+        screening_counters["fresh_records_metadata_conflict"] += 1
+        screening_counters["pdfs_skipped_identity_not_exact"] += 1
+        record["pre_pdf_screen"] = {
+            "metadata_identity_pass": False,
+            "domain_pass": False,
+            "directness_pass": False,
+            "selected_for_expensive_fulltext": False,
+            "skip_reason": "metadata_conflict",
+            "metadata_conflict": True,
+            "metadata_blocked": True,
+            "manual_review_required": True,
+        }
+        record["metadata_rejection_reason"] = "metadata_conflict_blocked_preserved_for_manual_review"
+        record["processing_elapsed_seconds"] = round(time.time() - process_started, 3)
+        rejected_records.append(record)
+        return record_index
     key = (
         record.get("doi")
         or record.get("pmid")
@@ -1760,20 +2614,94 @@ def process_record(record, raw_record, sample, score_json, record_index, seen_ke
         or record.get("title")
     )
 
-    if not key or key in seen_keys:
+    if not key:
+        screening_counters["fresh_records_after_dedup"] += 1
+        screening_counters["fresh_records_wrong_identity"] += 1
+        screening_counters["fresh_records_rejected_metadata"] += 1
+        screening_counters["pdfs_skipped_identity_not_exact"] += 1
+        return record_index
+    if key in seen_keys:
+        screening_counters["fresh_records_duplicate"] += 1
         return record_index
 
     seen_keys.add(key)
+    screening_counters["fresh_records_after_dedup"] += 1
+    paper_id = evidence_registry.canonical_paper_id(record)
+    record["paper_registry_id"] = paper_id
+    cached_record = evidence_registry.load_record(PAPERS_CACHE_DIR, paper_id)
+    if cached_record:
+        EVIDENCE_REGISTRY_STATS["registry_hits"] += 1
+        record["paper_registry_status"] = "hit"
+    else:
+        EVIDENCE_REGISTRY_STATS["registry_misses"] += 1
+        record["paper_registry_status"] = "miss"
 
     accepted, scope = accept_record(record, sample)
     record["evidence_scope"] = scope
 
     if not accepted:
+        record["pre_pdf_screen"] = {
+            "metadata_identity_pass": False,
+            "domain_pass": False,
+            "directness_pass": False,
+            "selected_for_expensive_fulltext": False,
+            "skip_reason": "wrong_identity",
+        }
+        screening_counters["fresh_records_rejected_metadata"] += 1
+        screening_counters["fresh_records_wrong_identity"] += 1
+        screening_counters["pdfs_skipped_identity_not_exact"] += 1
+        record["processing_elapsed_seconds"] = round(time.time() - process_started, 3)
         rejected_records.append(record)
         return record_index
 
     # First classify by abstract/title before trying PDF.
     record = classify_abstract_sufficiency(record, sample, score_json)
+    screen = pre_pdf_screen_record(record, sample)
+    record["pre_pdf_screen"] = screen
+    record["expected_confidence_gain"] = screen["expected_confidence_gain"]
+    if screen["metadata_identity_pass"]:
+        screening_counters["records_after_metadata_identity_filter"] += 1
+        screening_counters["records_after_identity_filter"] += 1
+    if screen["metadata_identity_pass"] and screen["domain_pass"]:
+        screening_counters["records_after_domain_filter"] += 1
+    if screen["metadata_identity_pass"] and screen["domain_pass"] and screen["directness_pass"]:
+        screening_counters["records_after_directness_prefilter"] += 1
+    if screen["skip_reason"] == "wrong_identity":
+        screening_counters["fresh_records_rejected_metadata"] += 1
+        screening_counters["fresh_records_wrong_identity"] += 1
+        screening_counters["pdfs_skipped_identity_not_exact"] += 1
+    elif screen["skip_reason"] == "tool_component":
+        screening_counters["fresh_records_rejected_metadata"] += 1
+        screening_counters["fresh_records_tool_component"] += 1
+        screening_counters["pdfs_skipped_identity_not_exact"] += 1
+        screening_counters["pdfs_skipped_tool_component"] += 1
+    elif screen["skip_reason"] == "family_background":
+        screening_counters["fresh_records_rejected_metadata"] += 1
+        screening_counters["fresh_records_family_background"] += 1
+        screening_counters["pdfs_skipped_identity_not_exact"] += 1
+        screening_counters["pdfs_skipped_family_background"] += 1
+    elif screen["skip_reason"] == "wrong_domain":
+        screening_counters["fresh_records_wrong_domain"] += 1
+        screening_counters["pdfs_skipped_wrong_domain"] += 1
+    elif screen["skip_reason"] == "no_directness":
+        screening_counters["fresh_records_context_only"] += 1
+        screening_counters["pdfs_skipped_no_directness"] += 1
+        screening_counters["pdfs_skipped_context_only"] += 1
+    elif screen["skip_reason"] == "no_expected_confidence_gain":
+        screening_counters["fresh_records_rejected_metadata"] += 1
+        screening_counters["fresh_records_low_expected_gain"] += 1
+    else:
+        screening_counters["fresh_records_direct_candidates"] += 1
+        if screen["selected_for_expensive_fulltext"]:
+            screening_counters["records_selected_for_pdf"] += 1
+            screening_counters["fresh_records_selected_for_pdf"] += 1
+
+    if screen["skip_reason"]:
+        record["pdf_required"] = False
+        record["pdf_reason"] = f"Skipped before full-text/PDF work: {screen['skip_reason']}."
+        record["processing_elapsed_seconds"] = round(time.time() - process_started, 3)
+        rejected_records.append(record)
+        return record_index
 
     print(
         f"  Accepted {record.get('database')} [{scope}] "
@@ -1781,17 +2709,33 @@ def process_record(record, raw_record, sample, score_json, record_index, seen_ke
         f"{record.get('title')}"
     )
 
+    download_started = time.time()
     record = try_download_for_record(
         record=record,
         raw_europe_pmc_record=raw_record,
         record_index=record_index
     )
+    record["download_elapsed_seconds"] = round(time.time() - download_started, 3)
+    if record.get("full_text_downloaded"):
+        screening_counters["fulltexts_downloaded"] += 1
+    if record.get("full_text_kind") == "pdf":
+        screening_counters["pdfs_downloaded"] += 1
 
     # Reclassify after automatic PDF download, because downloaded PDFs mean manual download is not needed.
     record = classify_abstract_sufficiency(record, sample, score_json)
 
     abstract_path = save_abstract(record, record_index)
     record["local_abstract_path"] = str(abstract_path)
+    try:
+        registry_payload = evidence_registry.store_record(
+            PAPERS_CACHE_DIR,
+            record,
+            abstract_text=abstract_path.read_text(encoding="utf-8"),
+        )
+        EVIDENCE_REGISTRY_STATS["registry_writes"] += 1
+        record["paper_registry_record"] = registry_payload.get("paper_id")
+    except Exception as exc:
+        record["paper_registry_error"] = str(exc)
 
     if "_raw_europe_pmc_record" in record:
         record.pop("_raw_europe_pmc_record", None)
@@ -1799,121 +2743,427 @@ def process_record(record, raw_record, sample, score_json, record_index, seen_ke
     if not record.get("full_text_downloaded"):
         missing_full_text.append(record)
 
+    record["processing_elapsed_seconds"] = round(time.time() - process_started, 3)
     accepted_records.append(record)
     return record_index + 1
 
 
-def fetch_for_score(score_file: Path, max_results_per_query: int, reset: bool, top_missing: int):
+def process_query_records(
+    records,
+    raw_record_lookup,
+    sample,
+    score_json,
+    record_index,
+    seen_keys,
+    accepted_records,
+    rejected_records,
+    missing_full_text,
+    screening_counters,
+    metadata_registry=None,
+):
+    """Process one backend response and return measured novelty for its query."""
+    prior_seen_keys = set(seen_keys)
+    accepted_before = len(accepted_records)
+    rejected_before = len(rejected_records)
+    duplicate_record_count = 0
+    seen_during_query = set(prior_seen_keys)
+    for record in records:
+        key = (
+            record.get("doi")
+            or record.get("pmid")
+            or record.get("pmcid")
+            or record.get("title")
+        )
+        if key and key in seen_during_query:
+            duplicate_record_count += 1
+        elif key:
+            seen_during_query.add(key)
+        raw_record = raw_record_lookup(record) if raw_record_lookup else None
+        record_index = process_record(
+            record,
+            raw_record,
+            sample,
+            score_json,
+            record_index,
+            seen_keys,
+            accepted_records,
+            rejected_records,
+            missing_full_text,
+            screening_counters,
+            metadata_registry,
+        )
+
+    new_rows = accepted_records[accepted_before:] + rejected_records[rejected_before:]
+    # A registry hit is already known evidence. It is reported for provenance,
+    # but does not count as new search yield or a new survivor.
+    novel_rows = [row for row in new_rows if row.get("paper_registry_status") != "hit"]
+    cached_source_ids = sorted({
+        str(row.get("paper_registry_id"))
+        for row in new_rows
+        if row.get("paper_registry_status") == "hit" and row.get("paper_registry_id")
+    })
+    duplicate_record_count += len(cached_source_ids)
+    identity_survivors = sum(
+        1 for row in novel_rows
+        if (row.get("pre_pdf_screen") or {}).get("metadata_identity_pass")
+    )
+    directness_survivors = sum(
+        1 for row in novel_rows
+        if (row.get("pre_pdf_screen") or {}).get("metadata_identity_pass")
+        and (row.get("pre_pdf_screen") or {}).get("domain_pass")
+        and (row.get("pre_pdf_screen") or {}).get("directness_pass")
+    )
+    return record_index, {
+        "new_unique_records": len(novel_rows),
+        "new_identity_survivors": identity_survivors,
+        "new_directness_survivors": directness_survivors,
+        "duplicate_record_count": duplicate_record_count,
+        "cached_source_ids": cached_source_ids,
+        "cached_source_id_count": len(cached_source_ids),
+    }
+
+
+def annotate_record_origin(record: dict, run_id: str = None, origin: str = "current_fetch", backend_request_id: str = None) -> dict:
+    """Stamp occurrence lineage before any evidence or counter projection."""
+    query_text = record.get("query") or record.get("logical_query_text") or ""
+    normalized_query_hash = record.get("normalized_query_hash") or hashlib.sha256(
+        query_utils.normalize_query_text(query_text).encode("utf-8")
+    ).hexdigest()
+    logical_id = record.get("logical_query_id") or query_utils.logical_query_id({
+        "candidate_id": record.get("candidate_id"),
+        "primary_leaf_claim_id": record.get("primary_leaf_claim_id") or record.get("leaf_claim_id"),
+        "leaf_claim_id": record.get("leaf_claim_id"),
+        "slot_id": record.get("slot_id"),
+        "normalized_query_hash": normalized_query_hash,
+        "strategy_class": record.get("strategy_class") or "deterministic_base_search",
+        "triggered_by_claim_id": record.get("triggered_by_claim_id"),
+        "evidence_request_id": record.get("evidence_request_id"),
+        "query_iteration": record.get("query_iteration"),
+        "europe_pmc_query": query_text,
+        "pubmed_query": query_text,
+    })
+    backend = record.get("database") or record.get("source") or "unknown_backend"
+    backend_id = backend_request_id or record.get("backend_request_id") or "backend-" + hashlib.sha256(
+        f"{logical_id or ''}|{backend}|{record.get('query_hash') or record.get('query') or ''}".encode("utf-8")
+    ).hexdigest()[:20]
+    canonical_id = record.get("canonical_record_id") or record.get("paper_registry_id")
+    if not canonical_id:
+        canonical_id = evidence_registry.canonical_paper_id(record)
+    record.update({
+        "run_id": run_id or record.get("run_id"),
+        "origin": origin,
+        "logical_query_id": logical_id,
+        "backend_request_id": backend_id,
+        "canonical_record_id": str(canonical_id),
+    })
+    return record
+
+
+def fetch_for_score(
+    score_file: Path,
+    max_results_per_query: int,
+    reset: bool,
+    top_missing: int,
+    auto_dir: Path = None,
+    query_plan: Path = None,
+    targeted_only: bool = False,
+    max_queries_per_claim: int = 5,
+    refresh_literature_cache: bool = False,
+    no_literature_cache: bool = False,
+    identity_bootstrap_enabled: bool = False,
+    run_id: str = None,
+):
+    global AUTO_DIR, LITERATURE_CACHE_ENABLED, LITERATURE_REFRESH_CACHE
+    global LITERATURE_CACHE_STATS, EVIDENCE_REGISTRY_STATS
+    previous_auto_dir = AUTO_DIR
+    previous_literature_cache_enabled = LITERATURE_CACHE_ENABLED
+    previous_literature_refresh_cache = LITERATURE_REFRESH_CACHE
+    previous_literature_cache_stats = dict(LITERATURE_CACHE_STATS)
+    previous_registry_stats = dict(EVIDENCE_REGISTRY_STATS)
+    LITERATURE_CACHE_STATS = {
+        "query_cache_hits": 0,
+        "query_cache_misses": 0,
+        "query_cache_writes": 0,
+        "query_cache_invalidated": 0,
+    }
+    EVIDENCE_REGISTRY_STATS = {
+        "registry_hits": 0,
+        "registry_misses": 0,
+        "registry_writes": 0,
+    }
+    LITERATURE_CACHE_ENABLED = not bool(no_literature_cache)
+    LITERATURE_REFRESH_CACHE = bool(refresh_literature_cache)
+    if auto_dir is not None:
+        AUTO_DIR = Path(auto_dir)
+
     if reset:
-        reset_current_dir()
+        reset_current_dir(AUTO_DIR)
     else:
-        ensure_dirs()
+        ensure_dirs(AUTO_DIR)
 
     score_json = load_score(score_file)
     sample = score_json.get("sample", score_file.stem.replace("_score", "unknown"))
 
-    query_pairs = build_queries(score_json)
+    identity_bootstrap = (
+        bootstrap_candidate_identity(sample, AUTO_DIR)
+        if identity_bootstrap_enabled
+        else {"status": "not_requested", "identity_call_count": 0, "cache_reused": False}
+    )
+    score_json["_identity_bootstrap"] = identity_bootstrap
+
+    planned_query_pairs = build_query_pairs(
+        score_json,
+        query_plan=query_plan,
+        targeted_only=targeted_only,
+        max_queries_per_claim=max_queries_per_claim,
+    )
+    query_pairs, query_deduplication = query_utils.deduplicate_query_pairs(
+        planned_query_pairs,
+        max_results=max_results_per_query,
+    )
 
     accepted_records = []
     rejected_records = []
     missing_full_text = []
     fetch_log = []
+    screening_counters = new_pre_pdf_counters()
+    metadata_registry = {}
 
     seen_keys = set()
     record_index = 1
+    cumulative_raw_records = 0
+    cumulative_duplicate_records = 0
+    cumulative_new_unique_records = 0
+    cumulative_new_identity_survivors = 0
+    cumulative_new_directness_survivors = 0
+    novelty_stop_reason = None
 
     print(f"\nSample: {sample}")
-    print(f"Total query pairs: {len(query_pairs)}")
+    print(f"Total query pairs: {len(planned_query_pairs)}")
+    print(
+        "Unique database queries after dedupe: "
+        f"{query_deduplication['unique_queries']} "
+        f"(deduplicated {query_deduplication['deduplicated_queries']})"
+    )
 
     for q in query_pairs:
         print(f"- {q['label']}")
 
-    for query_obj in query_pairs:
+    for query_index, query_obj in enumerate(query_pairs):
         label = query_obj["label"]
         epmc_query = query_obj["europe_pmc_query"]
         pubmed_query = query_obj["pubmed_query"]
 
+        if novelty_stop_reason:
+            for database, query in (("Europe PMC", epmc_query), ("PubMed", pubmed_query)):
+                fetch_log.append({
+                    "database": database,
+                    "query_label": label,
+                    "query": query,
+                    "status": "skipped_saturation",
+                    "executed": False,
+                    "planned": True,
+                    "attempt_count": 0,
+                    "result_count": 0,
+                    "elapsed_seconds": 0.0,
+                    "skip_reason": novelty_stop_reason,
+                    "new_unique_records": 0,
+                    "new_identity_survivors": 0,
+                    "new_directness_survivors": 0,
+                    "duplicate_record_count": 0,
+                    "cached_source_ids": [],
+                    "evidence_request_id": query_obj.get("evidence_request_id"),
+                    "triggered_by_claim_id": query_obj.get("triggered_by_claim_id"),
+                    "leaf_claim_id": query_obj.get("leaf_claim_id"),
+                    "triggered_by_claim_type": query_obj.get("triggered_by_claim_type"),
+                    "evidence_need": query_obj.get("evidence_need"),
+                    "query_iteration": query_obj.get("query_iteration"),
+                    "slot_id": query_obj.get("slot_id"),
+                    "logical_query_id": query_obj.get("logical_query_id"),
+                    "logical_query_text": query_obj.get("logical_query_text"),
+                    "candidate_id": query_obj.get("candidate_id"),
+                    "primary_leaf_claim_id": query_obj.get("primary_leaf_claim_id") or query_obj.get("leaf_claim_id"),
+                    "required_domain": query_obj.get("required_domain") or query_obj.get("evidence_domain"),
+                    "strategy_class": query_obj.get("strategy_class") or "deterministic_base_search",
+                    "normalized_query_hash": query_obj.get("normalized_query_hash"),
+                    "target_leaf_claim_ids": query_obj.get("target_leaf_claim_ids") or [query_obj.get("leaf_claim_id")],
+                })
+            continue
+
         print(f"\nSearching Europe PMC [{label}]: {epmc_query}")
 
         epmc_results = []
+        epmc_started = time.time()
+        epmc_elapsed = 0.0
+        epmc_error = None
         try:
             epmc_results = search_europe_pmc(epmc_query, page_size=max_results_per_query)
+            epmc_elapsed = round(time.time() - epmc_started, 3)
             print(f"  Europe PMC results found: {len(epmc_results)}")
         except Exception as e:
+            epmc_elapsed = round(time.time() - epmc_started, 3)
             print(f"  Europe PMC search failed: {e}")
-            fetch_log.append({
-                "database": "Europe PMC",
-                "query_label": label,
-                "query": epmc_query,
-                "status": "search_failed",
-                "error": str(e)
-            })
+            epmc_error = str(e)
 
-        fetch_log.append({
+        epmc_log = {
             "database": "Europe PMC",
             "query_label": label,
             "query": epmc_query,
-            "status": "searched",
-            "result_count": len(epmc_results)
-        })
+            "status": "search_failed" if epmc_error else "searched",
+            "result_count": len(epmc_results),
+            "elapsed_seconds": epmc_elapsed,
+            "evidence_request_id": query_obj.get("evidence_request_id"),
+            "triggered_by_claim_id": query_obj.get("triggered_by_claim_id"),
+            "leaf_claim_id": query_obj.get("leaf_claim_id"),
+            "triggered_by_claim_type": query_obj.get("triggered_by_claim_type"),
+            "evidence_need": query_obj.get("evidence_need"),
+            "query_iteration": query_obj.get("query_iteration"),
+            "slot_id": query_obj.get("slot_id"),
+            "logical_query_id": query_obj.get("logical_query_id"),
+            "logical_query_text": query_obj.get("logical_query_text"),
+            "candidate_id": query_obj.get("candidate_id"),
+            "primary_leaf_claim_id": query_obj.get("primary_leaf_claim_id") or query_obj.get("leaf_claim_id"),
+            "required_domain": query_obj.get("required_domain") or query_obj.get("evidence_domain"),
+            "strategy_class": query_obj.get("strategy_class") or "deterministic_base_search",
+            "normalized_query_hash": query_obj.get("normalized_query_hash"),
+            "target_leaf_claim_ids": query_obj.get("target_leaf_claim_ids") or [query_obj.get("leaf_claim_id")],
+                    "error": epmc_error,
+                    "executed": True,
+                    "attempt_count": 1,
+                    "planned": True,
+        }
 
         time.sleep(0.3)
 
+        epmc_normalized_records = []
+        epmc_raw_by_record = {}
         for raw_record in epmc_results:
             record = normalize_europe_pmc_record(raw_record, label, epmc_query)
-            record_index = process_record(
-                record,
-                raw_record,
-                sample,
-                score_json,
-                record_index,
-                seen_keys,
-                accepted_records,
-                rejected_records,
-                missing_full_text
-            )
+            record.update({
+                "triggered_by_claim_id": query_obj.get("triggered_by_claim_id"),
+                "leaf_claim_id": query_obj.get("leaf_claim_id"),
+                "evidence_request_id": query_obj.get("evidence_request_id"),
+                "triggered_by_claim_type": query_obj.get("triggered_by_claim_type"),
+                "evidence_need": query_obj.get("evidence_need"),
+                "query_iteration": query_obj.get("query_iteration"),
+                "slot_id": query_obj.get("slot_id"),
+                "logical_query_id": query_obj.get("logical_query_id"),
+                "candidate_id": query_obj.get("candidate_id"),
+                "primary_leaf_claim_id": query_obj.get("primary_leaf_claim_id") or query_obj.get("leaf_claim_id"),
+                "target_leaf_claim_ids": query_obj.get("target_leaf_claim_ids") or [query_obj.get("leaf_claim_id")],
+                "required_domain": query_obj.get("required_domain") or query_obj.get("evidence_domain"),
+                "strategy_class": query_obj.get("strategy_class") or "deterministic_base_search",
+                "normalized_query_hash": query_obj.get("normalized_query_hash"),
+                "expected_confidence_gain": query_obj.get("expected_confidence_gain"),
+            })
+            epmc_normalized_records.append(record)
+            epmc_raw_by_record[id(record)] = raw_record
+        record_index, epmc_novelty = process_query_records(
+            epmc_normalized_records,
+            lambda record: epmc_raw_by_record.get(id(record)),
+            sample, score_json, record_index, seen_keys, accepted_records,
+            rejected_records, missing_full_text, screening_counters,
+            metadata_registry,
+        )
+        epmc_log.update(epmc_novelty)
+        fetch_log.append(epmc_log)
 
         print(f"Searching PubMed [{label}]: {pubmed_query}")
 
         pubmed_records = []
+        pubmed_started = time.time()
+        pubmed_elapsed = 0.0
+        pubmed_error = None
         try:
             pubmed_records = pubmed_search_and_fetch(pubmed_query, retmax=max_results_per_query)
+            pubmed_elapsed = round(time.time() - pubmed_started, 3)
             print(f"  PubMed records found: {len(pubmed_records)}")
         except Exception as e:
+            pubmed_elapsed = round(time.time() - pubmed_started, 3)
             print(f"  PubMed search failed: {e}")
-            fetch_log.append({
-                "database": "PubMed",
-                "query_label": label,
-                "query": pubmed_query,
-                "status": "search_failed",
-                "error": str(e)
-            })
+            pubmed_error = str(e)
 
-        fetch_log.append({
+        pubmed_log = {
             "database": "PubMed",
             "query_label": label,
             "query": pubmed_query,
-            "status": "searched",
-            "result_count": len(pubmed_records)
-        })
+            "status": "search_failed" if pubmed_error else "searched",
+            "result_count": len(pubmed_records),
+            "elapsed_seconds": pubmed_elapsed,
+            "evidence_request_id": query_obj.get("evidence_request_id"),
+                "triggered_by_claim_id": query_obj.get("triggered_by_claim_id"),
+                "leaf_claim_id": query_obj.get("leaf_claim_id"),
+            "triggered_by_claim_type": query_obj.get("triggered_by_claim_type"),
+            "evidence_need": query_obj.get("evidence_need"),
+            "query_iteration": query_obj.get("query_iteration"),
+            "slot_id": query_obj.get("slot_id"),
+            "logical_query_id": query_obj.get("logical_query_id"),
+            "logical_query_text": query_obj.get("logical_query_text"),
+            "candidate_id": query_obj.get("candidate_id"),
+            "primary_leaf_claim_id": query_obj.get("primary_leaf_claim_id") or query_obj.get("leaf_claim_id"),
+            "required_domain": query_obj.get("required_domain") or query_obj.get("evidence_domain"),
+            "strategy_class": query_obj.get("strategy_class") or "deterministic_base_search",
+            "normalized_query_hash": query_obj.get("normalized_query_hash"),
+            "target_leaf_claim_ids": query_obj.get("target_leaf_claim_ids") or [query_obj.get("leaf_claim_id")],
+            "error": pubmed_error,
+            "executed": True,
+            "attempt_count": 1,
+            "planned": True,
+        }
 
         time.sleep(0.34)
 
         for record in pubmed_records:
             record["query_label"] = label
             record["query"] = pubmed_query
+            record["evidence_request_id"] = query_obj.get("evidence_request_id")
+            record["triggered_by_claim_id"] = query_obj.get("triggered_by_claim_id")
+            record["leaf_claim_id"] = query_obj.get("leaf_claim_id")
+            record["triggered_by_claim_type"] = query_obj.get("triggered_by_claim_type")
+            record["evidence_need"] = query_obj.get("evidence_need")
+            record["query_iteration"] = query_obj.get("query_iteration")
+            record["slot_id"] = query_obj.get("slot_id")
+            record["logical_query_id"] = query_obj.get("logical_query_id")
+            record["candidate_id"] = query_obj.get("candidate_id")
+            record["primary_leaf_claim_id"] = query_obj.get("primary_leaf_claim_id") or query_obj.get("leaf_claim_id")
+            record["target_leaf_claim_ids"] = query_obj.get("target_leaf_claim_ids") or [query_obj.get("leaf_claim_id")]
+            record["required_domain"] = query_obj.get("required_domain") or query_obj.get("evidence_domain")
+            record["strategy_class"] = query_obj.get("strategy_class") or "deterministic_base_search"
+            record["normalized_query_hash"] = query_obj.get("normalized_query_hash")
+            record["expected_confidence_gain"] = query_obj.get("expected_confidence_gain")
 
-            record_index = process_record(
-                record,
-                None,
-                sample,
-                score_json,
-                record_index,
-                seen_keys,
-                accepted_records,
-                rejected_records,
-                missing_full_text
-            )
+        record_index, pubmed_novelty = process_query_records(
+            pubmed_records,
+            None,
+            sample, score_json, record_index, seen_keys, accepted_records,
+            rejected_records, missing_full_text, screening_counters,
+            metadata_registry,
+        )
+        pubmed_log.update(pubmed_novelty)
+        fetch_log.append(pubmed_log)
+
+        pair_raw = int(epmc_log.get("result_count") or 0) + int(pubmed_log.get("result_count") or 0)
+        pair_duplicates = int(epmc_log.get("duplicate_record_count") or 0) + int(pubmed_log.get("duplicate_record_count") or 0)
+        pair_new_unique = int(epmc_log.get("new_unique_records") or 0) + int(pubmed_log.get("new_unique_records") or 0)
+        pair_new_identity = int(epmc_log.get("new_identity_survivors") or 0) + int(pubmed_log.get("new_identity_survivors") or 0)
+        pair_new_directness = int(epmc_log.get("new_directness_survivors") or 0) + int(pubmed_log.get("new_directness_survivors") or 0)
+        cumulative_raw_records += pair_raw
+        cumulative_duplicate_records += pair_duplicates
+        cumulative_new_unique_records += pair_new_unique
+        cumulative_new_identity_survivors += pair_new_identity
+        cumulative_new_directness_survivors += pair_new_directness
+        cumulative_duplicate_rate = cumulative_duplicate_records / cumulative_raw_records if cumulative_raw_records else 0.0
+        if (
+            query_index + 1 < len(query_pairs)
+            and cumulative_raw_records >= 10
+            and cumulative_duplicate_rate >= 0.70
+            and pair_new_unique == 0
+            and cumulative_new_identity_survivors == 0
+            and cumulative_new_directness_survivors == 0
+        ):
+            novelty_stop_reason = "duplicate_saturation_zero_novelty"
+            epmc_log["novelty_stop"] = True
+            pubmed_log["novelty_stop"] = True
 
     for r in missing_full_text:
         classify_abstract_sufficiency(r, sample, score_json)
@@ -1941,10 +3191,68 @@ def fetch_for_score(score_file: Path, max_results_per_query: int, reset: bool, t
         limit=top_missing
     )
 
+    screening_counters["raw_records_found"] = sum(int(row.get("result_count") or 0) for row in fetch_log)
+    fresh_record_fate_counts = terminal_fresh_record_fate_counts(screening_counters)
+    for record in accepted_records + rejected_records + abstract_sufficient_records + pdf_required_records:
+        annotate_record_origin(record, run_id=run_id, origin="current_fetch")
+    for log in fetch_log:
+        log.setdefault("run_id", run_id)
+        log.setdefault("origin", "current_fetch")
+        log.setdefault("backend_request_id", "backend-" + hashlib.sha256(
+            f"{log.get('logical_query_id') or ''}|{log.get('database') or ''}|{log.get('query') or ''}".encode("utf-8")
+        ).hexdigest()[:20])
+
+    all_processed_records = accepted_records + rejected_records
+    metadata_conflict_records = [
+        record for record in all_processed_records
+        if record.get("metadata_conflict") is True
+    ]
+    novelty_summary = {
+        "raw_records_seen": cumulative_raw_records,
+        "duplicate_records_seen": cumulative_duplicate_records,
+        "duplicate_rate": cumulative_duplicate_records / cumulative_raw_records if cumulative_raw_records else 0.0,
+        "new_unique_records": cumulative_new_unique_records,
+        "new_identity_survivors": cumulative_new_identity_survivors,
+        "new_directness_survivors": cumulative_new_directness_survivors,
+        "stopped_early_for_saturation": bool(novelty_stop_reason),
+        "stop_reason": novelty_stop_reason,
+    }
     metadata = {
         "sample": sample,
+        "run_id": run_id,
+        "origin_policy": "current_fetch_records_are_never_reused_history",
         "score_file": str(score_file),
         "query_pairs": query_pairs,
+        "query_deduplication": query_deduplication,
+        "identity_bootstrap": identity_bootstrap,
+        "query_novelty": novelty_summary,
+        "query_plan": str(query_plan) if query_plan else None,
+        "targeted_only": targeted_only,
+        "max_queries_per_claim": max_queries_per_claim,
+        "literature_cache": {
+            "enabled": LITERATURE_CACHE_ENABLED,
+            "refresh": LITERATURE_REFRESH_CACHE,
+            "cache_dir": str(LITERATURE_CACHE_DIR) if LITERATURE_CACHE_ENABLED else None,
+            "query_plan_version": LITERATURE_QUERY_PLAN_VERSION,
+            "stats": dict(LITERATURE_CACHE_STATS),
+        },
+        "paper_registry": {
+            "enabled": True,
+            "cache_dir": str(PAPERS_CACHE_DIR),
+            "stats": dict(EVIDENCE_REGISTRY_STATS),
+        },
+        "pre_pdf_counters": dict(screening_counters),
+        "fresh_record_fate_counts": fresh_record_fate_counts,
+        "metadata_integrity": {
+            "records_checked": len(all_processed_records),
+            "conflict_count": len(metadata_conflict_records),
+            "conflict_record_ids": sorted({
+                str(record.get("paper_registry_id") or evidence_registry.canonical_paper_id(record))
+                for record in metadata_conflict_records
+            }),
+            "conflicts_blocked_from_external_evidence": True,
+            "positional_metadata_merge_used": False,
+        },
         "accepted_count": len(accepted_records),
         "rejected_count": len(rejected_records),
         "missing_full_text_count": len(missing_full_text),
@@ -1953,7 +3261,9 @@ def fetch_for_score(score_file: Path, max_results_per_query: int, reset: bool, t
         "abstract_sufficient_count": len(abstract_sufficient_records),
         "pdf_required_count": len(pdf_required_records),
         "pdf_required_top_count": len(pdf_required_top_records),
+        **dict(screening_counters),
         "records": accepted_records,
+        "record_occurrence_ledger": all_processed_records,
         "abstract_sufficient_records": abstract_sufficient_records,
         "pdf_required_top_records": pdf_required_top_records,
         "pdf_required_all_records": pdf_required_records,
@@ -2014,6 +3324,193 @@ def fetch_for_score(score_file: Path, max_results_per_query: int, reset: bool, t
     print(f"Auto evidence folder: {AUTO_DIR}")
     print(f"Archived copy: {archive_sample_dir}")
 
+    summary = {
+        "sample": sample,
+        "run_id": run_id,
+        "origin_policy": "current_fetch_records_are_never_reused_history",
+        "score_file": str(score_file),
+        "auto_evidence_dir": str(AUTO_DIR),
+        "archive_dir": str(archive_sample_dir),
+        "literature_cache": {
+            "enabled": LITERATURE_CACHE_ENABLED,
+            "refresh": LITERATURE_REFRESH_CACHE,
+            "cache_dir": str(LITERATURE_CACHE_DIR) if LITERATURE_CACHE_ENABLED else None,
+            "query_plan_version": LITERATURE_QUERY_PLAN_VERSION,
+            "stats": dict(LITERATURE_CACHE_STATS),
+        },
+        "query_deduplication": query_deduplication,
+        "query_novelty": novelty_summary,
+        "paper_registry": {
+            "enabled": True,
+            "cache_dir": str(PAPERS_CACHE_DIR),
+            "stats": dict(EVIDENCE_REGISTRY_STATS),
+        },
+        "accepted_count": len(accepted_records),
+        "rejected_count": len(rejected_records),
+        "missing_full_text_count": len(missing_full_text),
+        "abstract_sufficient_count": len(abstract_sufficient_records),
+        "pdf_required_count": len(pdf_required_records),
+        "pdf_required_top_count": len(pdf_required_top_records),
+        "pre_pdf_counters": dict(screening_counters),
+        "fresh_record_fate_counts": fresh_record_fate_counts,
+        "metadata_integrity": {
+            "records_checked": len(all_processed_records),
+            "conflict_count": len(metadata_conflict_records),
+            "conflicts_blocked_from_external_evidence": True,
+            "positional_metadata_merge_used": False,
+        },
+        **dict(screening_counters),
+    }
+
+    if auto_dir is not None:
+        AUTO_DIR = previous_auto_dir
+    LITERATURE_CACHE_ENABLED = previous_literature_cache_enabled
+    LITERATURE_REFRESH_CACHE = previous_literature_refresh_cache
+    LITERATURE_CACHE_STATS = previous_literature_cache_stats
+    EVIDENCE_REGISTRY_STATS = previous_registry_stats
+
+    return summary
+
+
+def score_sample_name(score_file: Path) -> str:
+    try:
+        score_json = load_score(score_file)
+        return score_json.get("sample") or score_file.stem.replace("_score", "")
+    except Exception:
+        return score_file.stem.replace("_score", "")
+
+
+def discover_report_score_files(reports_dir: Path):
+    reports_dir = Path(reports_dir)
+    return sorted(p for p in reports_dir.glob("*_score.json") if p.is_file())
+
+
+def _fetch_for_score_worker(args):
+    score_file, max_results_per_query, reset, top_missing, auto_dir, refresh_literature_cache, no_literature_cache = args
+    return fetch_for_score(
+        score_file=Path(score_file),
+        max_results_per_query=max_results_per_query,
+        reset=reset,
+        top_missing=top_missing,
+        auto_dir=Path(auto_dir),
+        refresh_literature_cache=refresh_literature_cache,
+        no_literature_cache=no_literature_cache,
+    )
+
+
+def fetch_all_reports(
+    reports_dir: Path,
+    max_results_per_query: int,
+    reset: bool,
+    top_missing: int,
+    workers: int,
+    refresh_literature_cache: bool = False,
+    no_literature_cache: bool = False,
+):
+    score_files = discover_report_score_files(reports_dir)
+    if not score_files:
+        raise FileNotFoundError(f"No *_score.json files found in {reports_dir}")
+
+    worker_count = max(1, min(int(workers or 1), len(score_files)))
+    BATCH_RUNS_DIR.mkdir(parents=True, exist_ok=True)
+
+    jobs = []
+    for score_file in score_files:
+        sample = score_sample_name(score_file)
+        auto_dir = BATCH_RUNS_DIR / safe_filename(sample or score_file.stem)
+        jobs.append((
+            str(score_file),
+            max_results_per_query,
+            reset,
+            top_missing,
+            str(auto_dir),
+            refresh_literature_cache,
+            no_literature_cache,
+        ))
+
+    print(f"Fetching papers for {len(jobs)} report(s) from {reports_dir} with {worker_count} worker(s).")
+    print("Each phage writes to its own papers_auto/batch_runs/<sample> directory, then archives to papers_auto/archive/<sample>.")
+
+    summaries = []
+    failures = []
+    with ProcessPoolExecutor(max_workers=worker_count) as executor:
+        future_to_job = {
+            executor.submit(_fetch_for_score_worker, job): job
+            for job in jobs
+        }
+        for future in as_completed(future_to_job):
+            job = future_to_job[future]
+            score_file = job[0]
+            try:
+                summary = future.result()
+                summaries.append(summary)
+                print(
+                    f"Completed {summary['sample']}: accepted={summary['accepted_count']}, "
+                    f"pdf_required_top={summary['pdf_required_top_count']}, archive={summary['archive_dir']}"
+                )
+            except Exception as exc:
+                failures.append({"score_file": score_file, "error": str(exc)})
+                print(f"Failed {score_file}: {exc}")
+
+    batch_summary = {
+        "reports_dir": str(reports_dir),
+        "workers": worker_count,
+        "literature_cache": {
+            "enabled": not bool(no_literature_cache),
+            "refresh": bool(refresh_literature_cache),
+            "cache_dir": str(LITERATURE_CACHE_DIR) if not no_literature_cache else None,
+            "query_plan_version": LITERATURE_QUERY_PLAN_VERSION,
+        },
+        "query_deduplication": {
+            "planned_queries": sum(
+                s.get("query_deduplication", {}).get("planned_queries", 0)
+                for s in summaries
+            ),
+            "unique_queries": sum(
+                s.get("query_deduplication", {}).get("unique_queries", 0)
+                for s in summaries
+            ),
+            "deduplicated_queries": sum(
+                s.get("query_deduplication", {}).get("deduplicated_queries", 0)
+                for s in summaries
+            ),
+        },
+        "paper_registry": {
+            "cache_dir": str(PAPERS_CACHE_DIR),
+            "stats": {
+                "registry_hits": sum(
+                    s.get("paper_registry", {}).get("stats", {}).get("registry_hits", 0)
+                    for s in summaries
+                ),
+                "registry_misses": sum(
+                    s.get("paper_registry", {}).get("stats", {}).get("registry_misses", 0)
+                    for s in summaries
+                ),
+                "registry_writes": sum(
+                    s.get("paper_registry", {}).get("stats", {}).get("registry_writes", 0)
+                    for s in summaries
+                ),
+            },
+        },
+        "completed_count": len(summaries),
+        "failed_count": len(failures),
+        "completed": sorted(summaries, key=lambda item: item.get("sample", "")),
+        "failures": failures,
+    }
+    summary_path = BATCH_RUNS_DIR / "batch_summary.json"
+    summary_path.write_text(json.dumps(batch_summary, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    print("\nBatch fetch complete.")
+    print(f"Completed: {len(summaries)}")
+    print(f"Failed: {len(failures)}")
+    print(f"Batch summary: {summary_path}")
+
+    if failures:
+        failed = ", ".join(f["score_file"] for f in failures)
+        raise RuntimeError(f"Batch fetch failed for {len(failures)} report(s): {failed}")
+
+    return batch_summary
+
 
 # ============================================================
 # CLI
@@ -2021,16 +3518,42 @@ def fetch_for_score(score_file: Path, max_results_per_query: int, reset: bool, t
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Fetch papers for a phage score report.")
-    parser.add_argument("score_file", help="Path to score.json")
-    parser.add_argument("--max-results", type=int, default=8)
-    parser.add_argument("--top-missing", type=int, default=5)
-    parser.add_argument("--no-reset", action="store_true")
+    parser.add_argument("score_file", nargs="?", help="Path to score.json")
+    parser.add_argument("--all-reports", action="store_true", help="Fetch papers for every *_score.json in the reports folder concurrently.")
+    parser.add_argument("--reports-dir", default=str(REPORTS_DIR), help="Folder to scan when --all-reports is used.")
+    parser.add_argument("--workers", type=int, default=3, help="Concurrent report fetch workers for --all-reports.")
+    parser.add_argument("--max-results", type=int, default=8, help="Maximum Europe PMC/PubMed results to inspect per query. Default: 8.")
+    parser.add_argument("--top-missing", type=int, default=5, help="Maximum PDF-required records to put in the actionable top CSV. Default: 5.")
+    parser.add_argument("--no-reset", action="store_true", help="Append/reuse the current auto evidence folder instead of clearing it before this fetch.")
+    parser.add_argument("--query-plan", help="Path to outputs/<sample>_missing_evidence_requests.json for targeted fetching.")
+    parser.add_argument("--targeted-only", action="store_true", help="Run only query-plan searches and skip the broad query set.")
+    parser.add_argument("--max-queries-per-claim", type=int, default=5, help="Maximum suggested query-plan queries to run per claim.")
+    parser.add_argument("--refresh-literature-cache", action="store_true", help="Refresh cached PubMed/Europe PMC query results.")
+    parser.add_argument("--no-literature-cache", action="store_true", help="Disable PubMed/Europe PMC search-result cache for this run.")
 
     args = parser.parse_args()
 
-    fetch_for_score(
-        score_file=Path(args.score_file),
-        max_results_per_query=args.max_results,
-        reset=not args.no_reset,
-        top_missing=args.top_missing,
-    )
+    if args.all_reports:
+        fetch_all_reports(
+            reports_dir=Path(args.reports_dir),
+            max_results_per_query=args.max_results,
+            reset=not args.no_reset,
+            top_missing=args.top_missing,
+            workers=args.workers,
+            refresh_literature_cache=args.refresh_literature_cache,
+            no_literature_cache=args.no_literature_cache,
+        )
+    else:
+        if not args.score_file:
+            parser.error("score_file is required unless --all-reports is used")
+        fetch_for_score(
+            score_file=Path(args.score_file),
+            max_results_per_query=args.max_results,
+            reset=not args.no_reset,
+            top_missing=args.top_missing,
+            query_plan=Path(args.query_plan) if args.query_plan else None,
+            targeted_only=args.targeted_only,
+            max_queries_per_claim=args.max_queries_per_claim,
+            refresh_literature_cache=args.refresh_literature_cache,
+            no_literature_cache=args.no_literature_cache,
+        )
