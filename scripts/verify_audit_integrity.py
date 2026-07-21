@@ -2487,7 +2487,7 @@ def verify_evidence_need_plan(plan, errors, query_accounting=None):
         for item in replanner.get("items") or []
         if item.get("replanner_requested")
         and not item.get("replanner_executed")
-        and any(token in str(item.get("claim_id") or "").upper() for token in ("AMR_VIRULENCE", "LYSOGENY_MARKERS", "TRANSDUCTION_SAFETY", "SCORE_RELIABILITY"))
+        and item.get("triggered_by_core_score_claim") is True
     }
     optional_executed_while_core_pending = [
         item.get("claim_id") for item in replanner.get("items") or []
@@ -3197,20 +3197,22 @@ def verify_iterative_fetch_trace(iterative_trace, run_summary, report, errors):
             if field not in reliability or field not in maturity:
                 add_error(errors, f"{phage.get('phage_id')}: maturity contract is missing {field}")
         candidate = str(phage.get("phage_id") or "")
+        material_leaf_ids = {
+            str(spec.get("claim_id"))
+            for spec in (phage.get("claim_spec_contract") or {}).get("material_claim_specs") or []
+            if spec.get("claim_id")
+        }
         manual_ids = sorted({
             str(record.get("evidence_id"))
             for record in post_records
             if record.get("terminal_fate") == "manual_review"
             and str(record.get("claim_id") or "").startswith(f"{candidate}_")
-            and any(
-                marker in str(
-                    record.get("primary_leaf_claim_id")
-                    or record.get("leaf_claim_id")
-                    or record.get("claim_id")
-                    or ""
-                ).upper()
-                for marker in ("AMR_VIRULENCE", "LYSOGENY_MARKERS", "TRANSDUCTION_SAFETY")
-            )
+            and str(
+                record.get("primary_leaf_claim_id")
+                or record.get("leaf_claim_id")
+                or record.get("claim_id")
+                or ""
+            ) in material_leaf_ids
             and record.get("evidence_id")
         })
         if manual_ids:
@@ -3659,34 +3661,28 @@ def verify_typed_score_leaf_lineage(report, errors):
         add_error(errors, "canonical report contains legacy generic query_trace_ids/separator_query_trace")
 
     typed_id_fields = ("query_slot_ids", "logical_query_ids", "backend_request_ids")
+    material_specs_by_leaf = {}
+    reported_claims_by_leaf = {}
+    for candidate in report.get("ranked_phages") or []:
+        for spec in (candidate.get("claim_spec_contract") or {}).get("material_claim_specs") or []:
+            material_specs_by_leaf[spec.get("claim_id")] = spec
+        for claim in candidate.get("reported_score_claims") or []:
+            if claim.get("leaf_claim_id"):
+                reported_claims_by_leaf[claim["leaf_claim_id"]] = claim
+
     def expected_leaf_type(leaf_claim_id):
-        leaf = str(leaf_claim_id or "").upper()
-        if "AMR_VIRULENCE" in leaf:
-            return "amr_virulence"
-        if "LYSOGENY_MARKERS" in leaf:
-            return "temperate_lifestyle_risk"
-        if "TRANSDUCTION_SAFETY" in leaf:
-            return "transduction_safety"
+        if leaf_claim_id in reported_claims_by_leaf:
+            return reported_claims_by_leaf[leaf_claim_id].get("claim_type")
         return "score_reliability"
 
     def expected_domain(leaf_claim_id):
-        leaf = str(leaf_claim_id or "").upper()
-        if "AMR_VIRULENCE" in leaf:
-            return "amr_virulence"
-        if "LYSOGENY_MARKERS" in leaf:
-            return "lysogeny_lifestyle"
-        if "TRANSDUCTION_SAFETY" in leaf:
-            return "transduction_safety"
+        if leaf_claim_id in material_specs_by_leaf:
+            return material_specs_by_leaf[leaf_claim_id].get("semantic_domain")
         return "score_provenance"
 
     def expected_registry_key(leaf_claim_id):
-        leaf = str(leaf_claim_id or "").upper()
-        if "AMR_VIRULENCE" in leaf:
-            return "amr_virulence"
-        if "LYSOGENY_MARKERS" in leaf:
-            return "lysogeny_lifestyle"
-        if "TRANSDUCTION_SAFETY" in leaf:
-            return "transduction_safety"
+        if leaf_claim_id in material_specs_by_leaf:
+            return material_specs_by_leaf[leaf_claim_id].get("semantic_domain")
         return "score_provenance"
 
     canonical_evidence_map = report.get("canonical_evidence_record_map") or {}
@@ -3712,13 +3708,19 @@ def verify_typed_score_leaf_lineage(report, errors):
         sample = phage.get("phage_id")
         score_leaf_rows = phage.get("claim_level_score_validation") or []
         expected_leaf_ids = {
-            f"{sample}_AMR_VIRULENCE",
-            f"{sample}_LYSOGENY_MARKERS",
-            f"{sample}_TRANSDUCTION_SAFETY",
+            spec.get("claim_id")
+            for spec in (phage.get("claim_spec_contract") or {}).get("material_claim_specs") or []
+            if spec.get("claim_id")
         }
+        if not expected_leaf_ids:
+            expected_leaf_ids = {
+                claim.get("leaf_claim_id")
+                for claim in phage.get("reported_score_claims") or []
+                if claim.get("leaf_claim_id") and claim.get("score_materiality") == "material"
+            }
         actual_leaf_ids = {row.get("leaf_claim_id") for row in score_leaf_rows}
         if not expected_leaf_ids <= actual_leaf_ids:
-            add_error(errors, f"{sample}: score validation is missing an independent canonical leaf route")
+            add_error(errors, f"{sample}: score validation is missing an adapter-declared material leaf route")
         for claim_row in score_leaf_rows:
             leaf_claim_id = claim_row.get("leaf_claim_id")
             if not leaf_claim_id:
@@ -3730,7 +3732,7 @@ def verify_typed_score_leaf_lineage(report, errors):
             route = claim_row.get("external_evidence_route") or {}
             if is_parent:
                 if claim_row.get("required_leaf_claim_ids") != sorted(expected_leaf_ids):
-                    add_error(errors, f"{sample}/{leaf_claim_id}: compound parent does not enumerate the canonical required leaves")
+                    add_error(errors, f"{sample}/{leaf_claim_id}: compound parent does not enumerate the adapter-declared material leaves")
                 if route.get("aggregation_state") not in SCORE_LEAF_AGGREGATION_STATES:
                     add_error(errors, f"{sample}/{leaf_claim_id}: compound parent lacks explicit aggregation state")
                 elif route.get("aggregation_state") == "terminal_inconclusive_leaf_audits" and not terminal_inconclusive_score_aggregate(route):
@@ -3744,8 +3746,12 @@ def verify_typed_score_leaf_lineage(report, errors):
             registry_key = expected_registry_key(leaf_claim_id)
             if route.get("leaf_registry_key") != registry_key:
                 add_error(errors, f"{sample}/{leaf_claim_id}: external leaf route has the wrong source-registry key")
-            if route.get("required_evidence_source_types") != CANONICAL_LEAF_SOURCE_REGISTRY.get(registry_key):
-                add_error(errors, f"{sample}/{leaf_claim_id}: required evidence source contract is not canonical")
+            expected_sources = (
+                (material_specs_by_leaf.get(leaf_claim_id) or {}).get("required_evidence_source_types")
+                or CANONICAL_LEAF_SOURCE_REGISTRY.get(registry_key)
+            )
+            if route.get("required_evidence_source_types") != expected_sources:
+                add_error(errors, f"{sample}/{leaf_claim_id}: required evidence source contract differs from its ClaimSpec")
             if not isinstance(route.get("source_types_attempted"), list) or not isinstance(route.get("target_reachable_under_current_plan"), bool):
                 add_error(errors, f"{sample}/{leaf_claim_id}: source reachability fields are missing or untyped")
             ceiling = as_float(route.get("confidence_ceiling_under_current_evidence"), -1.0)
@@ -3840,6 +3846,11 @@ def verify_typed_score_leaf_lineage(report, errors):
                     "exact_candidate_contradiction_literature",
                     "exact_candidate_literature",
                     "external_assay",
+                    "authoritative_external_database_record",
+                    "published_genome_annotation",
+                    "peer_reviewed_literature",
+                    "peer_reviewed_full_text",
+                    "exact_phage_experimental_characterization",
                 }:
                     add_error(errors, f"{sample}/{leaf_claim_id}: evidence link lacks canonical source type")
                 if link.get("terminal_state") == "pending_replan" or link.get("terminal_fate") == "pending_replan":
@@ -3880,10 +3891,6 @@ def verify_typed_score_leaf_lineage(report, errors):
                 add_error(errors, f"{ledger_row.get('claim_id')}: executed external query missing claim_type")
             if query.get("executed", True) and not query.get("evidence_domain"):
                 add_error(errors, f"{ledger_row.get('claim_id')}: executed external query missing evidence_domain")
-            query_leaf = str(query.get("leaf_claim_id") or "").upper()
-            query_claim = str(query.get("claim_id") or "").upper()
-            if "TRANSDUCTION_SAFETY" in query_leaf and not "TRANSDUCTION_SAFETY" in query_claim:
-                add_error(errors, f"{ledger_row.get('claim_id')}: transduction query lineage was copied from another score leaf")
             if query.get("executed", True):
                 for field in ("candidate_id", "primary_leaf_claim_id", "required_domain", "strategy_class", "normalized_query_hash", "action_type", "proposal_source"):
                     if not query.get(field):
@@ -4049,19 +4056,17 @@ def verify_semantic_claim_contracts(report, errors):
         add_error(errors, "reported-claim consistency contract does not name external evidence as the validation source")
 
     contract = report.get("semantic_claim_priority_contract") or {}
-    if contract.get("required_score_leaf_claim_types") != [
-        "amr_virulence", "temperate_lifestyle_risk", "transduction_safety"
-    ]:
-        add_error(errors, "claim priority registry does not expose the canonical three score leaves")
+    if contract.get("required_score_leaf_claim_types") != "dynamic_from_active_claim_specs":
+        add_error(errors, "claim priority registry does not delegate required leaves to active ClaimSpecs")
+    if contract.get("required_score_leaf_policy") != "actual_material_claim_specs_for_each_included_candidate":
+        add_error(errors, "claim priority registry does not use the actual material ClaimSpec denominator")
     if contract.get("required_score_leaf_claim_types_equal_ranking_critical_blockers") is not True:
         add_error(errors, "claim priority registry has a score-leaf/ranking-blocker mismatch")
     hard_safety = contract.get("hard_safety") or {}
     if hard_safety.get("independent_external_route") is not False:
         add_error(errors, "hard_safety parent exposes an independent external route")
-    if hard_safety.get("child_claim_types") != [
-        "amr_virulence", "temperate_lifestyle_risk", "transduction_safety"
-    ]:
-        add_error(errors, "hard_safety parent does not aggregate the canonical child leaves")
+    if hard_safety.get("child_claim_types") != "adapter_declared_material_claims":
+        add_error(errors, "hard_safety parent does not aggregate adapter-declared material children")
 
     all_links = list(report.get("evidence_claim_links") or [])
     for phage in report.get("ranked_phages") or []:

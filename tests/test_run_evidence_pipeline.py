@@ -149,6 +149,18 @@ class RunEvidencePipelineTests(unittest.TestCase):
 
         def fake_run_audit(score_file, **kwargs):
             calls.append(("audit", Path(score_file).name))
+            sample = Path(score_file).stem.replace("_score", "")
+            (outputs / f"{sample}_missing_evidence_requests.json").write_text(
+                json.dumps({
+                    "sample": sample,
+                    "score_file": str(score_file),
+                    "requests": [
+                        {"claim_id": f"{sample}_AMR_VIRULENCE", "status": "satisfied"},
+                        {"claim_id": f"{sample}_LYSOGENY_MARKERS", "status": "satisfied"},
+                    ],
+                }),
+                encoding="utf-8",
+            )
 
         def fake_compare(outputs_dir, **kwargs):
             calls.append(("compare", str(outputs_dir)))
@@ -467,7 +479,12 @@ class RunEvidencePipelineTests(unittest.TestCase):
         self.assertTrue(summary["phases"]["post_fetch_audit"]["skipped"])
         self.assertEqual(summary["phases"]["post_fetch_audit"]["reason"], "No targeted fetch accepted claim-affecting records.")
         self.assertEqual(summary["phases"]["targeted_fetch"]["reaudit_score_files"], [])
-        self.assertEqual(fetch_manifest["attempts"][0]["status"], "no_useful_records")
+        therapy_attempts = [
+            attempt for attempt in fetch_manifest["attempts"]
+            if attempt.get("evidence_request_id") == "req-therapy"
+        ]
+        self.assertTrue(therapy_attempts)
+        self.assertEqual(therapy_attempts[0]["status"], "no_useful_records")
 
     def test_plan_only_requests_distinguish_fetchable_and_non_fetchable_gaps(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -517,10 +534,10 @@ class RunEvidencePipelineTests(unittest.TestCase):
 
         sample_plan = plan["samples"][0]
         self.assertEqual(plan["targeted_fetch_required_count"], 1)
-        self.assertEqual(sample_plan["request_type_counts"]["fetchable_literature_gap"], 1)
+        self.assertEqual(sample_plan["request_type_counts"]["fetchable_literature_gap"], 3)
         self.assertEqual(sample_plan["request_type_counts"]["pipeline_provenance_gap"], 1)
         self.assertEqual(sample_plan["request_type_counts"]["manual_review_gap"], 1)
-        self.assertEqual(sample_plan["high_priority_fetchable_request_count"], 1)
+        self.assertEqual(sample_plan["high_priority_fetchable_request_count"], 3)
         self.assertEqual(len(sample_plan["non_fetchable_requests"]), 2)
         fetchable = sample_plan["requests"][0]
         self.assertTrue(fetchable["ranking_critical"])
@@ -633,6 +650,12 @@ class RunEvidencePipelineTests(unittest.TestCase):
                     "status": "open",
                     "evidence_request_id": "req-done",
                     "suggested_queries": [query],
+                }, {
+                    "claim_id": "T7_AMR_VIRULENCE",
+                    "status": "satisfied",
+                }, {
+                    "claim_id": "T7_LYSOGENY_MARKERS",
+                    "status": "satisfied",
                 }],
             }
             (outputs / "T7_missing_evidence_requests.json").write_text(json.dumps(request_payload), encoding="utf-8")
@@ -1505,8 +1528,14 @@ class RunEvidencePipelineTests(unittest.TestCase):
             plan = run_evidence_pipeline.build_evidence_need_plan(args, [score])
 
         sample_plan = plan["samples"][0]
-        self.assertEqual(sample_plan["requests"], [])
-        skipped = sample_plan["non_fetchable_requests"][0]
+        self.assertEqual(
+            {request["semantic_domain"] for request in sample_plan["requests"]},
+            {"amr_virulence", "lysogeny_lifestyle"},
+        )
+        skipped = next(
+            request for request in sample_plan["non_fetchable_requests"]
+            if request.get("claim_type") == "host_evidence"
+        )
         self.assertTrue(skipped["optional_separator_gap"])
         self.assertFalse(skipped["fetched"])
         self.assertEqual(skipped["why_not_fetched"], "optional_separator_gap_not_targeted")
@@ -1748,7 +1777,7 @@ class RunEvidencePipelineTests(unittest.TestCase):
         self.assertIsNone(direct["terminal_result"])
         self.assertEqual(sum(item["llm_status"] == "ok" for item in phase["items"]), 2)
 
-    def test_literature_90_precision_profile_does_not_fetch_marker_absence_claims(self):
+    def test_literature_90_precision_profile_fetches_contradictions_for_marker_absence_claims(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             reports = base / "reports"
@@ -1763,11 +1792,17 @@ class RunEvidencePipelineTests(unittest.TestCase):
 
             plan = run_evidence_pipeline.build_evidence_need_plan(args, [score])
 
-        self.assertEqual(plan["targeted_fetch_required_count"], 0)
-        request = plan["samples"][0]["non_fetchable_requests"][0]
-        self.assertFalse(request["literature_targetable"])
-        self.assertTrue(request["structured_provenance_required"])
-        self.assertEqual(request["stop_reason"], "authoritative_database_lookup_required")
+        self.assertEqual(plan["targeted_fetch_required_count"], 1)
+        requests = plan["samples"][0]["requests"]
+        self.assertEqual(
+            {request["semantic_domain"] for request in requests},
+            {"amr_virulence", "lysogeny_lifestyle"},
+        )
+        self.assertTrue(any(
+            "detected present risk" in str(query.get("query_text") or query.get("europe_pmc_query") or "")
+            for request in requests
+            for query in request.get("suggested_queries") or []
+        ))
 
     def test_required_lysogeny_leaf_gets_database_action(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1778,6 +1813,7 @@ class RunEvidencePipelineTests(unittest.TestCase):
             outputs.mkdir()
             score = reports / "T7_score.json"
             score_payload = self.score_payload("T7", 1.0)
+            score_payload["raw_fields"]["transduction"] = False
             score_payload["safety_gate"] = {}
             score.write_text(json.dumps(score_payload), encoding="utf-8")
             run_evidence_pipeline.request_path_for_sample(outputs, "T7").write_text(json.dumps({

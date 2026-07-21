@@ -12,6 +12,7 @@ from tqdm import tqdm
 from datetime import datetime, timezone
 
 import evidence_policy
+import claim_spec
 
 
 # ============================================================
@@ -2218,158 +2219,72 @@ def audit_score_reliability(score_json: dict, chunks, claim_results):
 # ============================================================
 
 def extract_claims_from_score(score_json: dict):
-    sample = score_json.get("sample", "unknown_sample")
-    raw = score_json.get("raw_fields", {})
-    core = score_json.get("core_proteins_detected", {})
+    contract = claim_spec.extract_material_claim_specs(score_json)
+    sample = contract["candidate_id"]
+    claims = []
+    type_by_domain = {
+        "amr_virulence": "amr_virulence",
+        "lysogeny_lifestyle": "lifestyle_safety",
+        "transduction_safety": "transduction_safety",
+        "genome_quality": "genome_quality",
+        "annotation": "annotation_completeness",
+        "score_component": "material_score_component",
+        "unmapped_material": "unmapped_material_claim",
+    }
+    for spec in contract.get("material_claim_specs") or []:
+        reported = spec.get("reported_value")
+        if isinstance(reported, dict) and isinstance(reported.get("reported_inputs"), dict):
+            report_values = {**reported["reported_inputs"], "reported_score_component": reported.get("score")}
+        elif isinstance(reported, dict):
+            report_values = dict(reported)
+        else:
+            report_values = {"reported_value": reported}
+        claims.append({
+            **spec,
+            "leaf_claim_id": spec["claim_id"],
+            "claim_type": type_by_domain.get(spec.get("semantic_domain"), "material_score_component"),
+            "sample": sample,
+            "claim": spec["claim_text"],
+            "report_values": report_values,
+            "schema_claim_spec": True,
+            "completion_blocking": spec.get("semantic_domain") == "unmapped_material",
+        })
     host_evidence = score_json.get("host_evidence_score")
     host_value = get_host_value(host_evidence)
-
-    has_lifestyle_markers = any([
-        raw.get("integrase") is True,
-        raw.get("lysogeny") is True,
-        raw.get("recombinase") is True,
-        raw.get("transposase") is True
-    ])
-
-    has_amr_or_virulence = any([
-        raw.get("amr") is True,
-        raw.get("virulence") is True
-    ])
-
-    if has_lifestyle_markers:
-        lifestyle_claim = (
-            f"{sample} has detected integrase, lysogeny, recombinase, or transposase markers "
-            f"that justify safety review or penalty."
-        )
-    else:
-        lifestyle_claim = (
-            f"{sample} lacks detected integrase, lysogeny, recombinase, and transposase markers "
-            f"according to the genome annotation."
-        )
-
-    if has_amr_or_virulence:
-        amr_claim = (
-            f"{sample} has detected antimicrobial resistance or virulence factor markers "
-            f"that require safety review."
-        )
-    else:
-        amr_claim = (
-            f"{sample} has no detected antimicrobial resistance genes or virulence factor genes "
-            f"according to the annotation pipeline."
-        )
-
-    if host_value is None:
-        host_claim = (
-            f"Host-range evidence for {sample} is missing or insufficient, limiting therapeutic prioritisation."
-        )
-    else:
-        host_claim = (
-            f"{sample} has host-range evidence that can contribute to therapeutic prioritisation."
-        )
-
-    return [
-        {
-            "claim_id": f"{sample}_GENOME_QUALITY",
-            "claim_type": "genome_quality",
-            "sample": sample,
-            "claim": f"The genome assembly for {sample} is complete or high-quality with low contamination.",
-            "report_values": {
-                "checkv_quality": raw.get("checkv_quality"),
-                "completeness": raw.get("completeness"),
-                "contamination": raw.get("contamination"),
-                "n_contigs": raw.get("n_contigs"),
-                "genome_length": raw.get("genome_length"),
-                "gc_percent": raw.get("gc_percent"),
-                "cds_count": raw.get("cds_count")
-            }
-        },
-        {
-            "claim_id": f"{sample}_LYSOGENY_MARKERS",
-            "claim_type": "lifestyle_safety",
-            "sample": sample,
-            "claim": lifestyle_claim,
-            "report_values": {
-                "integrase": raw.get("integrase"),
-                "lysogeny": raw.get("lysogeny"),
-                "recombinase": raw.get("recombinase"),
-                "transposase": raw.get("transposase")
-            }
-        },
-        {
-            "claim_id": f"{sample}_AMR_VIRULENCE",
-            "claim_type": "amr_virulence",
-            "sample": sample,
-            "claim": amr_claim,
-            "report_values": {
-                "amr": raw.get("amr"),
-                "virulence": raw.get("virulence"),
-                "anti_crispr": raw.get("anti_crispr"),
-                "defense": raw.get("defense")
-            }
-        },
-        {
-            "claim_id": f"{sample}_TRANSDUCTION_SAFETY",
-            "claim_type": "transduction_safety",
-            "sample": sample,
-            "claim": (
-                f"{sample} has no reported transduction or horizontal-gene-transfer safety penalty "
-                f"in the DELFI score output."
-            ),
-            "report_values": {
-                "reported_score_basis": "no reported transduction/safety penalty",
-            },
-        },
-        {
-            "claim_id": f"{sample}_ANNOTATION_COMPLETENESS",
-            "claim_type": "annotation_completeness",
-            "sample": sample,
-            "claim": (
-                f"The annotation for {sample} is sufficiently complete to support confidence "
-                f"in the genomic safety interpretation."
-            ),
-            "report_values": {
-                "hypothetical_pct": raw.get("hypothetical_pct"),
-                "cds_count": raw.get("cds_count"),
-                "core_proteins_detected": core
-            }
-        },
-        {
-            "claim_id": f"{sample}_CORE_PROTEINS",
-            "claim_type": "core_phage_biology",
-            "sample": sample,
-            "claim": (
-                f"The detected core protein profile for {sample} is biologically consistent "
-                f"with a complete phage genome."
-            ),
-            "report_values": core
-        },
+    claims.extend([
         {
             "claim_id": f"{sample}_HOST_EVIDENCE",
             "claim_type": "host_evidence",
             "sample": sample,
-            "claim": host_claim,
-            "report_values": {
-                "host_evidence_score": host_evidence
-            }
+            "claim": (
+                f"Host-range evidence for {sample} is missing or insufficient, limiting therapeutic prioritisation."
+                if host_value is None else
+                f"{sample} has host-range evidence that can contribute to therapeutic prioritisation."
+            ),
+            "report_values": {"host_evidence_score": host_evidence},
+            "score_materiality": "nonmaterial_product_context",
+            "ranking_materiality": False,
+            "completion_blocking": False,
         },
         {
             "claim_id": f"{sample}_THERAPEUTIC_READINESS",
             "claim_type": "therapeutic_interpretation",
             "sample": sample,
             "claim": (
-                f"The current evidence is sufficient to treat {sample} as a therapeutically "
-                f"validated phage candidate."
+                f"The current evidence is sufficient to treat {sample} as a therapeutically validated phage candidate."
             ),
             "report_values": {
                 "phage_quality_score": score_json.get("phage_quality_score"),
                 "safety_gate": score_json.get("safety_gate"),
                 "genomic_safety_score": score_json.get("genomic_safety_score"),
-                "genome_quality_score": score_json.get("genome_quality_score"),
-                "annotation_confidence_score": score_json.get("annotation_confidence_score"),
-                "host_evidence_score": host_evidence
-            }
-        }
-    ]
+                "host_evidence_score": host_evidence,
+            },
+            "score_materiality": "nonmaterial_product_context",
+            "ranking_materiality": False,
+            "completion_blocking": False,
+        },
+    ])
+    return claims
 
 
 # ============================================================
@@ -2583,7 +2498,7 @@ def make_result(claim_obj):
             else "interpretation_or_contradiction_only"
         ),
         "llm_judge_useful": policy["llm_judge_useful"],
-        "affects_ranking": policy["affects_ranking"],
+        "affects_ranking": bool(claim_obj.get("ranking_materiality", policy["affects_ranking"])),
         "claim_text": claim_obj["claim"],
         "report_values": claim_obj.get("report_values", {}),
         "verdict": "NEEDS_MANUAL_REVIEW",
@@ -2594,7 +2509,19 @@ def make_result(claim_obj):
         "missing_evidence": [],
         "cautions": [],
         "manual_review_required": True,
-        "reasoning_summary": ""
+        "reasoning_summary": "",
+        **{
+            field: claim_obj.get(field)
+            for field in (
+                "source_json_path", "reported_value", "claim_text", "semantic_domain",
+                "claim_direction", "score_materiality", "reported_score_effect",
+                "ranking_materiality", "required_evidence_source_types",
+                "resolving_evidence_source_types", "synonyms", "deterministic_rules",
+                "llm_judge_allowed", "parent_claim_id", "schema_adapter_version",
+                "schema_claim_spec", "completion_blocking",
+            )
+            if field in claim_obj
+        },
     }
 
 
@@ -2914,6 +2841,37 @@ def missing_evidence_request_type(claim_result: dict, queries=None):
     return "non_fetchable_metadata_gap"
 
 
+def schema_claim_queries(sample: str, claim: dict) -> list[str]:
+    """Generate candidate-agnostic queries from CandidateIdentity + ClaimSpec.
+
+    Absence claims deliberately search for the positive hazard as a
+    contradiction strategy; absence of search results never becomes support.
+    """
+    if claim.get("claim_type") == "unmapped_material_claim":
+        return []
+    domain = str(claim.get("semantic_domain") or "score_component")
+    direction = str(claim.get("claim_direction") or "")
+    synonyms = [str(term).strip() for term in claim.get("synonyms") or [] if str(term).strip()]
+    if not synonyms:
+        synonyms = [domain.replace("_", " ")]
+    identity = f'"bacteriophage {sample}"'
+    queries = []
+    domain_terms = {
+        "amr_virulence": "genome antibiotic resistance virulence toxin",
+        "lysogeny_lifestyle": "lysogeny temperate integrase prophage",
+        "transduction_safety": "generalized transduction horizontal gene transfer packaging",
+        "genome_quality": "complete genome assembly annotation",
+        "annotation": "published genome annotation coding sequences",
+        "score_component": "experimental characterization genome annotation",
+    }.get(domain, domain.replace("_", " "))
+    queries.append(f"{identity} {domain_terms}")
+    if direction == "absence":
+        queries.append(f"{identity} ({' OR '.join(synonyms[:4])}) detected present risk")
+    else:
+        queries.append(f"{identity} ({' OR '.join(synonyms[:4])}) characterization")
+    return list(dict.fromkeys(queries))
+
+
 def generate_missing_evidence_requests(sample: str, score_file: Path, claim_results):
     requests_out = []
 
@@ -2922,14 +2880,33 @@ def generate_missing_evidence_requests(sample: str, score_file: Path, claim_resu
             continue
 
         claim_type = claim.get("claim_type")
-        queries = claim_specific_queries(sample, claim_type, claim.get("report_values"))
+        queries = (
+            schema_claim_queries(sample, claim)
+            if claim.get("schema_claim_spec") else
+            claim_specific_queries(sample, claim_type, claim.get("report_values"))
+        )
         request_type = missing_evidence_request_type(claim, queries=queries)
+        if claim_type == "material_score_component" and queries:
+            request_type = "fetchable_literature_gap"
+        if claim_type == "unmapped_material_claim":
+            request_type = "schema_adapter_gap"
         fetch_allowed = request_type == "fetchable_literature_gap"
 
         requests_out.append({
             "claim_id": claim.get("claim_id"),
             "leaf_claim_id": claim.get("leaf_claim_id") or claim.get("claim_id"),
             "claim_type": claim_type,
+            "candidate_id": claim.get("sample") or sample,
+            "semantic_domain": claim.get("semantic_domain"),
+            "claim_direction": claim.get("claim_direction"),
+            "score_materiality": claim.get("score_materiality"),
+            "reported_score_effect": claim.get("reported_score_effect"),
+            "ranking_materiality": claim.get("ranking_materiality"),
+            "required_evidence_source_types": list(claim.get("required_evidence_source_types") or []),
+            "resolving_evidence_source_types": list(claim.get("resolving_evidence_source_types") or []),
+            "synonyms": list(claim.get("synonyms") or []),
+            "schema_adapter_version": claim.get("schema_adapter_version"),
+            "completion_blocking": bool(claim.get("completion_blocking")),
             "request_type": request_type,
             "fetch_allowed": fetch_allowed,
             "fetch_exclusion_reason": None if fetch_allowed else f"{request_type}_is_not_a_literature_fetch_gap",
@@ -6023,6 +6000,39 @@ def judge_claim_deterministically(claim_obj, internal_warnings, evidence_chunks)
                     ]
                 })
 
+    elif claim_type == "unmapped_material_claim":
+        result.update({
+            "verdict": "UNMAPPED_MATERIAL_CLAIM",
+            "confidence": "none",
+            "evidence_level": "E_schema_mapping_required",
+            "manual_review_required": True,
+            "completion_blocking": True,
+            "audit_complete": False,
+            "client_publishable": False,
+            "reasoning_summary": (
+                "The active versioned DELFI adapter does not map this material field; "
+                "the claim cannot silently default to non-ranking or does-not-address."
+            ),
+            "missing_evidence": ["schema adapter mapping for this material field"],
+            "stop_early_reason": "unmapped_material_claim",
+        })
+
+    elif claim_type == "material_score_component":
+        result.update({
+            "verdict": "INSUFFICIENT_EVIDENCE",
+            "confidence": "low",
+            "evidence_level": "E_external_validation_required",
+            "manual_review_required": True,
+            "reasoning_summary": (
+                "This material score component was extracted from the active DELFI schema, "
+                "but only consumed exact-candidate external evidence can resolve it."
+            ),
+            "missing_evidence": list(
+                claim_obj.get("required_evidence_source_types")
+                or ["exact-candidate claim-specific external evidence"]
+            ),
+        })
+
     result = apply_literature_consistency_to_claim(result, claim_obj, evidence_chunks)
     return final_cleanup(result)
 
@@ -7251,6 +7261,7 @@ def run_audit(
         })
     warning_types = {w.get("warning_type") for w in internal_warnings}
 
+    claim_spec_contract = claim_spec.extract_material_claim_specs(score_json)
     claims = extract_claims_from_score(score_json)
     if affected_claim_ids:
         claims = [claim for claim in claims if claim.get("claim_id") in affected_claim_ids]
@@ -7294,6 +7305,7 @@ def run_audit(
                 "functions_file": str(supporting_files["functions_file"]) if supporting_files["functions_file"] else None,
             },
             "claim_audits": claim_results,
+            "claim_spec_contract": claim_spec_contract,
             "performance_counters": {
                 "llm_judge": dict(LLM_JUDGE_COUNTERS),
                 "llm_judge_events": list(LLM_JUDGE_EVENTS),
@@ -7568,6 +7580,7 @@ def run_audit(
         "classification": classification,
         "internal_consistency_warnings": internal_warnings,
         "claim_audits": claim_results,
+        "claim_spec_contract": claim_spec_contract,
         "performance_counters": {
             "llm_judge": dict(LLM_JUDGE_COUNTERS),
             "llm_judge_events": list(LLM_JUDGE_EVENTS),

@@ -13,6 +13,7 @@ from urllib.parse import quote, urlparse
 
 import requests
 
+import claim_spec
 import evidence_registry
 import query_utils
 import reference_identity
@@ -196,7 +197,7 @@ def get_phage_aliases(sample: str):
     return unique
 
 
-def bootstrap_candidate_identity(sample: str, auto_dir: Path):
+def bootstrap_candidate_identity(sample: str, auto_dir: Path, score_payload=None):
     """Resolve exact taxonomy/accession context before repeated literature searches."""
     path = Path(auto_dir) / "identity_bootstrap.json"
     # Exact named reference phages have a curated authoritative route.  Use
@@ -204,8 +205,26 @@ def bootstrap_candidate_identity(sample: str, auto_dir: Path):
     # phi29 into an artificial ambiguity.  This scope is candidate-level
     # identity for literature/database retrieval only, never DELFI input
     # sequence proof.
-    reference = reference_identity.canonical_reference_identity(sample, [sample])
-    if reference:
+    score_payload = score_payload if isinstance(score_payload, dict) else {}
+    resolver = reference_identity.CandidateIdentityResolver()
+    identity_seed = resolver.resolve({
+        "candidate_label": sample,
+        "aliases": score_payload.get("aliases") or score_payload.get("candidate_aliases") or [],
+        "host": score_payload.get("host") or score_payload.get("reported_host"),
+        "taxonomy_id": score_payload.get("taxonomy_id") or score_payload.get("taxid"),
+        "accession": score_payload.get("accession") or score_payload.get("reported_accession"),
+    })
+    if identity_seed.get("status") == "resolved_canonical_reference_entity":
+        accession = (identity_seed.get("canonical_reference_accessions") or [None])[0]
+        canonical_name = (identity_seed.get("canonical_names") or [sample])[0]
+        reference = {
+            **identity_seed,
+            "accession": accession,
+            "canonical_name": canonical_name,
+            "aliases": identity_seed.get("candidate_aliases") or [sample],
+            "source": (identity_seed.get("authoritative_sources") or ["NCBI RefSeq/nuccore"])[0],
+            "source_url": f"https://www.ncbi.nlm.nih.gov/nuccore/{accession}" if accession else None,
+        }
         payload = {
             "schema_version": "2026-07-19.identity-bootstrap-v2",
             "sample": sample,
@@ -223,6 +242,8 @@ def bootstrap_candidate_identity(sample: str, auto_dir: Path):
             "identity_scope": "canonical_reference_entity",
             "exact_delfi_input_identity_proven": False,
             "exact_delfi_input_hash": None,
+            "candidate_identity_confidence": identity_seed.get("candidate_identity_confidence"),
+            "candidate_identity_resolver": identity_seed,
             "ambiguity_retained": False,
             "failures": [],
             "query_terms": {
@@ -315,6 +336,22 @@ def bootstrap_candidate_identity(sample: str, auto_dir: Path):
     taxonomy_names = sorted(set(taxonomy_names))
     accessions = sorted(set(accessions))
     host_candidates = sorted(set(host_candidates))
+    external_identity_records = []
+    for index, accession in enumerate(accessions):
+        external_identity_records.append({
+            "accession": accession,
+            "canonical_name": taxonomy_names[index] if index < len(taxonomy_names) else None,
+            "taxonomy_id": taxonomy_ids[index] if index < len(taxonomy_ids) else None,
+            "source": "NCBI Taxonomy/nuccore",
+            "aliases": get_phage_aliases(sample),
+        })
+    resolved_identity = resolver.resolve({
+        "candidate_label": sample,
+        "aliases": score_payload.get("aliases") or score_payload.get("candidate_aliases") or [],
+        "host": score_payload.get("host") or score_payload.get("reported_host"),
+        "taxonomy_id": score_payload.get("taxonomy_id") or score_payload.get("taxid"),
+        "accession": score_payload.get("accession") or score_payload.get("reported_accession"),
+    }, external_records=external_identity_records)
     if failures and not taxonomy_ids and not nucleotide_ids:
         status = "external_lookup_failed"
     elif len(taxonomy_ids) == 1 and len(accessions) == 1:
@@ -337,6 +374,11 @@ def bootstrap_candidate_identity(sample: str, auto_dir: Path):
         "host_candidates": host_candidates,
         "candidate_aliases": sorted(set(get_phage_aliases(sample) + taxonomy_names)),
         "ambiguity_retained": status == "ambiguous",
+        "candidate_identity_confidence": resolved_identity.get("candidate_identity_confidence"),
+        "canonical_reference_accessions": resolved_identity.get("canonical_reference_accessions") or [],
+        "exact_delfi_input_identity_proven": False,
+        "exact_delfi_input_hash": None,
+        "candidate_identity_resolver": resolved_identity,
         "failures": failures,
         "query_terms": {"taxonomy": taxonomy_query, "genbank": nucleotide_query},
     }
@@ -351,133 +393,6 @@ def fielded_europe_pmc_query(term: str):
 
 def fielded_pubmed_query(term: str):
     return f'"{term}"[Title/Abstract]'
-
-
-def build_queries(score_json: dict):
-    sample = score_json.get("sample", "unknown_phage")
-    raw = score_json.get("raw_fields", {})
-    lower = sample.lower()
-
-    query_pairs = []
-
-    def add(label, europe_pmc_query, pubmed_query=None):
-        query_pairs.append({
-            "label": label,
-            "europe_pmc_query": europe_pmc_query,
-            "pubmed_query": pubmed_query or europe_pmc_query,
-        })
-
-    if lower == "p22":
-        terms = [
-            "P22",
-            "bacteriophage P22",
-            "phage P22",
-            "Salmonella P22",
-            "Salmonella bacteriophage P22",
-            "P22 transduction",
-            "P22 generalized transduction",
-            "P22 lysogeny",
-            "P22 integrase",
-            "P22 prophage",
-            "P22 repressor",
-            "P22 complete genome",
-            "P22 genome",
-            "P22 tailspike",
-            "P22 receptor binding",
-        ]
-
-        for term in terms:
-            add(
-                f"P22 fielded: {term}",
-                fielded_europe_pmc_query(term),
-                fielded_pubmed_query(term)
-            )
-
-        add(
-            "P22 context broad",
-            '(TITLE:"P22" OR ABSTRACT:"P22") AND (TITLE:"Salmonella" OR ABSTRACT:"Salmonella" OR TITLE:"bacteriophage" OR ABSTRACT:"bacteriophage" OR TITLE:"transduction" OR ABSTRACT:"transduction")',
-            '("P22"[Title/Abstract]) AND ("Salmonella"[Title/Abstract] OR "bacteriophage"[Title/Abstract] OR "phage"[Title/Abstract] OR "transduction"[Title/Abstract])'
-        )
-
-    elif lower == "t3":
-        terms = [
-            "T3",
-            "bacteriophage T3",
-            "phage T3",
-            "Escherichia coli phage T3",
-            "T3 genome",
-            "T3 complete genome",
-            "T3 infection",
-            "T3 lysis",
-            "T3 host range",
-        ]
-        for term in terms:
-            add(f"T3 fielded: {term}", fielded_europe_pmc_query(term), fielded_pubmed_query(term))
-
-    elif lower == "t7":
-        terms = [
-            "T7",
-            "bacteriophage T7",
-            "phage T7",
-            "Escherichia coli phage T7",
-            "T7 genome",
-            "T7 complete genome",
-            "T7 infection",
-            "T7 lysis",
-            "T7 host range",
-        ]
-        for term in terms:
-            add(f"T7 fielded: {term}", fielded_europe_pmc_query(term), fielded_pubmed_query(term))
-
-    elif lower in {"lambda", "lambda_phage"}:
-        terms = [
-            "bacteriophage lambda",
-            "lambda phage",
-            "phage lambda",
-            "lambda lysogeny",
-            "lambda integrase",
-            "lambda prophage",
-            "lambda repressor",
-            "lambda site specific recombination",
-            "lambda genome",
-        ]
-        for term in terms:
-            add(f"lambda fielded: {term}", fielded_europe_pmc_query(term), fielded_pubmed_query(term))
-
-    aliases = get_phage_aliases(sample)
-
-    for alias in aliases:
-        add(f"{alias} broad", alias, alias)
-        add(f"{alias} genome", f"{alias} genome", f"{alias} genome")
-        add(f"{alias} host range", f"{alias} host range", f"{alias} host range")
-        add(f"{alias} transduction", f"{alias} transduction", f"{alias} transduction")
-
-        if raw.get("integrase") or raw.get("lysogeny"):
-            add(f"{alias} integrase", f"{alias} integrase", f"{alias} integrase")
-            add(f"{alias} lysogeny", f"{alias} lysogeny", f"{alias} lysogeny")
-            add(f"{alias} temperate", f"{alias} temperate", f"{alias} temperate")
-            add(f"{alias} generalized transduction", f"{alias} generalized transduction", f"{alias} generalized transduction")
-
-    general_terms = [
-        "phage therapy safety criteria temperate phage integrase virulence antibiotic resistance",
-        "therapeutic bacteriophage genome safety transduction virulence resistance genes",
-        "bacteriophage therapy exclusion criteria temperate lysogenic phages",
-        "phage therapy quality safety requirements",
-    ]
-
-    for term in general_terms:
-        add(f"shared safety: {term}", term, term)
-
-    seen = set()
-    unique = []
-
-    for q in query_pairs:
-        key = (q["europe_pmc_query"].lower(), q["pubmed_query"].lower())
-        if key not in seen:
-            unique.append(q)
-            seen.add(key)
-
-    return unique
 
 
 def load_query_plan(query_plan: Path, max_queries_per_claim: int = 5, priorities=None, identity_bootstrap=None):
@@ -509,21 +424,6 @@ def load_query_plan(query_plan: Path, max_queries_per_claim: int = 5, priorities
         if explicit:
             return explicit
         claim_id = str(request.get("claim_id") or "")
-        lowered = f"{claim_id} {query_text}".lower()
-        sample = claim_id.split(" ", 1)[0].split("_", 1)[0] or "unscoped_claim"
-        score_route = "score reliability" in claim_id.lower() or any(
-            token in claim_id.upper() for token in ("AMR_VIRULENCE", "LYSOGENY_MARKERS", "TRANSDUCTION_SAFETY")
-        )
-        if score_route and (
-            "transduction" in lowered
-            or "gene transfer" in lowered
-            or ("citation chaining" in lowered and "safety" in lowered)
-        ):
-            return f"{sample}_TRANSDUCTION_SAFETY"
-        if "AMR_VIRULENCE" in claim_id.upper():
-            return f"{sample}_AMR_VIRULENCE"
-        if "LYSOGENY_MARKERS" in claim_id.upper() or "lifestyle" in claim_id.lower() or "temperate" in claim_id.lower():
-            return f"{sample}_LYSOGENY_MARKERS"
         return claim_id or None
 
     for request in data.get("requests", []):
@@ -621,6 +521,54 @@ def load_query_plan(query_plan: Path, max_queries_per_claim: int = 5, priorities
                 "identity_bootstrap_accessions": identity_bootstrap.get("accessions", []),
             }))
 
+    return query_pairs
+
+
+def build_queries(score_json: dict):
+    """Build generic broad queries from CandidateIdentity + ClaimSpec."""
+    sample = str(score_json.get("sample") or score_json.get("phage_id") or "unknown_phage")
+    identity = reference_identity.CandidateIdentityResolver().resolve({
+        "candidate_label": sample,
+        "aliases": score_json.get("aliases") or score_json.get("candidate_aliases") or [],
+        "host": score_json.get("host") or score_json.get("reported_host"),
+        "taxonomy_id": score_json.get("taxonomy_id") or score_json.get("taxid"),
+        "accession": score_json.get("accession") or score_json.get("reported_accession"),
+    })
+    aliases = [
+        alias for alias in identity.get("candidate_aliases") or [sample]
+        if alias and not (len(alias) <= 3 and alias.replace("-", "").isalnum())
+    ]
+    if not aliases:
+        aliases = [f"bacteriophage {sample}"]
+    identity_expression = " OR ".join(f'"{alias}"' for alias in aliases[:6])
+    query_pairs = []
+    seen = set()
+    for spec in claim_spec.leaf_claim_specs(score_json):
+        if spec.get("semantic_domain") == "unmapped_material":
+            continue
+        synonyms = [str(term).strip() for term in spec.get("synonyms") or [] if str(term).strip()]
+        domain = str(spec.get("semantic_domain") or "score_component").replace("_", " ")
+        strategy_terms = synonyms[:5] or [domain]
+        # Absence claims search for the positive condition so potential
+        # contradictions are fetched instead of assuming absence from silence.
+        focus = " OR ".join(f'"{term}"' for term in strategy_terms)
+        epmc_query = f"({identity_expression}) AND ({focus})"
+        pubmed_query = epmc_query
+        key = (epmc_query.lower(), spec.get("claim_id"))
+        if key in seen:
+            continue
+        seen.add(key)
+        query_pairs.append({
+            "label": f"{spec['claim_id']} generic material-claim search",
+            "candidate_id": sample,
+            "claim_id": spec["claim_id"],
+            "leaf_claim_id": spec["claim_id"],
+            "semantic_domain": spec.get("semantic_domain"),
+            "claim_direction": spec.get("claim_direction"),
+            "strategy_class": "contradiction_focused_absence_search" if spec.get("claim_direction") == "absence" else "claim_spec_domain_search",
+            "europe_pmc_query": epmc_query,
+            "pubmed_query": pubmed_query,
+        })
     return query_pairs
 
 
@@ -2951,7 +2899,7 @@ def fetch_for_score(
     sample = score_json.get("sample", score_file.stem.replace("_score", "unknown"))
 
     identity_bootstrap = (
-        bootstrap_candidate_identity(sample, AUTO_DIR)
+        bootstrap_candidate_identity(sample, AUTO_DIR, score_json)
         if identity_bootstrap_enabled
         else {"status": "not_requested", "identity_call_count": 0, "cache_reused": False}
     )

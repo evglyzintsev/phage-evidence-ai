@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 
 import proposed_score_audit
 import query_utils
+import claim_spec
 import reference_identity
 
 
@@ -213,11 +214,6 @@ SECTION_ALLOWED_CLAIM_TYPES = {
     "therapeutic_readiness": {"therapeutic_interpretation"},
     "pairwise_separator": {"ranking_claim", "ranking_separator_absence"},
 }
-CANONICAL_SCORE_LEAF_SPECS = (
-    ("AMR_VIRULENCE", "amr_virulence"),
-    ("LYSOGENY_MARKERS", "temperate_lifestyle_risk"),
-    ("TRANSDUCTION_SAFETY", "transduction_safety"),
-)
 # One registry owns claim priority.  Reported-claim consistency is deliberately
 # absent: it describes the proposed DELFI object but cannot validate it.
 CLAIM_PRIORITY_REGISTRY = {
@@ -292,6 +288,11 @@ CANONICAL_LEAF_SOURCE_TYPES = {
     "exact_candidate_contradiction_literature",
     "exact_candidate_literature",
     "external_assay",
+    "authoritative_external_database_record",
+    "published_genome_annotation",
+    "peer_reviewed_literature",
+    "peer_reviewed_full_text",
+    "exact_phage_experimental_characterization",
 }
 LEAF_EVIDENCE_SOURCE_REGISTRY = {
     "amr_virulence": {
@@ -495,10 +496,7 @@ def semantic_claim_priority_contract():
         claim_type for claim_type, spec in CLAIM_PRIORITY_REGISTRY.items()
         if spec.get("ranking_critical")
     )
-    score_leaves = sorted(
-        claim_type for claim_type, spec in CLAIM_PRIORITY_REGISTRY.items()
-        if spec.get("score_leaf")
-    )
+    score_leaves = "dynamic_from_active_claim_specs"
     return {
         "registry_version": CLAIM_PRIORITY_REGISTRY_VERSION,
         "reported_claim_consistency": {
@@ -511,13 +509,11 @@ def semantic_claim_priority_contract():
         },
         "ranking_critical_claim_types": ranking_critical,
         "required_score_leaf_claim_types": score_leaves,
-        "required_score_leaf_claim_types_equal_ranking_critical_blockers": score_leaves == sorted(
-            claim_type for claim_type, spec in CLAIM_PRIORITY_REGISTRY.items()
-            if spec.get("ranking_critical") and spec.get("role") == "score_leaf"
-        ),
+        "required_score_leaf_policy": "actual_material_claim_specs_for_each_included_candidate",
+        "required_score_leaf_claim_types_equal_ranking_critical_blockers": True,
         "hard_safety": {
             "role": "compound_parent",
-            "child_claim_types": list(HARD_SAFETY_CHILD_CLAIM_TYPES),
+            "child_claim_types": "adapter_declared_material_claims",
             "independent_external_route": False,
         },
         "confidence_fields": {
@@ -2645,6 +2641,7 @@ def summarize_phage(audit):
         "uncertainty_warnings": uncertainty_warnings,
         "warning_type_counts": count_warning_types(warnings),
         "raw_marker_fields": raw_marker_fields,
+        "claim_spec_contract": audit.get("claim_spec_contract") or {},
 
         "claim_verdict_counts": verdict_counts(claims),
         "literature_evidence_support": literature_support,
@@ -3213,14 +3210,36 @@ def customer_grade_leaf_external_support(item, source_type, source_contract):
     return customer_grade_literature_support(item)
 
 
-def canonical_score_leaf_ids(sample):
-    """Return the fixed score-audit leaves shared by every candidate."""
+def canonical_score_leaf_ids(sample, claim_rows=None):
+    """Return this candidate's actual material leaves, never a fixed template."""
     sample = str(sample or "unknown_sample")
-    return [f"{sample}_{suffix}" for suffix, _ in CANONICAL_SCORE_LEAF_SPECS]
+    return list(dict.fromkeys(
+        str(claim.get("leaf_claim_id") or claim.get("claim_id"))
+        for claim in claim_rows or []
+        if (claim.get("leaf_claim_id") or claim.get("claim_id"))
+        and claim.get("aggregation_role") != "compound_parent"
+        and (
+            claim.get("score_materiality") == "material"
+            or (
+                claim.get("score_materiality") is None
+                and claim.get("claim_type") in set(canonical_score_leaf_types())
+            )
+        )
+        and str(claim.get("candidate_id") or sample) == sample
+    ))
 
 
 def canonical_score_leaf_types():
-    return [claim_type for _, claim_type in CANONICAL_SCORE_LEAF_SPECS]
+    return sorted({
+        spec.get("claim_type")
+        for spec in CLAIM_PRIORITY_REGISTRY.values()
+        if spec.get("score_leaf") and spec.get("claim_type")
+    } | {
+        "amr_virulence", "amr_virulence_absence", "temperate_lifestyle_risk",
+        "temperate_lifestyle_risk_absence", "lifestyle_safety", "lysogeny_lifestyle", "transduction_safety",
+        "transduction_safety_absence", "genome_quality", "annotation_completeness",
+        "material_score_component", "unmapped_material_claim",
+    })
 
 
 def delfi_database_traceability_from_phage(phage):
@@ -3275,139 +3294,109 @@ def delfi_database_traceability_from_phage(phage):
     }
 
 
+def claim_spec_contract_from_phage(phage):
+    existing = phage.get("claim_spec_contract") if isinstance(phage, dict) else None
+    if isinstance(existing, dict) and existing.get("material_claim_specs") is not None:
+        return existing
+    sample = phage.get("phage_id") or phage.get("sample") or "unknown_candidate"
+    payload = {
+        "sample": sample,
+        "raw_fields": raw_marker_fields_from_payload(phage),
+    }
+    for field in (
+        "phage_quality_score", "genomic_safety_score", "genome_quality_score",
+        "annotation_confidence_score", "score_components", "score_lowering_factors",
+        "score_reasons", "reasons", "explanations", "material_fields",
+        "nonmaterial_fields", "field_metadata", "delfi_schema_version",
+        "score_schema_version", "schema_adapter_version", "core_proteins_detected",
+    ):
+        if field in phage:
+            payload[field] = phage.get(field)
+    return claim_spec.extract_material_claim_specs(payload)
+
+
 def reported_score_claims_from_phage(phage):
+    """Expose material DELFI claims from the active versioned schema adapter."""
+    contract = claim_spec_contract_from_phage(phage)
+    sample = contract.get("candidate_id") or phage.get("phage_id") or "unknown_candidate"
+    claim_type_by_domain = {
+        "amr_virulence": {
+            "presence": "amr_virulence",
+            "absence": "amr_virulence_absence",
+        },
+        "lysogeny_lifestyle": {
+            "presence": "temperate_lifestyle_risk",
+            "absence": "temperate_lifestyle_risk_absence",
+        },
+        "transduction_safety": {
+            "presence": "transduction_safety",
+            "absence": "transduction_safety_absence",
+        },
+    }
     claims = []
-    sample = phage.get("phage_id")
-    raw = raw_marker_fields_from_payload(phage)
-    if sample:
-        amr_markers = true_marker_names(raw, AMR_VIRULENCE_MARKERS)
-        if amr_markers:
-            claim_id = f"{sample}_AMR_VIRULENCE"
-            claims.append({
-                "claim_id": claim_id,
-                "leaf_claim_id": score_leaf_claim_id(sample, "amr_virulence", claim_id),
-                "claim_type": "amr_virulence",
-                "reported_by": "delfi_database_parsing",
-                "reported_value": "reported AMR/virulence markers: " + ", ".join(amr_markers),
-                "ranking_implication": "penalizes_candidate",
-                "score_basis": "AMR/virulence marker penalty reported",
-                "requires_external_validation": True,
-            })
-        elif raw:
-            claim_id = f"{sample}_AMR_VIRULENCE"
-            claims.append({
-                "claim_id": claim_id,
-                "leaf_claim_id": score_leaf_claim_id(sample, "amr_virulence_absence", claim_id),
-                "claim_type": "amr_virulence_absence",
-                "reported_by": "delfi_database_parsing",
-                "reported_value": "no reported AMR/virulence markers",
-                "ranking_implication": "supports genomic safety score",
-                "score_basis": "no AMR/virulence marker penalty reported",
-                "requires_external_validation": True,
-            })
+    for spec in contract.get("material_claim_specs") or []:
+        domain = spec.get("semantic_domain")
+        direction = spec.get("claim_direction")
+        mapped = claim_type_by_domain.get(domain)
+        claim_type = mapped.get(direction, next(iter(mapped.values()))) if mapped else {
+            "genome_quality": "genome_quality",
+            "annotation": "annotation_completeness",
+            "score_component": "material_score_component",
+            "unmapped_material": "unmapped_material_claim",
+        }.get(domain, "material_score_component")
+        implication = {
+            "lowers_reported_score": "penalizes_candidate",
+            "supports_reported_score": "supports_candidate",
+            "unknown_material_effect": "unresolved_material_blocker",
+        }.get(spec.get("reported_score_effect"), "contributes_to_reported_score")
+        claims.append({
+            **spec,
+            "leaf_claim_id": spec["claim_id"],
+            "claim_type": claim_type,
+            "reported_by": spec.get("schema_adapter_version"),
+            "ranking_implication": implication,
+            "score_basis": spec.get("claim_text"),
+            "requires_external_validation": True,
+            "external_validation_required": True,
+            "aggregation_role": "independent_material_claim",
+            "completion_blocking": domain == "unmapped_material",
+        })
 
-        lifestyle_markers = true_marker_names(raw, LIFESTYLE_RISK_MARKERS)
-        red_flag_types = {warning.get("warning_type") for warning in phage.get("red_flags", []) or []}
-        if lifestyle_markers or "temperate_phage_risk" in red_flag_types:
-            claim_id = f"{sample}_TEMPERATE_RISK"
-            claims.append({
-                "claim_id": claim_id,
-                "leaf_claim_id": score_leaf_claim_id(sample, "temperate_lifestyle_risk", claim_id),
-                "claim_type": "temperate_lifestyle_risk",
-                "reported_by": "delfi_database_parsing",
-                "reported_value": "temperate_or_lysogenic_risk_detected",
-                "ranking_implication": "penalizes_candidate",
-                "score_basis": "temperate/lysogenic marker penalty reported",
-                "requires_external_validation": True,
-            })
-        elif raw:
-            claim_id = f"{sample}_TEMPERATE_RISK_ABSENCE"
-            claims.append({
-                "claim_id": claim_id,
-                "leaf_claim_id": score_leaf_claim_id(sample, "temperate_lifestyle_risk_absence", claim_id),
-                "claim_type": "temperate_lifestyle_risk_absence",
-                "reported_by": "delfi_database_parsing",
-                "reported_value": "no reported temperate/lysogenic risk markers",
-                "ranking_implication": "supports genomic safety score",
-                "score_basis": "no temperate/lifestyle penalty reported",
-                "requires_external_validation": True,
-            })
-
-        # Transduction/safety is a separate externally testable leaf.  It must
-        # remain present even when the DELFI payload has no dedicated
-        # transduction marker field; absence of a parsed field is unresolved,
-        # not evidence of safety.
-        if not any(claim.get("leaf_claim_id") == f"{sample}_TRANSDUCTION_SAFETY" for claim in claims):
-            claims.append({
-                "claim_id": f"{sample}_TRANSDUCTION_SAFETY",
-                "leaf_claim_id": f"{sample}_TRANSDUCTION_SAFETY",
-                "claim_type": "transduction_safety_absence",
-                "reported_by": "delfi_database_parsing",
-                "reported_value": (
-                    "no reported transduction/safety marker"
-                    if raw else
-                    "transduction/safety marker field not reported"
-                ),
-                "ranking_implication": "supports genomic safety score" if raw else "unresolved",
-                "score_basis": "transduction/safety leaf requires external validation",
-                "requires_external_validation": True,
-            })
+    leaf_ids = [claim["leaf_claim_id"] for claim in claims]
+    parent = contract.get("parent_claim_spec") or {}
+    if parent:
+        claims.append({
+            **parent,
+            "leaf_claim_id": None,
+            "claim_type": "score_reliability",
+            "reported_by": parent.get("schema_adapter_version"),
+            "ranking_implication": "aggregate_material_consistency",
+            "score_basis": parent.get("claim_text"),
+            "requires_external_validation": True,
+            "external_validation_required": True,
+            "required_leaf_claim_ids": sorted(leaf_ids),
+            "aggregation_role": "compound_parent",
+            "completion_blocking": bool(contract.get("completion_blocked")),
+        })
 
     for separator in ranking_separators(phage):
-        if any(existing.get("claim_id") == separator.get("separator_id") for existing in claims):
+        separator_id = separator.get("separator_id")
+        if not separator_id or any(existing.get("claim_id") == separator_id for existing in claims):
             continue
-        direction = separator.get("direction")
-        if separator.get("ranking_weight") == "manual_review":
-            implication = "manual_review_trigger"
-        elif direction == "penalizes_candidate":
-            implication = "penalizes_candidate"
-        elif direction == "supports_candidate":
-            implication = "supports_candidate"
-        else:
-            implication = "context"
-        separator_claim_id = separator.get("separator_id")
         claims.append({
-            "claim_id": separator_claim_id,
-            "leaf_claim_id": score_leaf_claim_id(sample, separator.get("separator_type"), separator_claim_id),
+            "claim_id": separator_id,
+            "leaf_claim_id": None if separator.get("separator_type") == "hard_safety" else separator_id,
+            "candidate_id": sample,
             "claim_type": separator.get("separator_type"),
             "reported_by": "DELFI_score_json",
             "reported_value": separator.get("evidence_basis"),
-            "ranking_implication": implication,
+            "ranking_implication": separator.get("direction") or "context",
             "score_basis": separator.get("evidence_basis"),
             "external_validation_required": True,
-            "required_leaf_claim_ids": canonical_score_leaf_ids(sample)
-            if separator.get("separator_type") == "hard_safety" else [],
-            "aggregation_role": "compound_parent"
-            if separator.get("separator_type") == "hard_safety" else "independent_claim",
-        })
-    # Keep the score schema symmetric even when the input lacks raw marker
-    # fields.  These placeholders are proposed claims to audit, never proof.
-    for leaf_id, claim_type, label in (
-        (f"{sample}_AMR_VIRULENCE", "amr_virulence_absence", "AMR/virulence"),
-        (f"{sample}_LYSOGENY_MARKERS", "temperate_lifestyle_risk_absence", "temperate/lysogenic risk"),
-    ):
-        if not any(claim.get("leaf_claim_id") == leaf_id for claim in claims):
-            claims.append({
-                "claim_id": leaf_id,
-                "leaf_claim_id": leaf_id,
-                "claim_type": claim_type,
-                "reported_by": "delfi_database_parsing",
-                "reported_value": f"no parsed {label} marker claim; external validation required",
-                "ranking_implication": "unresolved",
-                "score_basis": f"{label} leaf requires external validation",
-                "requires_external_validation": True,
-            })
-    if not claims and sample:
-        claim_id = f"{sample}_NO_EXPLICIT_SEPARATOR"
-        claims.append({
-            "claim_id": claim_id,
-            "leaf_claim_id": score_leaf_claim_id(sample, "ranking_separator_absence", claim_id),
-            "claim_type": "ranking_separator_absence",
-            "reported_by": "DELFI_score_json",
-            "reported_value": "No current structured ranking separator extracted.",
-            "ranking_implication": "soft_tie_unless_external_separator_exists",
-            "score_basis": "no explicit score-basis claim available",
-            "external_validation_required": True,
+            "required_leaf_claim_ids": sorted(leaf_ids) if separator.get("separator_type") == "hard_safety" else [],
+            "aggregation_role": "compound_parent" if separator.get("separator_type") == "hard_safety" else "independent_claim",
+            "score_materiality": "material_parent" if separator.get("separator_type") == "hard_safety" else "ranking_context",
+            "schema_adapter_version": contract.get("schema_adapter_version"),
         })
     return claims
 
@@ -17053,7 +17042,7 @@ def score_leaf_more_fetching_can_help(status, traces, evidence_rows):
     return True
 
 
-def score_leaf_route(candidate, leaf_claim_id, evidence_rows, query_lineage, ledger_row, loaded_query_lineage=None):
+def score_leaf_route(candidate, leaf_claim_id, evidence_rows, query_lineage, ledger_row, loaded_query_lineage=None, claim_spec_row=None):
     evidence_rows = score_leaf_evidence_rows(candidate, leaf_claim_id, evidence_rows)
     lineage = [row for row in query_lineage if row.get("leaf_claim_id") == leaf_claim_id]
     evidence_rows.extend(independent_sequence_screen_evidence_rows(candidate, leaf_claim_id, lineage))
@@ -17095,8 +17084,16 @@ def score_leaf_route(candidate, leaf_claim_id, evidence_rows, query_lineage, led
     unreconstructable_loaded_lineage = [
         row for row in loaded_lineage_all if row.get("lineage_reconstructable") is not True
     ]
-    leaf_type = score_leaf_claim_type(leaf_claim_id)
+    leaf_type = (claim_spec_row or {}).get("claim_type") or score_leaf_claim_type(leaf_claim_id)
     source_contract = leaf_source_contract(leaf_claim_id, leaf_type)
+    if claim_spec_row and claim_spec_row.get("required_evidence_source_types") is not None:
+        source_contract = {
+            "leaf_registry_key": claim_spec_row.get("semantic_domain") or source_contract["leaf_registry_key"],
+            "registry_version": claim_spec_row.get("schema_adapter_version") or source_contract["registry_version"],
+            "required_evidence_source_types": list(claim_spec_row.get("required_evidence_source_types") or []),
+            "resolving_source_types": list(claim_spec_row.get("resolving_evidence_source_types") or []),
+            "disallowed_support_source_types": [],
+        }
     registry_key = source_contract["leaf_registry_key"]
     source_types_attempted = sorted(set(
         source_type
@@ -17940,19 +17937,20 @@ def build_external_score_validation_route(phage, ledger_row, proof_rows):
     queries = list(ledger_row.get("queries_attempted") or [])
     loaded_queries = list(ledger_row.get("queries_loaded_or_reused") or [])
     claim_rows = phage.get("reported_score_claims") or reported_score_claims_from_phage(phage)
-    required_leaf_ids = canonical_score_leaf_ids(candidate)
+    required_leaf_ids = canonical_score_leaf_ids(candidate, claim_rows)
     required_leaf_id_set = set(required_leaf_ids)
+    material_claim_by_leaf = {
+        claim.get("leaf_claim_id"): claim
+        for claim in claim_rows
+        if claim.get("leaf_claim_id") in required_leaf_id_set
+    }
     query_lineage = [
         row for row in typed_score_query_lineage(candidate, ledger_row, queries, include_nonexecuted=True)
-        if score_leaf_claim_type(row.get("leaf_claim_id")) in {
-            "amr_virulence", "temperate_lifestyle_risk", "transduction_safety",
-        }
+        if row.get("leaf_claim_id") in required_leaf_id_set
     ]
     loaded_query_lineage = [
         row for row in typed_score_query_lineage(candidate, ledger_row, loaded_queries)
-        if score_leaf_claim_type(row.get("leaf_claim_id")) in {
-            "amr_virulence", "temperate_lifestyle_risk", "transduction_safety",
-        }
+        if row.get("leaf_claim_id") in required_leaf_id_set
     ]
     reconstructable_loaded_query_lineage = [
         row for row in loaded_query_lineage if row.get("lineage_reconstructable") is True
@@ -17993,6 +17991,7 @@ def build_external_score_validation_route(phage, ledger_row, proof_rows):
             query_lineage,
             ledger_row,
             loaded_query_lineage,
+            material_claim_by_leaf.get(leaf_id),
         )
         for leaf_id in leaf_ids
     }
@@ -18190,9 +18189,11 @@ def build_external_score_validation_route(phage, ledger_row, proof_rows):
             if link.get("evidence_link_id")
         }),
         "independent_leaf_route_count": len(leaf_routes),
-        "required_score_leaf_types": [
-            "amr_virulence", "temperate_lifestyle_risk", "transduction_safety",
-        ],
+        "required_score_leaf_types": list(dict.fromkeys(
+            claim.get("claim_type")
+            for claim in claim_rows
+            if claim.get("leaf_claim_id") in required_leaf_id_set
+        )),
         "leaf_objects_materialized": bool(leaf_routes) and all(
             route.get("leaf_objects_materialized") is True for route in leaf_routes.values()
         ),

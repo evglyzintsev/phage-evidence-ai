@@ -9,7 +9,7 @@ import compare_scores  # noqa: E402
 
 
 class Issue73SemanticRunStateTests(unittest.TestCase):
-    def test_score_claim_schema_has_three_fixed_leaves_and_compound_parent(self):
+    def test_score_claim_schema_uses_declared_material_leaves_and_dynamic_parent(self):
         phage = {
             "phage_id": "T7",
             "raw_marker_fields": {
@@ -21,7 +21,7 @@ class Issue73SemanticRunStateTests(unittest.TestCase):
         }
         claims = compare_scores.reported_score_claims_from_phage(phage)
         self.assertEqual(
-            set(compare_scores.canonical_score_leaf_ids("T7")),
+            set(compare_scores.canonical_score_leaf_ids("T7", claims)),
             {
                 claim["leaf_claim_id"] for claim in claims
                 if compare_scores.score_leaf_claim_type(claim["leaf_claim_id"])
@@ -29,11 +29,11 @@ class Issue73SemanticRunStateTests(unittest.TestCase):
             },
         )
         parent = next(claim for claim in claims if claim.get("aggregation_role") == "compound_parent")
-        self.assertEqual(parent["claim_id"], "T7_NO_HARD_SAFETY_MARKERS")
-        self.assertEqual(parent["required_leaf_claim_ids"], compare_scores.canonical_score_leaf_ids("T7"))
+        self.assertEqual(parent["claim_id"], "T7_REPORTED_SCORE")
+        self.assertEqual(parent["required_leaf_claim_ids"], sorted(compare_scores.canonical_score_leaf_ids("T7", claims)))
 
     def test_pending_score_parent_is_provisional_and_legacy_field_is_absent(self):
-        phage = {"phage_id": "T7", "reported_score_claims": []}
+        phage = {"phage_id": "T7", "raw_marker_fields": {"amr": False, "virulence": False}}
         route = compare_scores.build_external_score_validation_route(
             phage,
             {"claim_id": "T7 score reliability", "target_confidence": 0.90, "queries_attempted": []},
@@ -69,7 +69,7 @@ class Issue73SemanticRunStateTests(unittest.TestCase):
             "snippet_or_finding": "T7 exact AMR finding",
         }
         route = compare_scores.build_external_score_validation_route(
-            {"phage_id": "T7", "reported_score_claims": []},
+            {"phage_id": "T7", "raw_marker_fields": {"amr": False, "virulence": False}},
             {"claim_id": "T7 score reliability", "target_confidence": 0.90, "queries_attempted": []},
             [proof],
         )["external_evidence_route"]

@@ -412,7 +412,10 @@ class Issue85RequiredLeafTests(unittest.TestCase):
 
     def test_score_contract_materializes_all_independent_leaves(self):
         requests = run_evidence_pipeline.ensure_independent_score_leaf_requests(
-            "T7", {"safety_gate": {}}, [],
+            "T7", {"sample": "T7", "raw_fields": {
+                "amr": False, "virulence": False, "integrase": False,
+                "lysogeny": False, "transduction": False,
+            }}, [],
         )
         by_leaf = {row["leaf_claim_id"]: row for row in requests}
 
@@ -475,7 +478,7 @@ class Issue85RequiredLeafTests(unittest.TestCase):
         ledger = {"claim_id": "T7 score reliability", "queries_attempted": [query]}
         typed = compare_scores.typed_score_query_lineage("T7", ledger, [query], include_nonexecuted=True)
         route = compare_scores.build_external_score_validation_route(
-            {"phage_id": "T7", "reported_score_claims": []}, ledger, [],
+            {"phage_id": "T7", "raw_marker_fields": {"amr": False, "virulence": False}}, ledger, [],
         )["external_evidence_route"]
 
         self.assertEqual(typed[0]["stop_reason"], "blocked_missing_database_executor")

@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import compare_scores
+import claim_spec
 import evidence_audit
 import fetch_papers
 import genome_database
@@ -835,6 +836,8 @@ def classify_request_gap_type(request: dict):
 
     if request.get("request_type"):
         return request["request_type"]
+    if request.get("semantic_domain") == "unmapped_material" or request.get("completion_blocking"):
+        return "schema_adapter_gap"
     if _contains_any_text(text_values, manual_terms):
         return "manual_review_gap"
     if (
@@ -856,6 +859,8 @@ def classify_request_gap_type(request: dict):
 def required_route_for_request(request: dict) -> str:
     claim_type = request.get("claim_type")
     request_type = request.get("request_type") or classify_request_gap_type(request)
+    if request_type == "schema_adapter_gap" or request.get("semantic_domain") == "unmapped_material":
+        return "manual_review_route"
     if request_type == "manual_review_gap":
         return "manual_review"
     # Required score leaves execute both evidence channels.  This request is
@@ -1059,14 +1064,11 @@ def optional_separator_gap_for_request(request: dict) -> bool:
 
 def request_is_score_critical(request: dict) -> bool:
     claim_type = str(request.get("claim_type") or "").lower()
-    leaf_claim_id = str(request.get("leaf_claim_id") or "").upper()
-    claim_id = str(request.get("claim_id") or "").upper()
     return bool(
         request.get("score_critical")
+        or request.get("score_materiality") == "material"
+        or request.get("completion_blocking")
         or claim_type in SCORE_CRITICAL_CLAIM_TYPES
-        or any(token in leaf_claim_id or token in claim_id for token in (
-            "AMR_VIRULENCE", "LYSOGENY_MARKERS", "TRANSDUCTION_SAFETY",
-        ))
     )
 
 
@@ -1169,6 +1171,8 @@ def add_speed_budget_to_request(args, request: dict) -> dict:
 
 
 def canonical_evidence_domain_for_request(request: dict) -> str:
+    if request.get("semantic_domain"):
+        return str(request["semantic_domain"])
     claim_type = str(request.get("claim_type") or "").lower()
     claim_text = " ".join(
         str(request.get(key) or "").lower()
@@ -1225,14 +1229,19 @@ def annotate_request_fetchability(sample: str, request: dict):
         request.get("leaf_claim_id") or request.get("claim_id"),
         request.get("claim_type"),
     )
+    required_source_types = list(
+        request.get("required_evidence_source_types")
+        or source_contract.get("required_evidence_source_types")
+        or []
+    )
     request.update({
-        "leaf_registry_key": source_contract.get("leaf_registry_key"),
-        "required_evidence_source_types": source_contract.get("required_evidence_source_types") or [],
+        "leaf_registry_key": request.get("semantic_domain") or source_contract.get("leaf_registry_key"),
+        "required_evidence_source_types": required_source_types,
         "source_types_attempted": list(request.get("source_types_attempted") or []),
         "resolving_source_obtained": bool(request.get("resolving_source_obtained")),
         "target_reachable_under_current_plan": request.get("target_reachable_under_current_plan", True),
         "confidence_ceiling_under_current_evidence": request.get("confidence_ceiling_under_current_evidence"),
-        "next_required_source_type": request.get("next_required_source_type") or (source_contract.get("required_evidence_source_types") or [None])[0],
+        "next_required_source_type": request.get("next_required_source_type") or (required_source_types or [None])[0],
     })
     request_type = classify_request_gap_type(request)
     request["request_type"] = request_type
@@ -1510,33 +1519,33 @@ def canonical_leaf_claim_id(request: dict, query: str = "") -> str | None:
 
 
 def ensure_independent_score_leaf_requests(sample: str, score_payload: dict, requests: list[dict]):
-    """Materialize every score leaf before route filtering or budget trimming.
-
-    A compound safety request is never allowed to stand in for AMR, lysogeny,
-    or transduction.  Each leaf gets its own literature-search request, while
-    the planner schedules the authoritative database action independently.
-    This keeps the two evidence channels visible and prevents a database-only
-    AMR/transduction request from being mistaken for literature coverage.
-    """
-    if not isinstance((score_payload or {}).get("safety_gate"), dict):
-        return list(requests or [])
+    """Materialize the adapter's actual material leaves before budget trimming."""
     result = list(requests or [])
-    specs = (
-        ("AMR_VIRULENCE", "amr_virulence", [
-            f'"bacteriophage {sample}" complete genome',
-            f'"bacteriophage {sample}" (antibiotic resistance OR virulence OR toxin)',
-        ]),
-        ("LYSOGENY_MARKERS", "temperate_lifestyle_risk", [
-            f'"bacteriophage {sample}" lytic lifecycle',
-            f'"bacteriophage {sample}" (lysogeny OR integrase OR prophage)',
-        ]),
-        ("TRANSDUCTION_SAFETY", "transduction_safety", [
-            f'"bacteriophage {sample}" DNA packaging',
-            f'"bacteriophage {sample}" (generalized transduction OR lateral gene transfer)',
-        ]),
-    )
-    for suffix, claim_type, suggested_queries in specs:
-        leaf_claim_id = f"{sample}_{suffix}"
+    contract = claim_spec.extract_material_claim_specs(score_payload or {"sample": sample})
+    domain_type = {
+        "amr_virulence": "amr_virulence",
+        "lysogeny_lifestyle": "temperate_lifestyle_risk",
+        "transduction_safety": "transduction_safety",
+        "genome_quality": "genome_quality",
+        "annotation": "annotation_completeness",
+        "score_component": "material_score_component",
+        "unmapped_material": "unmapped_material_claim",
+    }
+    for spec in contract.get("material_claim_specs") or []:
+        leaf_claim_id = spec["claim_id"]
+        claim_type = domain_type.get(spec.get("semantic_domain"), "material_score_component")
+        schema_claim = {
+            **spec,
+            "schema_claim_spec": True,
+            "claim_type": claim_type,
+            "sample": sample,
+        }
+        suggested_queries = evidence_audit.schema_claim_queries(sample, schema_claim)
+        database_required = any(
+            "database" in source_type
+            for source_type in spec.get("required_evidence_source_types") or []
+        )
+        unmapped = spec.get("semantic_domain") == "unmapped_material"
         existing = next(
             (
                 request for request in result
@@ -1545,38 +1554,52 @@ def ensure_independent_score_leaf_requests(sample: str, score_payload: dict, req
             None,
         )
         if existing is not None:
-            # Audit-generated request files from older runs marked AMR and
-            # transduction as database-only.  Promote the *same leaf* to the
-            # literature channel here; build_evidence_need_plan below still
-            # schedules its independent database action.
             existing.update({
                 "claim_id": existing.get("claim_id") or leaf_claim_id,
                 "leaf_claim_id": leaf_claim_id,
                 "claim_type": claim_type,
-                "request_type": "fetchable_literature_gap",
+                "candidate_id": sample,
+                "semantic_domain": spec.get("semantic_domain"),
+                "claim_direction": spec.get("claim_direction"),
+                "score_materiality": "material",
+                "required_evidence_source_types": list(spec.get("required_evidence_source_types") or []),
+                "resolving_evidence_source_types": list(spec.get("resolving_evidence_source_types") or []),
+                "schema_adapter_version": spec.get("schema_adapter_version"),
+                "request_type": "schema_adapter_gap" if unmapped else "fetchable_literature_gap",
                 "priority": "high",
                 "ranking_critical": True,
                 "score_critical": True,
                 "status": existing.get("status") or "open",
-                "suggested_queries": suggested_queries,
-                "reason": "required_independent_score_leaf_literature_and_database_execution_contract",
+                "fetch_allowed": not unmapped,
+                "suggested_queries": [] if unmapped else suggested_queries,
+                "reason": "unmapped_material_claim" if unmapped else "required_dynamic_material_claim_execution_contract",
                 "required_leaf_execution": True,
-                "database_evidence_required": True,
+                "database_evidence_required": database_required,
+                "completion_blocking": unmapped,
             })
             continue
         result.append({
             "claim_id": leaf_claim_id,
             "leaf_claim_id": leaf_claim_id,
             "claim_type": claim_type,
-            "request_type": "fetchable_literature_gap",
+            "candidate_id": sample,
+            "semantic_domain": spec.get("semantic_domain"),
+            "claim_direction": spec.get("claim_direction"),
+            "score_materiality": "material",
+            "required_evidence_source_types": list(spec.get("required_evidence_source_types") or []),
+            "resolving_evidence_source_types": list(spec.get("resolving_evidence_source_types") or []),
+            "schema_adapter_version": spec.get("schema_adapter_version"),
+            "request_type": "schema_adapter_gap" if unmapped else "fetchable_literature_gap",
             "priority": "high",
             "ranking_critical": True,
             "score_critical": True,
             "status": "open",
-            "suggested_queries": suggested_queries,
-            "reason": "required_independent_score_leaf_literature_and_database_execution_contract",
+            "fetch_allowed": not unmapped,
+            "suggested_queries": [] if unmapped else suggested_queries,
+            "reason": "unmapped_material_claim" if unmapped else "required_dynamic_material_claim_execution_contract",
             "required_leaf_execution": True,
-            "database_evidence_required": True,
+            "database_evidence_required": database_required,
+            "completion_blocking": unmapped,
         })
     return result
 
@@ -4128,6 +4151,15 @@ def build_evidence_need_plan(args, score_files, iteration=1, prior_iteration_out
             score_payload_for_contract,
             raw_requests,
         )
+        actual_material_leaf_ids = set(claim_spec.required_leaf_claim_ids(score_payload_for_contract))
+        raw_requests = [
+            request for request in raw_requests
+            if not (
+                request.get("leaf_claim_id")
+                and request.get("claim_type") in set(compare_scores.canonical_score_leaf_types())
+                and request.get("leaf_claim_id") not in actual_material_leaf_ids
+            )
+        ]
         annotated_requests = [
             add_speed_budget_to_request(
                 args,
@@ -4337,17 +4369,11 @@ def build_evidence_need_plan(args, score_files, iteration=1, prior_iteration_out
                 getattr(args, "max_queries_per_iteration", getattr(args, "max_queries_per_claim", 2)),
                 args=args,
             )
-            # The score contract owns three independent safety leaves. A
-            # legacy parent request can make one leaf look present before
-            # refinement, then disappear when the parent is filtered. Recover
-            # that leaf explicitly so a pending child cannot be finalized
-            # without its bounded replan executing.
+            # Recover every adapter-declared material child independently; a
+            # parent request must never make a missing child look executed.
             planned_claim_ids = {request.get("claim_id") for request in fetchable}
-            for leaf_claim_id in (
-                f"{sample}_AMR_VIRULENCE",
-                f"{sample}_LYSOGENY_MARKERS",
-                f"{sample}_TRANSDUCTION_SAFETY",
-            ):
+            material_specs = claim_spec.leaf_claim_specs(score_payload_for_contract)
+            for leaf_claim_id in (spec["claim_id"] for spec in material_specs):
                 outcome = (prior_iteration_outcomes or {}).get(leaf_claim_id)
                 if (
                     not outcome
@@ -4400,15 +4426,13 @@ def build_evidence_need_plan(args, score_files, iteration=1, prior_iteration_out
                 )
             ]
             fetchable.sort(key=lambda request: (request_budget_priority(request), str(request.get("claim_id") or "")))
-        # Apply the score-leaf fallback after all parent-request filtering.
+        # Apply the dynamic material-leaf fallback after parent filtering.
         # Otherwise a legacy parent request can be retained early, filtered
         # later, and leave its required child without an executable replan.
         planned_claim_ids = {request.get("claim_id") for request in fetchable}
-        for leaf_claim_id, domain_terms in (
-            (f"{sample}_AMR_VIRULENCE", "exact genome antibiotic resistance virulence"),
-            (f"{sample}_LYSOGENY_MARKERS", "exact phage lysogeny integrase"),
-            (f"{sample}_TRANSDUCTION_SAFETY", "transduction horizontal gene transfer"),
-        ):
+        material_specs = claim_spec.leaf_claim_specs(score_payload_for_contract)
+        for material_spec in material_specs:
+            leaf_claim_id = material_spec["claim_id"]
             outcome = (prior_iteration_outcomes or {}).get(leaf_claim_id)
             if (
                 not outcome
@@ -4422,10 +4446,11 @@ def build_evidence_need_plan(args, score_files, iteration=1, prior_iteration_out
             if not recovered:
                 continue
             recovered.update({
-                "suggested_queries": [
-                    f'"{sample}" {domain_terms}',
-                    f'"{sample}" {domain_terms.split()[0]} safety',
-                ],
+                "suggested_queries": evidence_audit.schema_claim_queries(sample, {
+                    **material_spec,
+                    "schema_claim_spec": True,
+                    "claim_type": recovered.get("claim_type"),
+                }),
                 "reason": "score_leaf_replan_recovered_after_parent_filter",
                 "query_iteration": int(iteration),
                 "refined_from_iteration": int(iteration) - 1,

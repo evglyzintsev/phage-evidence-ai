@@ -30,7 +30,7 @@ class Issue80SemanticContractTests(unittest.TestCase):
         contract = compare_scores.semantic_claim_priority_contract()
         self.assertEqual(
             contract["required_score_leaf_claim_types"],
-            ["amr_virulence", "temperate_lifestyle_risk", "transduction_safety"],
+            "dynamic_from_active_claim_specs",
         )
         self.assertTrue(contract["required_score_leaf_claim_types_equal_ranking_critical_blockers"])
         self.assertFalse(contract["hard_safety"]["independent_external_route"])

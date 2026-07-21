@@ -135,7 +135,7 @@ class Issue83CompletionContractTests(unittest.TestCase):
             self.assertEqual(ledger[0]["queries_attempted"], [])
             self.assertEqual(ledger[0]["queries_loaded_or_reused"][0]["scope"], "reused_history")
             route = compare_scores.build_external_score_validation_route(
-                {"phage_id": "T7"}, ledger[0], []
+                {"phage_id": "T7", "raw_marker_fields": {"amr": False, "virulence": False}}, ledger[0], []
             )
             (outputs / "evidence_need_plan.json").write_text(json.dumps({
                 "query_deduplication": {"query_slot_records": [{

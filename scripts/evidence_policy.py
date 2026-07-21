@@ -78,6 +78,22 @@ CLAIM_POLICIES = {
         "missing_evidence_should_trigger_online_fetch": False,
         "affects_ranking": True,
     },
+    "material_score_component": {
+        "canonical_claim_type": "material_score_component",
+        "primary_evidence_layer": DIRECT_LITERATURE_EVIDENCE,
+        "literature_required_for_raw_claim": True,
+        "llm_judge_useful": True,
+        "missing_evidence_should_trigger_online_fetch": True,
+        "affects_ranking": True,
+    },
+    "unmapped_material_claim": {
+        "canonical_claim_type": "unmapped_material_claim",
+        "primary_evidence_layer": REFERENCE_RULE_EVIDENCE,
+        "literature_required_for_raw_claim": False,
+        "llm_judge_useful": False,
+        "missing_evidence_should_trigger_online_fetch": False,
+        "affects_ranking": True,
+    },
 }
 
 PIPELINE_PROVENANCE_REQUESTS = [
@@ -164,6 +180,10 @@ def needed_evidence_types(claim_type: str, report_values=None) -> list:
         if values.get("safety_gate") or values.get("genomic_safety_score"):
             return list(THERAPEUTIC_EVIDENCE_REQUESTS)
         return list(THERAPEUTIC_EVIDENCE_REQUESTS)
+    if claim_type == "material_score_component":
+        return ["exact-candidate evidence addressing the reported material score component"]
+    if claim_type == "unmapped_material_claim":
+        return ["schema adapter mapping for the material field"]
     return ["claim-specific direct evidence"]
 
 
@@ -189,4 +209,8 @@ def missing_request_reason(claim_type: str) -> str:
         return "Structured host metadata or direct host/strain-level evidence is missing."
     if claim_type == "therapeutic_interpretation":
         return "Therapeutic readiness requires direct host, killing, in vivo, safety, or production evidence."
+    if claim_type == "material_score_component":
+        return "A material DELFI component requires exact-candidate external evidence in its declared semantic domain."
+    if claim_type == "unmapped_material_claim":
+        return "A material field is not mapped by the active versioned DELFI adapter and blocks completion."
     return "Additional direct claim-specific evidence is needed."

@@ -1,0 +1,14 @@
+{
+  "candidates": [
+    {"sample": "NovelPhage-A", "raw_fields": {"amr": false, "virulence": false}},
+    {"sample": "NovelPhage-B", "raw_fields": {"integrase": true, "lysogeny": true}},
+    {"sample": "NovelPhage-C", "raw_fields": {"transduction": false}},
+    {"sample": "NovelPhage-D", "genome_quality_score": {"value": 0.91}, "raw_fields": {"completeness": 91.0}},
+    {"sample": "NovelPhage-E", "annotation_confidence_score": {"value": 0.72}, "raw_fields": {"hypothetical_pct": 38.0}},
+    {"sample": "NovelPhage-F", "score_components": {"infectivity_index": 0.83}},
+    {"sample": "NovelPhage-G", "raw_fields": {"biofilm_gene": true}, "material_fields": ["biofilm_gene"]},
+    {"sample": "NovelPhage-H", "raw_fields": {"lab_batch": "B17"}, "nonmaterial_fields": ["lab_batch"]},
+    {"sample": "NovelPhage-I", "score_schema_version": "2.0", "raw_fields": {"antimicrobial_resistance": false, "temperate_lifestyle": false}},
+    {"sample": "NovelPhage-J", "score_lowering_factors": ["reduced because exact-phage transduction risk was reported"]}
+  ]
+}

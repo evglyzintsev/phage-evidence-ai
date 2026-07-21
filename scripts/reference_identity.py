@@ -119,3 +119,108 @@ def canonical_reference_identity(candidate_id, identity_terms=None):
             "user isolate or score-input genome equals the reference record."
         ),
     }
+
+
+class CandidateIdentityResolver:
+    """One candidate-agnostic resolver for cache, JSON and external records.
+
+    The resolver establishes a named canonical reference entity for evidence
+    retrieval.  It never upgrades that result into proof of the exact DELFI
+    input sequence.
+    """
+
+    schema_version = "2026-07-21.candidate-identity-resolver-v1"
+
+    def resolve(self, candidate, external_records=None):
+        payload = candidate if isinstance(candidate, dict) else {"candidate_label": candidate}
+        label = str(
+            payload.get("candidate_label") or payload.get("sample")
+            or payload.get("phage_id") or payload.get("name") or "unknown_candidate"
+        ).strip()
+        aliases = [
+            str(value).strip()
+            for value in payload.get("aliases") or payload.get("candidate_aliases") or []
+            if str(value).strip()
+        ]
+        host = payload.get("host") or payload.get("reported_host")
+        taxonomy_id = payload.get("taxonomy_id") or payload.get("taxid")
+        reported_accession = payload.get("accession") or payload.get("reported_accession")
+        terms = [label, *aliases, str(host or "")]
+        derivative = any(
+            re.search(rf"\b{re.escape(term)}\b", normalize_identity_name(value))
+            for value in terms
+            for term in _DERIVATIVE_OR_NONREFERENCE_TERMS
+        )
+        cached = None if derivative else canonical_reference_identity(label, aliases)
+        records = [record for record in external_records or [] if isinstance(record, dict)]
+
+        accessions = []
+        canonical_names = []
+        taxonomy_ids = []
+        sources = []
+        if reported_accession:
+            accessions.append(str(reported_accession))
+            sources.append("reported_DELFI_accession")
+        if taxonomy_id:
+            taxonomy_ids.append(str(taxonomy_id))
+            sources.append("reported_DELFI_taxonomy_id")
+        if cached:
+            accessions.append(cached["accession"])
+            canonical_names.append(cached["canonical_name"])
+            aliases.extend(cached.get("aliases") or [])
+            sources.append(cached["source"])
+        for record in records:
+            accession = record.get("accession") or record.get("canonical_accession")
+            name = record.get("canonical_name") or record.get("scientific_name") or record.get("title")
+            taxid = record.get("taxonomy_id") or record.get("taxid")
+            source = record.get("source") or record.get("database")
+            if accession:
+                accessions.append(str(accession))
+            if name:
+                canonical_names.append(str(name))
+            if taxid:
+                taxonomy_ids.append(str(taxid))
+            if source:
+                sources.append(str(source))
+            aliases.extend(str(value) for value in record.get("aliases") or [] if str(value).strip())
+
+        accessions = list(dict.fromkeys(accessions))
+        canonical_names = list(dict.fromkeys(canonical_names))
+        taxonomy_ids = list(dict.fromkeys(taxonomy_ids))
+        aliases = list(dict.fromkeys([label, *aliases]))
+        ambiguous = derivative or len(accessions) > 1 or len(canonical_names) > 1 or len(taxonomy_ids) > 1
+        if derivative:
+            status = "engineered_or_derivative_identity"
+            confidence = 0.0
+        elif ambiguous:
+            status = "ambiguous_identity"
+            confidence = 0.35
+        elif accessions or taxonomy_ids or canonical_names:
+            status = "resolved_canonical_reference_entity"
+            confidence = 0.95 if cached or reported_accession else 0.85
+        else:
+            status = "unresolved_identity"
+            confidence = 0.0
+        return {
+            "schema_version": self.schema_version,
+            "candidate_label": label,
+            "candidate_aliases": aliases,
+            "reported_host": host,
+            "reported_taxonomy_id": str(taxonomy_id) if taxonomy_id is not None else None,
+            "reported_accession": str(reported_accession) if reported_accession else None,
+            "status": status,
+            "candidate_identity_confidence": confidence,
+            "canonical_names": canonical_names,
+            "canonical_reference_accessions": accessions,
+            "taxonomy_ids": taxonomy_ids,
+            "authoritative_sources": list(dict.fromkeys(sources)),
+            "identity_scope": "canonical_reference_entity" if status.startswith("resolved") else "unresolved",
+            "ambiguity_retained": ambiguous,
+            "engineered_derivative": derivative,
+            "exact_delfi_input_identity_proven": False,
+            "exact_delfi_input_hash": None,
+            "scope_limitation": (
+                "Canonical identity is for external evidence retrieval only and does not prove "
+                "the exact DELFI input genome."
+            ),
+        }

@@ -15,8 +15,8 @@ import verify_audit_integrity  # noqa: E402
 
 
 class EvidenceJudgmentChainTests(unittest.TestCase):
-    def test_score_audit_materializes_a_transduction_safety_claim(self):
-        claims = evidence_audit.extract_claims_from_score({"sample": "T7", "raw_fields": {}})
+    def test_score_audit_materializes_only_explicit_transduction_safety_claim(self):
+        claims = evidence_audit.extract_claims_from_score({"sample": "T7", "raw_fields": {"transduction": False}})
 
         claim = next(item for item in claims if item["claim_id"] == "T7_TRANSDUCTION_SAFETY")
         self.assertEqual(claim["claim_type"], "transduction_safety")
