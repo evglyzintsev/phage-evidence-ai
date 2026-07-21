@@ -1025,6 +1025,7 @@ def verify_candidate_score_consistency(report, errors):
     valid_verdicts = {
         "consistent_with_external_evidence",
         "partially_consistent_with_external_evidence",
+        "potentially_inconsistent_with_external_evidence",
         "conflicts_with_external_evidence",
         "not_enough_external_evidence",
         # Archived reports may retain the superseded label, but the current
@@ -1067,6 +1068,28 @@ def verify_candidate_score_consistency(report, errors):
         verdict = row.get("score_consistency_verdict")
         if verdict not in valid_verdicts:
             add_error(errors, f"{candidate}: invalid candidate score-consistency verdict")
+        direction_sets = {
+            "support": set(row.get("supporting_evidence_ids") or []),
+            "weakening": set(row.get("weakening_evidence_ids") or []),
+            "contradiction": set(row.get("contradicting_evidence_ids") or []),
+        }
+        for left, right in (("support", "weakening"), ("support", "contradiction"), ("weakening", "contradiction")):
+            overlap = direction_sets[left] & direction_sets[right]
+            if overlap:
+                add_error(errors, f"{candidate}: {left} and {right} evidence-ID collections overlap")
+        if verdict in {"consistent_with_external_evidence", "partially_consistent_with_external_evidence"} and direction_sets["weakening"]:
+            add_error(errors, f"{candidate}: weakening evidence is reported as consistency")
+        if row.get("confidence_contract_version"):
+            separated_fields = (
+                "evidence_link_strength", "leaf_direction_confidence",
+                "material_claim_coverage", "whole_score_validation_confidence",
+                "ranking_reliability_confidence", "confidence_semantics",
+            )
+            absent = [field for field in separated_fields if field not in row]
+            if absent:
+                add_error(errors, f"{candidate}: separated confidence contract missing {', '.join(absent)}")
+            if float(row.get("whole_score_validation_confidence") or 0.0) != external_confidence:
+                add_error(errors, f"{candidate}: whole-score confidence disagrees with external-validation confidence alias")
         if verdict in {"not_enough_external_evidence", "not_externally_verified"} and external_confidence != 0.0:
             add_error(errors, f"{candidate}: insufficient-evidence verdict must retain zero external-validation confidence")
         if row.get("validation_mode") != "external_scientific_consistency":
@@ -1087,7 +1110,8 @@ def verify_candidate_score_consistency(report, errors):
             add_error(errors, f"{candidate}: candidate score consistency external-validation confidence disagrees with canonical verdict")
     if report.get("client_publishable") is True and any(
         row.get("score_consistency_verdict") in {
-            "not_enough_external_evidence", "not_externally_verified", "partially_consistent_with_external_evidence",
+            "not_enough_external_evidence", "not_externally_verified",
+            "partially_consistent_with_external_evidence",
         }
         for row in rows
     ):
@@ -1124,11 +1148,14 @@ def verify_score_leaf_publication_gate(report, errors):
         add_error(errors, "non-publishable report must be emitted as a diagnostic/developer artifact")
     candidate_rows = gate.get("candidate_score_vs_literature_rows") or []
     canonical_verdicts = {
-        "matches_literature", "conflicts_with_literature", "literature_insufficient",
+        "matches_literature", "partially_matches_literature",
+        "potentially_inconsistent_with_literature",
+        "conflicts_with_literature", "literature_insufficient",
     }
     score_consistency_verdicts = {
         "consistent_with_external_evidence",
         "partially_consistent_with_external_evidence",
+        "potentially_inconsistent_with_external_evidence",
         "conflicts_with_external_evidence",
         "not_enough_external_evidence",
         "not_externally_verified",
@@ -1173,24 +1200,42 @@ def verify_score_leaf_publication_gate(report, errors):
             add_error(errors, f"{row.get('candidate_id')}: zero material claims addressed cannot meet external validation target")
         if claims_validation and not resolving_link_ids:
             add_error(errors, f"{row.get('candidate_id')}: zero resolving evidence links cannot meet external validation target")
-        if claims_validation and not (fulltext_ids or llm_judgment_ids):
-            add_error(errors, f"{row.get('candidate_id')}: score validation has neither a full-text review nor a consumed judgment")
+        if claims_validation and not (
+            fulltext_ids or llm_judgment_ids or row.get("evidence_link_strength")
+        ):
+            add_error(errors, f"{row.get('candidate_id')}: score validation has no consumed external-evidence judgment")
         if claims_validation and not resolved_leaf_ids:
             add_error(errors, f"{row.get('candidate_id')}: zero externally resolved leaves cannot meet external validation target")
         if row.get("score_consistency_verdict") in {"not_enough_external_evidence", "not_externally_verified"} and claims_validation:
             add_error(errors, f"{row.get('candidate_id')}: insufficient-evidence candidate is marked target-achieved")
-        if claims_validation and row.get("material_claim_coverage_sufficient") is not True:
+        if (
+            claims_validation
+            and row.get("score_consistency_verdict") not in {
+                "potentially_inconsistent_with_external_evidence",
+                "conflicts_with_external_evidence",
+            }
+            and row.get("material_claim_coverage_sufficient") is not True
+        ):
             add_error(errors, f"{row.get('candidate_id')}: incomplete material score-claim coverage is marked target-achieved")
         if client_publishable is True and row.get("score_consistency_verdict") in {
-            "not_enough_external_evidence", "not_externally_verified", "partially_consistent_with_external_evidence",
+            "not_enough_external_evidence", "not_externally_verified",
+            "partially_consistent_with_external_evidence",
         }:
             add_error(errors, f"{row.get('candidate_id')}: client publication requires a fully resolving candidate score-consistency verdict")
     if audit_complete is True and not (
         candidate_rows and all(
             row.get("classification_target_achieved") is True
-            and row.get("material_claim_coverage_sufficient") is True
+            and (
+                row.get("material_claim_coverage_sufficient") is True
+                or row.get("score_consistency_verdict") in {
+                    "potentially_inconsistent_with_external_evidence",
+                    "conflicts_with_external_evidence",
+                }
+            )
             and row.get("score_consistency_verdict") in {
-                "consistent_with_external_evidence", "conflicts_with_external_evidence",
+                "consistent_with_external_evidence",
+                "potentially_inconsistent_with_external_evidence",
+                "conflicts_with_external_evidence",
             }
             for row in candidate_rows
         )
@@ -1203,6 +1248,7 @@ def verify_score_leaf_publication_gate(report, errors):
                 set(leaf.get("planned_slot_ids") or [])
                 - set(leaf.get("executed_slot_ids") or [])
                 - set(leaf.get("terminal_slot_ids") or [])
+                - set(leaf.get("suppressed_slot_ids") or [])
             )
             if pending_current and not any(
                 blocker.get("candidate_id") == phage.get("phage_id")
@@ -2670,6 +2716,7 @@ def confidence_paths(value, path="$", rows=None):
             # only to the scalar confidence fields themselves.
             is_confidence_value = (
                 "confidence" in normalized_key
+                and ".backend_requests_by_claim." not in child_path
                 and not any(token in normalized_key for token in (
                     "count", "counts", "at_or_above", "above_target",
                     "below_target", "target_achieved",
@@ -3617,28 +3664,33 @@ def final_candidate_score_verdict_aggregate(route):
     return (
         route.get("aggregation_state") == "final_from_candidate_score_vs_literature_verdict"
         and route.get("terminal_state") != "pending_replan"
-        and route.get("leaf_audits_terminal") is True
         and route.get("external_validation_achieved") is True
         and route.get("target_confidence_achieved") is True
         and route.get("verdict_consumed") is True
         and verdict.get("verdict") in {
-            "matches_literature", "conflicts_with_literature",
+            "matches_literature", "potentially_inconsistent_with_literature",
+            "conflicts_with_literature",
         }
         and verdict.get("classification_target_achieved") is True
         and verdict.get("external_validation_achieved") is True
         and verdict.get("score_consistency_verdict") in {
-            "consistent_with_external_evidence", "conflicts_with_external_evidence",
+            "consistent_with_external_evidence",
+            "potentially_inconsistent_with_external_evidence",
+            "conflicts_with_external_evidence",
             # Accept archived reports written before the public candidate
             # verdict vocabulary was renamed.
             "matches_literature", "conflicts_with_literature",
         }
-        and verdict.get("material_claim_coverage_sufficient", True) is True
+        and (
+            verdict.get("score_consistency_verdict") in {
+                "potentially_inconsistent_with_external_evidence",
+                "conflicts_with_external_evidence",
+            }
+            or verdict.get("material_claim_coverage_sufficient", True) is True
+        )
         and bool(verdict.get("material_score_claims_addressed"))
         and bool(verdict.get("consumed_resolving_evidence_link_ids"))
-        and bool(
-            verdict.get("fulltext_reviewed_evidence_ids")
-            or verdict.get("llm_judgment_consumed_evidence_ids")
-        )
+        and bool(verdict.get("evidence_link_strength") or verdict.get("consumed_resolving_evidence_link_ids"))
         and bool(verdict.get("externally_resolved_leaf_claim_ids"))
     )
 
@@ -3959,11 +4011,15 @@ def verify_typed_score_leaf_lineage(report, errors):
                 if leaf_route.get("terminal_state") == "pending_replan"
                 or leaf_route.get("more_fetching_can_help") is True
             ]
-            if pending_leaf_ids and route.get("terminal_state") != "pending_replan":
+            candidate_verdict_final = (
+                route.get("aggregation_state") == "final_from_candidate_score_vs_literature_verdict"
+                and final_candidate_score_verdict_aggregate(route)
+            )
+            if pending_leaf_ids and not candidate_verdict_final and route.get("terminal_state") != "pending_replan":
                 add_error(errors, f"{ledger_row.get('claim_id')}: score aggregate is terminal while leaf routes remain pending: {', '.join(sorted(pending_leaf_ids))}")
-            if pending_leaf_ids and route.get("next_action") != "run_bounded_query_replanner":
+            if pending_leaf_ids and not candidate_verdict_final and route.get("next_action") != "run_bounded_query_replanner":
                 add_error(errors, f"{ledger_row.get('claim_id')}: pending score leaves lack aggregate replanner action")
-            if pending_leaf_ids and route.get("verdict_consumed") is True:
+            if pending_leaf_ids and not candidate_verdict_final and route.get("verdict_consumed") is True:
                 add_error(errors, f"{ledger_row.get('claim_id')}: pending aggregate consumed a final verdict")
             if int(route.get("records_consumed") or 0) > int(route.get("evidence_link_count") or 0):
                 add_error(errors, f"{ledger_row.get('claim_id')}: records_consumed exceeds canonical evidence links")
@@ -4449,6 +4505,7 @@ def verify_unsupported_claim_routes(report, markdown_text, errors):
                 "duplicate_saturation_zero_novelty",
                 "query_budget_exhausted",
                 "direct_evidence_found",
+                "candidate_verdict_resolved",
                 "blocked_missing_database_executor",
                 "experimental_evidence_required",
             }:

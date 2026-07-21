@@ -44,7 +44,7 @@ class Issue95ConfidencePublicationTests(unittest.TestCase):
         verdict = compare_scores.score_vs_literature_verdict("T7", leaf_routes, 0.90)
 
         self.assertEqual(verdict["verdict"], "literature_insufficient")
-        self.assertEqual(verdict["score_consistency_verdict"], "not_enough_external_evidence")
+        self.assertEqual(verdict["score_consistency_verdict"], "not_externally_verified")
         self.assertEqual(verdict["search_coverage_confidence"], 0.90)
         self.assertEqual(verdict["external_validation_confidence"], 0.0)
         self.assertEqual(verdict["verdict_confidence"], 0.0)

@@ -1071,8 +1071,23 @@ def evidence_direction_confidence(row, *, judgment_method, passage):
         source_quality = 0.95
         text_quality = 1.0
     elif snippet_type in {"abstract", "database_record"}:
-        source_quality = 0.82
-        text_quality = 0.80
+        # An exact named-phage, claim-addressing statement in a traceable
+        # primary-paper abstract or authoritative accession record is strong
+        # evidence in its own right. This remains a heuristic link-strength
+        # calibration, not a probability that DELFI is correct.
+        traceable_primary = (
+            row.get("source_quality_tier") in {
+                "primary_exact_paper_with_pmid_or_doi",
+                "primary_exact_database_accession",
+            }
+            and identity_tier_from_proof(row) in {
+                "canonical_reference_entity",
+                "exact_candidate_accession",
+            }
+            and relevance in {"direct", "weakens", "contradicts"}
+        )
+        source_quality = 0.90 if traceable_primary else 0.82
+        text_quality = 0.90 if traceable_primary else 0.80
     else:
         source_quality = 0.70
         text_quality = 0.65
@@ -1653,6 +1668,10 @@ def source_quality_tier_for_evidence_item(item):
     scope = item.get("evidence_scope")
     quality = item.get("claim_support_quality") or item.get("evidence_quality")
     title = normalize_source_text(first_present(item.get("source_title"), item.get("source"), ""))
+    source_description = normalize_source_text(" ".join(str(value or "") for value in (
+        item.get("summary"), item.get("snippet"), item.get("abstract"),
+        item.get("evidence_text"), item.get("claim_addressing_passage"),
+    )))
 
     if domain == "tool_component" or identity_basis == "tool_component_only":
         return "tool_component_only"
@@ -1674,7 +1693,18 @@ def source_quality_tier_for_evidence_item(item):
     if local_file_hash_for_item(item):
         return "local_pdf_traceable"
     if first_present(item.get("pmid"), item.get("doi"), item.get("pmcid"), item.get("pmid_or_doi")):
-        return "secondary_review" if "review" in title else "primary_exact_paper_with_pmid_or_doi"
+        title_review_markers = (
+            "review", "meta-analysis", "meta analysis", "perspective",
+        )
+        body_review_markers = (
+            "in this review", "this review summarizes", "we review ",
+            "systematic review", "scoping review", "this perspective",
+        )
+        is_review = (
+            any(marker in title for marker in title_review_markers)
+            or any(marker in source_description for marker in body_review_markers)
+        )
+        return "secondary_review" if is_review else "primary_exact_paper_with_pmid_or_doi"
     if source_type in {"database", "metadata", "database annotation evidence"}:
         return "primary_exact_database_accession" if identity_basis != "untraceable" else "untraceable"
     return "untraceable"
@@ -3020,6 +3050,36 @@ def leaf_source_contract(leaf_claim_id, claim_type=None):
     }
 
 
+def source_type_satisfies_contract(source_type, row, accepted_source_types):
+    """Bridge concrete executor types to schema-level evidence categories."""
+    accepted = set(accepted_source_types or [])
+    if source_type in accepted:
+        return True
+    aliases = {
+        "authoritative_genome_annotation_database": {
+            "authoritative_external_database_record", "published_genome_annotation",
+        },
+        "independent_sequence_screen": {
+            "exact_phage_experimental_characterization",
+        },
+        "external_assay": {
+            "exact_phage_experimental_characterization",
+        },
+        "exact_natural_lifecycle_literature": {"peer_reviewed_literature"},
+        "exact_transduction_safety_literature": {"peer_reviewed_literature"},
+        "exact_candidate_contradiction_literature": {"peer_reviewed_literature"},
+        "exact_candidate_literature": {"peer_reviewed_literature"},
+    }
+    compatible = set(aliases.get(source_type, set()))
+    if source_type.endswith("literature") and (
+        row.get("fulltext_checked")
+        or row.get("pdf_or_fulltext_checked")
+        or row.get("snippet_source_type") in {"full_text", "local_pdf"}
+    ):
+        compatible.add("peer_reviewed_full_text")
+    return bool(compatible & accepted)
+
+
 def source_type_for_evidence_row(row, leaf_registry_key=None):
     """Classify evidence conservatively; context cannot masquerade as a resolver."""
     explicit = row.get("evidence_source_type") or row.get("canonical_source_type")
@@ -3180,7 +3240,9 @@ def canonical_attempt_metadata(attempt, claim_id=None):
 
 def customer_grade_leaf_external_support(item, source_type, source_contract):
     """Permit only contract-matched external evidence to resolve a score leaf."""
-    if source_type not in set(source_contract.get("resolving_source_types") or []):
+    if not source_type_satisfies_contract(
+        source_type, item, source_contract.get("resolving_source_types") or []
+    ):
         return False
     if not item_can_contribute_positive_support(item, customer_grade=False):
         return False
@@ -8732,7 +8794,30 @@ def build_candidate_evidence_flow(final):
         candidate_records_by_key = {}
         for record in metadata_by_candidate.get(candidate, []):
             record_key = str(record.get("canonical_record_id") or fetched_record_canonical_key(record))
-            candidate_records_by_key.setdefault(record_key, record)
+            existing = candidate_records_by_key.get(record_key)
+            if existing is None:
+                candidate_records_by_key[record_key] = record
+                continue
+            def record_execution_richness(value):
+                attempts = (
+                    len(value.get("download_attempts") or [])
+                    + len(value.get("fulltext_attempts") or [])
+                    + len(value.get("html_fulltext_attempts") or [])
+                )
+                obtained = bool(
+                    value.get("full_text_downloaded")
+                    or value.get("local_fulltext_path")
+                    or value.get("local_pdf_path")
+                )
+                selected = bool((value.get("pre_pdf_screen") or {}).get("selected_for_expensive_fulltext"))
+                disposition = bool(
+                    (value.get("pre_pdf_screen") or {}).get("skip_reason")
+                    or value.get("rejection_reason")
+                    or value.get("metadata_rejection_reason")
+                )
+                return (int(obtained), attempts, int(selected), int(disposition))
+            if record_execution_richness(record) > record_execution_richness(existing):
+                candidate_records_by_key[record_key] = record
         candidate_records = list(candidate_records_by_key.values())
         # Route-level traces are per-query counters and may coalesce an exact
         # record with several query slots.  Report candidate survivors from
@@ -8789,6 +8874,12 @@ def build_candidate_evidence_flow(final):
                 or record.get("html_fulltext_attempts")
             )
             if screen.get("selected_for_expensive_fulltext"):
+                if record.get("metadata_blocked") or record.get("metadata_conflict"):
+                    # Cross-backend metadata conflict is an explicit
+                    # pre-fulltext rejection. It must not be counted as an
+                    # eligible record whose retrieval was silently skipped.
+                    pre_fulltext_rejections_with_reason += 1
+                    continue
                 # Structured PMC/HTML full text can be obtained in the same
                 # acquisition call without a separate download-attempt row.
                 # It is an attempted and obtained full text, never an
@@ -8801,6 +8892,11 @@ def build_candidate_evidence_flow(final):
                 or record.get("rejection_reason")
                 or record.get("metadata_rejection_reason")
             )
+            if not reason and record.get("pdf_required") is False:
+                # A direct abstract can be deliberately retained without a
+                # PDF request. This is a reconciled pre-fulltext disposition,
+                # not an unaccounted record or a fabricated full-text attempt.
+                reason = record.get("abstract_sufficiency") or "fulltext_not_required_by_screen"
             if reason:
                 pre_fulltext_rejections_with_reason += 1
             else:
@@ -8896,7 +8992,7 @@ def build_candidate_evidence_flow(final):
     return rows
 
 
-def build_candidate_score_consistency(phages, candidate_evidence_flow=None):
+def build_candidate_score_consistency(phages, candidate_evidence_flow=None, pairwise_matrix=None):
     """Project one evidence-backed score verdict per candidate for consumers.
 
     Leaf routes remain available in the JSON for auditability, but callers that
@@ -8919,9 +9015,18 @@ def build_candidate_score_consistency(phages, candidate_evidence_flow=None):
         verdict = route.get("score_vs_literature_verdict") or {}
         flow = flow_by_candidate.get(candidate, {})
         identity = identity_by_candidate.get(candidate, {})
+        candidate_pair_confidences = [
+            clamp_confidence(pair.get("ranking_relation_confidence") or 0.0)
+            for pair in pairwise_matrix or []
+            if candidate in {str(value) for value in pair.get("pair") or []}
+        ]
+        ranking_reliability_confidence = (
+            min(candidate_pair_confidences) if candidate_pair_confidences else 0.0
+        )
         rows.append({
             "candidate_id": candidate,
             "validation_mode": "external_scientific_consistency",
+            "confidence_contract_version": "2026-07-21.separated-confidence-v1",
             "candidate_identity_confidence": float(identity.get("candidate_identity_confidence") or 0.0),
             "canonical_reference_accessions": list(identity.get("canonical_reference_accessions") or []),
             "exact_delfi_input_identity_proven": bool(identity.get("exact_delfi_input_identity_proven")),
@@ -8931,8 +9036,10 @@ def build_candidate_score_consistency(phages, candidate_evidence_flow=None):
             ),
             "reported_delfi_score_basis": verdict.get("reported_delfi_score_basis"),
             "score_consistency_verdict": verdict.get(
-                "score_consistency_verdict", "not_enough_external_evidence"
+                "score_consistency_verdict", "not_externally_verified"
             ),
+            "external_validation_achieved": bool(verdict.get("external_validation_achieved")),
+            "classification_target_achieved": bool(verdict.get("classification_target_achieved")),
             "material_json_score_claims": list(verdict.get("material_json_score_claims") or []),
             "material_claims_addressed": list(verdict.get("material_score_claims_addressed") or []),
             "material_claims_total": len(verdict.get("material_score_claim_ids") or []),
@@ -8956,6 +9063,16 @@ def build_candidate_score_consistency(phages, candidate_evidence_flow=None):
             "external_validation_confidence": float(
                 verdict.get("external_validation_confidence") or 0.0
             ),
+            "whole_score_validation_confidence": float(
+                verdict.get("whole_score_validation_confidence")
+                if verdict.get("whole_score_validation_confidence") is not None
+                else verdict.get("external_validation_confidence") or 0.0
+            ),
+            "evidence_link_strength": dict(verdict.get("evidence_link_strength") or {}),
+            "leaf_direction_confidence": dict(verdict.get("leaf_direction_confidence") or {}),
+            "material_claim_coverage": dict(verdict.get("material_claim_coverage") or {}),
+            "ranking_reliability_confidence": round(ranking_reliability_confidence, 6),
+            "confidence_semantics": dict(verdict.get("confidence_semantics") or {}),
             "search_coverage_confidence": float(
                 verdict.get("search_coverage_confidence") or 0.0
             ),
@@ -8965,7 +9082,7 @@ def build_candidate_score_consistency(phages, candidate_evidence_flow=None):
     return rows
 
 
-def build_canonical_evidence_record_map(proof_rows, post_fulltext_trace=None):
+def build_canonical_evidence_record_map(proof_rows, post_fulltext_trace=None, phages=None):
     """Build the canonical record namespace used by every score evidence link."""
     records = {}
     for row in proof_rows or []:
@@ -8997,6 +9114,27 @@ def build_canonical_evidence_record_map(proof_rows, post_fulltext_trace=None):
             "canonical_record_id": row.get("canonical_record_id"),
             "canonical_record_source": "post_fulltext_candidate_trace",
         }
+    # Deterministic database metric comparisons are materialized while leaf
+    # routes are built, after the literature proof-row collection exists.
+    # Publish those consumed records in the same canonical namespace so every
+    # EvidenceClaimLink remains dereferenceable.
+    for phage in phages or []:
+        for leaf_route in ((phage.get("external_evidence_route") or {}).get("leaf_routes") or {}).values():
+            for link in leaf_route.get("evidence_claim_links") or []:
+                evidence_id = str(link.get("evidence_id") or "")
+                if not evidence_id:
+                    continue
+                compatibility = link.get("compatibility_evidence") or {}
+                records.setdefault(evidence_id, {
+                    "evidence_id": evidence_id,
+                    "claim_id": link.get("claim_id"),
+                    "leaf_claim_id": link.get("target_leaf_claim_id"),
+                    "source_title": link.get("source_type"),
+                    "evidence_domain": compatibility.get("claim_domain"),
+                    "canonical_reference_accession": link.get("canonical_reference_accession"),
+                    "passage_or_finding": compatibility.get("passage_or_finding"),
+                    "canonical_record_source": "consumed_leaf_evidence_claim_link",
+                })
     return records
 
 
@@ -10742,7 +10880,13 @@ def build_unsupported_claim_routes(final, outputs_dir: Path):
             "logical_queries_generated": len(logical_query_ids),
             "logical_queries_executed": len(logical_query_ids),
             "backend_requests_executed": len(backend_request_ids) or len(executed_queries),
-            "records_returned": sum(int(query.get("records_found") or 0) for query in executed_queries),
+            # Current-run metadata contains both accepted and rejected raw
+            # records. Legacy attempt rows can use records_found for accepted
+            # records only, so retain the reconstructed raw denominator.
+            "records_returned": max(
+                sum(int(query.get("records_found") or 0) for query in executed_queries),
+                int(current_search_funnel.get("unique_records") or 0),
+            ),
             "unique_records": int(current_search_funnel.get("unique_records") or 0),
             "identity_survivors": int(current_search_funnel.get("records_after_identity_filter") or 0),
             "domain_survivors": int(current_search_funnel.get("records_after_domain_filter") or 0),
@@ -11265,7 +11409,17 @@ def build_claim_execution_states(final):
                 else:
                     plan_row["should_attempt_improvement"] = canonical["planned"] and not canonical["executed"]
                     plan_row["research_status"] = canonical["terminal_state"]
-                    plan_row["skip_reason"] = canonical["stop_reason"] if canonical["terminal_state"] == "skipped" else None
+                    if plan_row["should_attempt_improvement"]:
+                        plan_row["skip_reason"] = None
+                        plan_row["hard_terminal_reason"] = None
+                    else:
+                        terminal_reason = (
+                            canonical.get("stop_reason")
+                            or canonical.get("terminal_state")
+                            or "route_execution_completed"
+                        )
+                        plan_row["skip_reason"] = terminal_reason
+                        plan_row["hard_terminal_reason"] = terminal_reason
 
     by_claim = {row["claim_id"]: row for row in states}
     for product_row in final.get("product_validation_summary") or []:
@@ -11770,8 +11924,9 @@ def build_query_budget_accounting(final):
                 "novelty_stop": any(query.get("novelty_stop") for query in queries),
             })
     # A plan-only or intentionally fetch-skipped run still has canonical
-    # planner output. Keep those generated slots in accounting so the plan
-    # and report reconcile without pretending that external calls executed.
+    # planner output. Keep unexecuted generated/skipped slots in accounting,
+    # but never synthesize an executed backend call from planner state alone.
+    # Actual calls must be present in the execution ledger above.
     known_slot_ids = {
         record.get("slot_id") for record in logical_query_records
         if record.get("slot_id") and record.get("scope") == "current_run"
@@ -11779,6 +11934,12 @@ def build_query_budget_accounting(final):
     for slot in plan_query_counts.get("query_slot_records") or []:
         if slot.get("state") not in {"generated", "executed", "skipped", "failed"} or slot.get("slot_id") in known_slot_ids:
             continue
+        if slot.get("state") == "executed":
+            # The planner can mark a child slot executed when its candidate-
+            # parent route ran, even though no leaf-specific backend call is
+            # present. Preserve the generated plan variant for reconciliation
+            # while refusing to count it as an actual execution.
+            slot = {**slot, "state": "generated", "backend_requests": []}
         logical_id = slot.get("logical_query_id") or hashlib.sha256(
             f"{slot.get('claim_id')}|{slot.get('iteration')}|{slot.get('slot_id')}|{slot.get('query_text')}".encode("utf-8")
         ).hexdigest()
@@ -12305,6 +12466,23 @@ def reconcile_route_query_scope_from_plan(phages, accounting, outputs_dir=None):
     current_run_id = accounting.get("current_run_id")
     generated_ids = set(accounting.get("current_generated_slot_ids") or [])
     executed_ids = set(accounting.get("current_executed_slot_ids") or [])
+    semantic_duplicate_suppressions = {}
+    if outputs_dir:
+        metadata_dir = Path(outputs_dir) / "targeted_fetch_metadata"
+        for metadata_path in sorted(metadata_dir.glob("*_iter*.json")):
+            metadata = load_json_if_exists(metadata_path, {})
+            rejections = (
+                (metadata.get("query_deduplication") or {})
+                .get("semantic_duplicate_rejections") or []
+            )
+            for rejection in rejections:
+                slot_id = rejection.get("slot_id")
+                if not slot_id:
+                    continue
+                semantic_duplicate_suppressions[slot_id] = str(
+                    rejection.get("reason")
+                    or "semantic_duplicate_requires_material_strategy_difference"
+                )
 
     for phage in phages or []:
         candidate = str(phage.get("phage_id") or "")
@@ -12328,10 +12506,15 @@ def reconcile_route_query_scope_from_plan(phages, accounting, outputs_dir=None):
             planned = {slot.get("slot_id") for slot in matching if slot.get("slot_id")}
             generated = planned & generated_ids
             executed = planned & executed_ids
-            suppressed = {
+            retry_suppressed = {
                 slot.get("slot_id") for slot in matching
                 if slot.get("slot_id") and slot.get("suppression_reason") == "retry_manifest_suppressed"
             }
+            semantic_suppressed = {
+                slot.get("slot_id") for slot in matching
+                if slot.get("slot_id") in semantic_duplicate_suppressions
+            }
+            suppressed = retry_suppressed | semantic_suppressed
             budget_states = sorted({
                 str(slot.get("budget_state")) for slot in matching if slot.get("budget_state")
             })
@@ -12345,6 +12528,9 @@ def reconcile_route_query_scope_from_plan(phages, accounting, outputs_dir=None):
                 "suppression_reasons": sorted({
                     str(slot.get("suppression_reason")) for slot in matching
                     if slot.get("suppression_reason")
+                } | {
+                    semantic_duplicate_suppressions[slot_id]
+                    for slot_id in semantic_suppressed
                 }),
                 "budget_states": budget_states,
                 "current_query_scope_reconciles": not (
@@ -13200,6 +13386,8 @@ def build_product_evidence_acquisition_plan(product_rows):
                 route_name == "literature"
                 and row.get("ranking_critical") is False
                 and row.get("original_ranking_used_this_criterion") is not True
+                and row.get("claim_type") != "score_reliability"
+                and "score reliability" not in normalize_source_text(row.get("claim_or_relation"))
             )
             if optional_separator:
                 decision = {
@@ -13366,6 +13554,47 @@ def expected_fetch_claim_ids(claim_id):
     return set()
 
 
+def attempt_is_material_score_leaf_for_candidate(attempt, candidate):
+    """Recognize dynamic score leaves without relying on a fixed denominator.
+
+    The DELFI schema owns the material-leaf set. Fetch manifests can carry
+    either the explicit materiality flag, a canonical score-leaf type, or a
+    score-reliability evidence domain. Product-context and ranking attempts
+    are excluded even when they name the same candidate.
+    """
+    candidate = str(candidate or "").strip().lower()
+    attempt_candidate = str(
+        attempt.get("candidate_id")
+        or attempt.get("sample")
+        or claim_sample_hint(attempt.get("leaf_claim_id") or attempt.get("claim_id"))
+        or ""
+    ).strip().lower()
+    if not candidate or attempt_candidate != candidate:
+        return False
+
+    claim_type = str(attempt.get("claim_type") or attempt.get("triggered_by_claim_type") or "").lower()
+    leaf_id = str(attempt.get("leaf_claim_id") or attempt.get("claim_id") or "").upper()
+    if (
+        claim_type in {"host_evidence", "therapeutic_interpretation", "therapeutic_readiness", "ranking_claim", "ranking_separator"}
+        or leaf_id.endswith("_HOST_EVIDENCE")
+        or leaf_id.endswith("_THERAPEUTIC_READINESS")
+    ):
+        return False
+
+    domain = str(
+        attempt.get("required_section_domain")
+        or attempt.get("evidence_domain")
+        or attempt.get("required_domain")
+        or ""
+    ).lower()
+    return bool(
+        attempt.get("score_materiality") == "material"
+        or attempt.get("score_critical") is True
+        or claim_type in set(canonical_score_leaf_types()) | SCORE_CRITICAL_CLAIM_TYPES
+        or domain in SECTION_DOMAIN_ALLOWLIST["score_reliability"]
+    )
+
+
 def attempt_matches_claim(attempt, claim_id):
     claim_text = str(claim_id or "")
     attempt_claim = str(attempt.get("claim_id") or "")
@@ -13374,6 +13603,10 @@ def attempt_matches_claim(attempt, claim_id):
     attempt_lower = attempt_claim.lower()
     claim_lower = claim_text.lower()
     expected_lower = {value.lower() for value in expected_claim_ids}
+    if "score reliability" in claim_lower and attempt_is_material_score_leaf_for_candidate(
+        attempt, claim_sample_hint(claim_text)
+    ):
+        return True
     if attempt_claim and (attempt_lower == claim_lower or attempt_lower in claim_lower or claim_lower in attempt_lower):
         return True
     if expected_lower and attempt_lower in expected_lower:
@@ -16729,27 +16962,69 @@ def authoritative_annotation_evidence_rows(candidate, leaf_claim_id, query_linea
         "lysogeny_lifestyle": "lifestyle_marker_annotations",
         "transduction_safety": "transduction_related_annotations",
     }.get(semantic_domain)
-    if not hit_field:
-        return []
     rows = []
     for query in query_lineage or []:
         for action in query.get("action_result_trace") or []:
             if not isinstance(action, dict) or action.get("source_type") != "authoritative_genome_annotation_database":
                 continue
             annotation = action.get("annotation_summary") or {}
-            hits = list((annotation.get("annotation_term_hits") or {}).get(hit_field) or [])
             accession = action.get("accession")
-            if not hits or not accession:
+            if not accession:
                 continue
-            verdict = "contradicts" if claim_direction == "absence" else "supports"
-            route = "contradicts_score_claim" if verdict == "contradicts" else "supports_score_claim"
-            finding = (
-                f"Authoritative annotation for canonical reference accession {accession} "
-                f"declares matching {semantic_domain} features: {', '.join(hits)}."
-            )
-            evidence_id = "annotation-record-" + hashlib.sha256(
-                f"{leaf_claim_id}|{accession}|{semantic_domain}|{'|'.join(hits)}".encode("utf-8")
-            ).hexdigest()[:20]
+            hits = list((annotation.get("annotation_term_hits") or {}).get(hit_field) or []) if hit_field else []
+            if semantic_domain in {"genome_quality", "annotation"}:
+                reported = spec.get("reported_value") or {}
+                reported_inputs = reported.get("reported_inputs") or {}
+                if semantic_domain == "genome_quality":
+                    observed_value = annotation.get("genome_length")
+                    reported_value = reported_inputs.get("genome_length")
+                    metric_name = "genome length"
+                    complete_label = bool(annotation.get("complete_genome_declared"))
+                    if observed_value is None or reported_value is None:
+                        continue
+                    agrees = int(observed_value) == int(reported_value)
+                    comparison = (
+                        f"{metric_name} {observed_value} nt matches the DELFI-reported {reported_value} nt"
+                        if agrees else
+                        f"{metric_name} {observed_value} nt differs from the DELFI-reported {reported_value} nt"
+                    )
+                    extra = "; the authoritative record declares a complete genome" if complete_label else ""
+                else:
+                    observed_value = annotation.get("cds_count")
+                    reported_value = reported_inputs.get("cds_count")
+                    metric_name = "CDS count"
+                    if observed_value is None or reported_value is None:
+                        continue
+                    agrees = int(observed_value) == int(reported_value)
+                    comparison = (
+                        f"{metric_name} {observed_value} matches the DELFI-reported {reported_value}"
+                        if agrees else
+                        f"{metric_name} {observed_value} differs from the DELFI-reported {reported_value}"
+                    )
+                    extra = ""
+                verdict = "supports" if agrees else "weakens"
+                route = "supports_score_claim" if agrees else "weakens_score_claim"
+                finding = (
+                    f"NCBI GenBank record {accession} reports {comparison}{extra}. "
+                    "This comparison audits the named canonical phage and does not prove byte identity with the DELFI input."
+                )
+                evidence_id = "annotation-record-" + hashlib.sha256(
+                    f"{leaf_claim_id}|{accession}|{semantic_domain}|{observed_value}|{reported_value}".encode("utf-8")
+                ).hexdigest()[:20]
+                relevance = "direct" if agrees else "weakens"
+            else:
+                if not hits:
+                    continue
+                verdict = "contradicts" if claim_direction == "absence" else "supports"
+                route = "contradicts_score_claim" if verdict == "contradicts" else "supports_score_claim"
+                finding = (
+                    f"Authoritative annotation for canonical reference accession {accession} "
+                    f"declares matching {semantic_domain} features: {', '.join(hits)}."
+                )
+                evidence_id = "annotation-record-" + hashlib.sha256(
+                    f"{leaf_claim_id}|{accession}|{semantic_domain}|{'|'.join(hits)}".encode("utf-8")
+                ).hexdigest()[:20]
+                relevance = "contradicts" if verdict == "contradicts" else "direct"
             rows.append({
                 "evidence_id": evidence_id,
                 "canonical_evidence_id": evidence_id,
@@ -16763,12 +17038,16 @@ def authoritative_annotation_evidence_rows(candidate, leaf_claim_id, query_linea
                 "source_title": f"NCBI GenBank annotation for {candidate}",
                 "snippet_or_finding": finding,
                 "evidence_text": finding,
-                "claim_relevance": "contradicts" if verdict == "contradicts" else "direct",
-                "verdict": "contradicted" if verdict == "contradicts" else "directly_supported",
+                "claim_relevance": relevance,
+                "verdict": (
+                    "contradicted" if verdict == "contradicts" else
+                    "weakened" if verdict == "weakens" else
+                    "directly_supported"
+                ),
                 "effect_direction": verdict,
                 "paper_json_route": route,
                 "deterministic_paper_json_route": route,
-                "deterministic_route_reason": "matching positive feature declaration in authoritative exact-reference annotation",
+                "deterministic_route_reason": "direct deterministic comparison with authoritative exact-reference annotation",
                 "identity_tier": "canonical_reference_entity",
                 "identity_match": "canonical_reference_entity",
                 "candidate_identity_tier": "exact_natural_candidate",
@@ -16782,6 +17061,7 @@ def authoritative_annotation_evidence_rows(candidate, leaf_claim_id, query_linea
                 "accession": accession,
                 "strict_evidence_validated": True,
                 "proof_strength": "strong",
+                "source_quality_tier": "primary_exact_database_accession",
                 "snippet_source_type": "database_record",
             })
     return rows
@@ -17093,7 +17373,7 @@ def canonical_leaf_confidence_source(ledger_row, iteration_traces):
 
 
 def score_leaf_more_fetching_can_help(status, traces, evidence_rows):
-    if status in {"externally_supported", "contradicted"}:
+    if status in {"externally_supported", "weakened", "contradicted"}:
         return False
     if not traces:
         return True
@@ -17191,18 +17471,25 @@ def score_leaf_route(candidate, leaf_claim_id, evidence_rows, query_lineage, led
         for item in query.get("action_result_trace") or []
         if item.get("source_type") in CANONICAL_LEAF_SOURCE_TYPES
     ))
-    resolving_source_obtained = bool(
-        set(source_types_attempted) & set(source_contract["resolving_source_types"])
-        and any(
+    resolving_source_obtained = any(
+        source_type_satisfies_contract(
+            source_type_for_evidence_row(row, registry_key),
+            row,
+            source_contract["resolving_source_types"],
+        )
+        and (
             claim_relevance_from_proof(row) in {"direct", "partial", "contradicts", "weakens"}
             or row.get("verdict") in {"contradicted", "weakened"}
-            for row in evidence_rows
         )
+        for row in evidence_rows
     )
     next_required_source_type = next(
         (
             source_type for source_type in source_contract["required_evidence_source_types"]
-            if source_type not in source_types_attempted
+            if not any(
+                source_type_satisfies_contract(attempted, {}, {source_type})
+                for attempted in source_types_attempted
+            )
         ),
         None,
     )
@@ -17264,7 +17551,11 @@ def score_leaf_route(candidate, leaf_claim_id, evidence_rows, query_lineage, led
     supporting = [
         row for row in evidence_rows
         if item_can_contribute_positive_support(row, customer_grade=False)
-        and source_type_for_evidence_row(row, registry_key) in set(source_contract["resolving_source_types"])
+        and source_type_satisfies_contract(
+            source_type_for_evidence_row(row, registry_key),
+            row,
+            source_contract["resolving_source_types"],
+        )
     ]
     customer_supporting = [
         row for row in supporting
@@ -17295,7 +17586,7 @@ def score_leaf_route(candidate, leaf_claim_id, evidence_rows, query_lineage, led
     # confidence of newly consumed, resolving external evidence.  This only
     # raises the value for a direct support/contradiction already accepted by
     # the source contract; unresolved/context routes retain their prior cap.
-    if status in {"externally_supported", "contradicted"} and (
+    if status in {"externally_supported", "weakened", "contradicted"} and (
         confidence is None or confidence < status_confidence
     ):
         confidence = status_confidence
@@ -17323,6 +17614,13 @@ def score_leaf_route(candidate, leaf_claim_id, evidence_rows, query_lineage, led
     # terminal stop reason (for example an unavailable database executor).
     if persistent_source_failure:
         blocked_execution_reason = "persistent_source_failure"
+    if (
+        registry_key == "amr_virulence"
+        and not resolving_source_obtained
+        and not more_fetching_can_help
+        and any(trace.get("independent_sequence_screen_executor_missing") for trace in iteration_traces)
+    ):
+        blocked_execution_reason = "blocked_missing_database_executor"
     if blocked_execution_reason:
         status = "unresolved"
         confidence = 0.0
@@ -17333,7 +17631,7 @@ def score_leaf_route(candidate, leaf_claim_id, evidence_rows, query_lineage, led
     elif status == "contradicted":
         terminal_state = "contradicted"
     elif status == "weakened" and not more_fetching_can_help:
-        terminal_state = "contradicted"
+        terminal_state = "weakened"
     elif status == "unresolved" and comprehensive_literature_search_completed:
         # Literature-insufficient is a valid *candidate* result only after
         # the complete registered cascade executed without a source failure.
@@ -17354,6 +17652,23 @@ def score_leaf_route(candidate, leaf_claim_id, evidence_rows, query_lineage, led
         )
     else:
         terminal_state = "target_reached" if not more_fetching_can_help else "pending_replan"
+    if (
+        iteration_traces
+        and terminal_state != "pending_replan"
+        and iteration_traces[-1].get("iteration_outcome") == "pending_replan"
+        and not iteration_traces[-1].get("terminal")
+    ):
+        # The query itself scheduled a replan, then a consumed external record
+        # resolved or terminally blocked the leaf during aggregation. Record
+        # that real controller transition instead of leaving contradictory
+        # pending state in the final trace.
+        iteration_traces[-1].update({
+            "next_action": "publish_external_verdict" if status != "unresolved" else terminal_state,
+            "iteration_outcome": "external_evidence_resolved" if status != "unresolved" else terminal_state,
+            "terminal": True,
+            "terminal_reason": terminal_state,
+            "strategy_signal": None,
+        })
     final_iteration_trace = None
     if terminal_state == "no_materially_new_strategy":
         final_iteration_trace = {
@@ -17732,22 +18047,26 @@ def score_vs_literature_verdict(candidate, leaf_routes, target_confidence):
             link for link in direct_evidence_links
             if link.get("evidence_link_verdict") == "supports"
         ]
-        contradictory_links = [
+        weakening_links = [
             link for link in direct_evidence_links
-            if link.get("evidence_link_verdict") in {"weakens", "contradicts"}
+            if link.get("evidence_link_verdict") == "weakens"
+        ]
+        contradiction_links = [
+            link for link in direct_evidence_links
+            if link.get("evidence_link_verdict") == "contradicts"
         ]
         for link in supporting_links:
             if link.get("evidence_id"):
                 supporting_evidence_ids.add(str(link["evidence_id"]))
             supported_claim_ids.add(leaf_claim_id)
-        for link in contradictory_links:
+        for link in weakening_links:
+            if link.get("evidence_id"):
+                weakening_evidence_ids.add(str(link["evidence_id"]))
+            weakened_claim_ids.add(leaf_claim_id)
+        for link in contradiction_links:
             if link.get("evidence_id"):
                 contradicting_evidence_ids.add(str(link["evidence_id"]))
-            if link.get("evidence_link_verdict") == "contradicts":
-                contradicted_claim_ids.add(leaf_claim_id)
-            else:
-                weakening_evidence_ids.add(str(link.get("evidence_id") or link.get("evidence_link_id") or ""))
-                weakened_claim_ids.add(leaf_claim_id)
+            contradicted_claim_ids.add(leaf_claim_id)
 
         trace_rows = list(route.get("iteration_traces") or [])
         executed_queries = int(route.get("logical_queries_executed") or 0)
@@ -17831,13 +18150,31 @@ def score_vs_literature_verdict(candidate, leaf_routes, target_confidence):
     # never of route/controller confidence.  A material claim gets the best
     # independently judged direction for that claim; candidate-level support
     # must still cover every material claim.
+    leaf_direction_confidence = {}
+    evidence_link_strength = {}
+    for leaf_id in material_claim_ids:
+        direction_values = {"supports": [], "weakens": [], "contradicts": []}
+        for link in (leaf_routes.get(leaf_id) or {}).get("evidence_claim_links") or []:
+            if not consumed_resolving_evidence_link(link):
+                continue
+            direction = link.get("evidence_link_verdict")
+            if direction not in direction_values:
+                continue
+            strength = clamp_confidence(link.get("verdict_confidence") or 0.0)
+            direction_values[direction].append(strength)
+            link_id = str(link.get("evidence_link_id") or link.get("evidence_id") or "")
+            if link_id:
+                evidence_link_strength[link_id] = round(strength, 6)
+        leaf_direction_confidence[leaf_id] = {
+            direction: round(max(values or [0.0]), 6)
+            for direction, values in direction_values.items()
+        }
+        leaf_direction_confidence[leaf_id]["unresolved"] = not any(direction_values.values())
     leaf_direction_confidences = {
         leaf_id: max(
-            [float(link.get("verdict_confidence") or 0.0)
-             for link in (leaf_routes.get(leaf_id) or {}).get("evidence_claim_links") or []
-             if consumed_resolving_evidence_link(link)] or [0.0]
+            confidence["supports"], confidence["weakens"], confidence["contradicts"]
         )
-        for leaf_id in material_claim_ids
+        for leaf_id, confidence in leaf_direction_confidence.items()
     }
     support_direction_confidences = [
         float(link.get("verdict_confidence") or 0.0)
@@ -17860,12 +18197,24 @@ def score_vs_literature_verdict(candidate, leaf_routes, target_confidence):
         if consumed_resolving_evidence_link(link)
         and link.get("evidence_link_verdict") == "contradicts"
     ]
+    material_claim_coverage_fraction = (
+        len(material_claims_addressed) / len(material_claim_ids)
+        if material_claim_ids else 0.0
+    )
     if contradicting_evidence_ids:
         verdict = "conflicts_with_literature"
         evidence_confidence = max(contradiction_direction_confidences or weakening_direction_confidences or [0.0])
+    elif weakening_evidence_ids:
+        verdict = "potentially_inconsistent_with_literature"
+        evidence_confidence = max(weakening_direction_confidences or [0.0])
     elif all_material_claims_addressed:
         verdict = "matches_literature"
         evidence_confidence = min(leaf_direction_confidences.values() or [0.0])
+    elif supporting_evidence_ids:
+        verdict = "partially_matches_literature"
+        # Link and leaf-direction strengths remain available above, but an
+        # incompletely covered score has no whole-score validation confidence.
+        evidence_confidence = 0.0
     else:
         verdict = "literature_insufficient"
         # A high-confidence insufficiency verdict is valid only after a
@@ -17914,9 +18263,15 @@ def score_vs_literature_verdict(candidate, leaf_routes, target_confidence):
         material_claim_ids and all_material_claims_addressed
     )
     externally_validated = bool(
-        verdict in {"matches_literature", "conflicts_with_literature"}
+        verdict in {
+            "matches_literature", "potentially_inconsistent_with_literature",
+            "conflicts_with_literature",
+        }
         and evidence_inputs_satisfied
-        and material_claim_coverage_sufficient
+        and (
+            verdict in {"potentially_inconsistent_with_literature", "conflicts_with_literature"}
+            or material_claim_coverage_sufficient
+        )
         and evidence_confidence >= target_confidence
     )
     # Preserve the measured strength of consumed external evidence even when
@@ -17944,27 +18299,29 @@ def score_vs_literature_verdict(candidate, leaf_routes, target_confidence):
     if hard_stop_reasons:
         calculation_trace.append("hard_stops=" + "; ".join(sorted(hard_stop_reasons)))
     if not has_consumed_resolving_evidence:
-        score_consistency_verdict = "not_enough_external_evidence"
+        score_consistency_verdict = "not_externally_verified"
         score_impact = "not_assessable_without_consumed_resolving_evidence"
     elif contradicted_claim_ids:
         score_consistency_verdict = "conflicts_with_external_evidence"
         score_impact = "direct_external_contradiction_requires_score_review"
+    elif weakened_claim_ids:
+        score_consistency_verdict = "potentially_inconsistent_with_external_evidence"
+        score_impact = "external_evidence_indicates_a_material_score_weakening_factor"
     elif all_material_claims_addressed and not weakened_claim_ids:
         score_consistency_verdict = "consistent_with_external_evidence"
         score_impact = "no_material_score_lowering_factor_detected"
-    else:
+    elif supporting_evidence_ids:
         score_consistency_verdict = "partially_consistent_with_external_evidence"
-        score_impact = (
-            "external_evidence_indicates_score_lowering_factor_or_unresolved_material_claim"
-            if weakened_claim_ids else
-            "material_score_claim_coverage_remains_incomplete"
-        )
+        score_impact = "material_score_claim_coverage_remains_incomplete"
+    else:
+        score_consistency_verdict = "not_externally_verified"
+        score_impact = "not_assessable_without_consumed_resolving_evidence"
     calculation_trace.append(
         "score_consistency_verdict="
         f"{score_consistency_verdict} material_coverage_sufficient={material_claim_coverage_sufficient}"
     )
     return {
-        "schema_version": "2026-07-19.external-scientific-consistency-v3",
+        "schema_version": "2026-07-21.external-scientific-consistency-v4",
         "validation_mode": "external_scientific_consistency",
         "candidate_id": candidate,
         "verdict": verdict,
@@ -17972,6 +18329,19 @@ def score_vs_literature_verdict(candidate, leaf_routes, target_confidence):
         # confidence for backward-compatible readers.  Coverage is separate.
         "verdict_confidence": external_validation_confidence,
         "external_validation_confidence": external_validation_confidence,
+        "whole_score_validation_confidence": external_validation_confidence,
+        "evidence_link_strength": evidence_link_strength,
+        "leaf_direction_confidence": leaf_direction_confidence,
+        "material_claim_coverage": {
+            "addressed": len(material_claims_addressed),
+            "total": len(material_claim_ids),
+            "fraction": round(material_claim_coverage_fraction, 6),
+        },
+        "confidence_semantics": {
+            "evidence_link_strength": "heuristic strength of a consumed evidence-to-claim link; not an empirical probability that DELFI is correct",
+            "leaf_direction_confidence": "strongest consumed external evidence strength per scientific direction and material claim",
+            "whole_score_validation_confidence": "evidence-derived strength of the candidate-level consistency verdict, reduced by incomplete material-claim coverage for partial support",
+        },
         "search_coverage_confidence": search_coverage_confidence,
         "classification_target": target_confidence,
         "classification_target_achieved": externally_validated,
@@ -18159,8 +18529,22 @@ def build_external_score_validation_route(phage, ledger_row, proof_rows):
         "exact_delfi_input_identity_proven": bool(identity_contract.get("exact_delfi_input_identity_proven")),
         "exact_delfi_input_hash": identity_contract.get("exact_delfi_input_hash"),
     })
+    candidate_classification_final = bool(
+        score_vs_literature.get("classification_target_achieved") is True
+        and score_vs_literature.get("external_validation_achieved") is True
+    )
     status = provisional_status if all_leaf_audits_terminal else "unresolved"
     confidence = provisional_confidence
+    if candidate_classification_final:
+        consistency_verdict = score_vs_literature.get("score_consistency_verdict")
+        if consistency_verdict == "consistent_with_external_evidence":
+            status = "externally_supported"
+        elif consistency_verdict == "conflicts_with_external_evidence":
+            status = "contradicted"
+        elif consistency_verdict == "potentially_inconsistent_with_external_evidence":
+            status = "weakened"
+        confidence = score_vs_literature.get("external_validation_confidence", confidence)
+    controller_pending_leaf_ids = [] if candidate_classification_final else pending_leaf_ids
     executed_queries = [
         query for query in queries
         if query.get("executed", True) and query_utils.canonical_query_scope(query) == "current_run"
@@ -18375,20 +18759,23 @@ def build_external_score_validation_route(phage, ledger_row, proof_rows):
         ),
         "validation_direction": validation_direction_for_status(status),
         "terminal_state": (
+            "candidate_verdict_resolved" if candidate_classification_final else
             "target_reached" if status == "externally_supported" else
             "contradicted" if status == "contradicted" else
-            "pending_replan" if pending_leaf_ids else
+            "pending_replan" if controller_pending_leaf_ids else
             blocked_leaf_reasons[0] if blocked_leaf_reasons else
             "no_materially_new_strategy"
         ),
-        "more_fetching_can_help": bool(pending_leaf_ids),
+        "more_fetching_can_help": bool(controller_pending_leaf_ids),
         "next_action": (
-            "run_bounded_query_replanner" if pending_leaf_ids else
+            "publish_bounded_external_result" if candidate_classification_final else
+            "run_bounded_query_replanner" if controller_pending_leaf_ids else
             blocked_leaf_reasons[0] if blocked_leaf_reasons else
             "publish_bounded_external_result"
         ),
         "terminal_reason": (
-            "pending_next_iteration" if pending_leaf_ids else
+            "candidate_classification_target_reached" if candidate_classification_final else
+            "pending_next_iteration" if controller_pending_leaf_ids else
             blocked_leaf_reasons[0] if blocked_leaf_reasons else
             "no_materially_new_strategy"
         ),
@@ -18574,13 +18961,20 @@ def build_score_leaf_publication_gate(phages):
             candidate_verdict.get("evidence_validation_inputs_satisfied") is True
             and material_claims_addressed
             and resolving_link_ids
-            and (fulltext_ids or llm_judgment_ids)
             and resolved_leaf_ids
         )
+        material_nonagreement = candidate_verdict.get("score_consistency_verdict") in {
+            "potentially_inconsistent_with_external_evidence",
+            "conflicts_with_external_evidence",
+        }
         candidate_is_classified_at_target = bool(
-            candidate_verdict.get("verdict") in {"matches_literature", "conflicts_with_literature"}
+            candidate_verdict.get("verdict") in {
+                "matches_literature", "potentially_inconsistent_with_literature",
+                "conflicts_with_literature",
+            }
             and candidate_verdict.get("score_consistency_verdict") in {
-                "consistent_with_external_evidence", "conflicts_with_external_evidence",
+                "consistent_with_external_evidence", "potentially_inconsistent_with_external_evidence",
+                "conflicts_with_external_evidence",
                 # Compatibility for a report written before the candidate
                 # score-consistency vocabulary was introduced.
                 "matches_literature", "conflicts_with_literature",
@@ -18588,7 +18982,10 @@ def build_score_leaf_publication_gate(phages):
             and candidate_verdict.get("classification_target_achieved") is True
             and candidate_verdict.get("external_validation_achieved") is True
             and evidence_validation_inputs_satisfied
-            and candidate_verdict.get("material_claim_coverage_sufficient", True) is True
+            and (
+                material_nonagreement
+                or candidate_verdict.get("material_claim_coverage_sufficient", True) is True
+            )
             and external_validation_confidence >= float(candidate_verdict.get("classification_target") or CUSTOMER_GRADE_THRESHOLD)
         )
         candidate_row = {
@@ -18615,6 +19012,14 @@ def build_score_leaf_publication_gate(phages):
             "supporting_evidence_ids": list(candidate_verdict.get("supporting_evidence_ids") or []),
             "weakening_evidence_ids": list(candidate_verdict.get("weakening_evidence_ids") or []),
             "contradicting_evidence_ids": list(candidate_verdict.get("contradicting_evidence_ids") or []),
+            "evidence_link_strength": dict(candidate_verdict.get("evidence_link_strength") or {}),
+            "leaf_direction_confidence": dict(candidate_verdict.get("leaf_direction_confidence") or {}),
+            "material_claim_coverage": dict(candidate_verdict.get("material_claim_coverage") or {}),
+            "whole_score_validation_confidence": float(
+                candidate_verdict.get("whole_score_validation_confidence")
+                if candidate_verdict.get("whole_score_validation_confidence") is not None
+                else external_validation_confidence
+            ),
             "calculation_trace": list(candidate_verdict.get("calculation_trace") or []),
             "consumed_resolving_evidence_link_ids": resolving_link_ids,
             "fulltext_reviewed_evidence_ids": fulltext_ids,
@@ -18623,7 +19028,9 @@ def build_score_leaf_publication_gate(phages):
         }
         candidate_rows.append(candidate_row)
         if candidate_row["verdict"] not in {
-            "matches_literature", "conflicts_with_literature", "literature_insufficient",
+            "matches_literature", "partially_matches_literature",
+            "potentially_inconsistent_with_literature",
+            "conflicts_with_literature", "literature_insufficient",
         }:
             blockers.append({
                 "candidate_id": phage.get("phage_id"),
@@ -18648,7 +19055,7 @@ def build_score_leaf_publication_gate(phages):
                 "llm_judgments_consumed": len(llm_judgment_ids),
                 "externally_resolved_leaves": len(resolved_leaf_ids),
             })
-        if not candidate_row["material_claim_coverage_sufficient"]:
+        if not candidate_row["material_claim_coverage_sufficient"] and not material_nonagreement:
             blockers.append({
                 "candidate_id": phage.get("phage_id"),
                 "reason": "candidate_material_score_claim_coverage_incomplete",
@@ -18668,7 +19075,8 @@ def build_score_leaf_publication_gate(phages):
             planned_ids = set(leaf.get("planned_slot_ids") or [])
             executed_ids = set(leaf.get("executed_slot_ids") or [])
             terminal_ids = set(leaf.get("terminal_slot_ids") or [])
-            outstanding_ids = planned_ids - executed_ids - terminal_ids
+            suppressed_ids = set(leaf.get("suppressed_slot_ids") or [])
+            outstanding_ids = planned_ids - executed_ids - terminal_ids - suppressed_ids
             # The candidate-level verdict owns publication completeness.  A
             # fully covered, high-confidence literature-insufficient verdict
             # remains valid even though an individual leaf is intentionally
@@ -18716,7 +19124,10 @@ def build_score_leaf_publication_gate(phages):
     candidate_counts = {
         "total": len(candidate_rows),
         "classified": sum(
-            row["verdict"] in {"matches_literature", "conflicts_with_literature", "literature_insufficient"}
+            row["verdict"] in {
+                "matches_literature", "potentially_inconsistent_with_literature",
+                "conflicts_with_literature", "literature_insufficient",
+            }
             for row in candidate_rows
         ),
         "matches_literature": sum(row["verdict"] == "matches_literature" for row in candidate_rows),
@@ -18898,7 +19309,11 @@ def validate_evidence_improvement_integrity(final):
             errors.append(f"{relation.get('relation')}: soft tie confidence >=0.85 requires separator search")
     for task in final.get("product_evidence_acquisition_plan", []) or []:
         if task.get("should_attempt_improvement") is False and not task.get("hard_terminal_reason"):
-            errors.append(f"{task.get('claim_id')}: skipped improvement lacks an explicit hard terminal reason")
+            errors.append(
+                f"{task.get('claim_id')}: skipped improvement lacks an explicit hard terminal reason "
+                f"(route={task.get('route_name')}, claim_type={task.get('claim_type')}, "
+                f"optional_separator={task.get('optional_separator')}, skip_reason={task.get('skip_reason')})"
+            )
         if task.get("research_status") == "pending_replan" and task.get("should_attempt_improvement") is not True:
             errors.append(f"{task.get('claim_id')}: pending research-plan leaf is not scheduled for improvement")
     for row in final.get("product_validation_summary", []) or []:
@@ -22900,10 +23315,12 @@ def generate_report(
     final["candidate_evidence_flow"] = build_candidate_evidence_flow(final)
     final["candidate_score_consistency"] = build_candidate_score_consistency(
         final.get("ranked_phages"), final["candidate_evidence_flow"],
+        pairwise_matrix=final.get("pairwise_ranking_matrix"),
     )
     final["canonical_evidence_record_map"] = build_canonical_evidence_record_map(
         final.get("literature_database_proof_rows"),
         final["post_fulltext_candidate_trace"],
+        all_phages_for_dashboard,
     )
     # Query accounting consumes the canonical post-fulltext lineage so raw,
     # duplicate, and poor-recall metrics reconcile to the same record ledger.

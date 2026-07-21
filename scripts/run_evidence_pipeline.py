@@ -361,7 +361,15 @@ def evidence_processing_backlog(outputs_dir: Path, targeted_fetch_phase: dict):
         metadata = load_json_file(metadata_path) or {}
         backend = load_json_file(Path(audit_output_paths(outputs_dir, sample)["backend_json"])) or {}
         judged_titles = set()
+        resolved_claim_ids = set()
         for claim in backend.get("claim_audits") or []:
+            consistency_status = str(
+                (claim.get("paper_json_consistency") or {}).get("status")
+                or claim.get("literature_consistency")
+                or ""
+            )
+            if consistency_status in {"supports", "weakens", "contradicts"}:
+                resolved_claim_ids.add(str(claim.get("claim_id") or ""))
             for item in (claim.get("paper_evidence_used") or []):
                 title = str(item.get("source_title") or item.get("title") or "").strip().lower()
                 route = str(item.get("llm_paper_json_route") or item.get("deterministic_paper_json_route") or item.get("paper_json_route") or "")
@@ -373,6 +381,11 @@ def evidence_processing_backlog(outputs_dir: Path, targeted_fetch_phase: dict):
         for record in metadata.get("records") or []:
             screen = record.get("pre_pdf_screen") or {}
             if not screen.get("metadata_identity_pass"):
+                continue
+            if str(record.get("triggered_by_claim_id") or "") in resolved_claim_ids:
+                # Once a claim already has a consumed resolving judgment,
+                # another directness survivor cannot block replanning for the
+                # still-unresolved leaves. It remains in metadata for audit.
                 continue
             title = str(record.get("title") or "").strip().lower()
             attempts = (
@@ -2142,7 +2155,7 @@ def score_claim_literature_focus(request):
     if claim_type in {"amr_virulence", "amr_virulence_absence"} or "AMR_VIRULENCE" in leaf_claim_id:
         return ("genome annotation", "antibiotic resistance OR virulence OR toxin")
     if claim_type in {"lifestyle_safety", "temperate_lifestyle_risk", "temperate_lifestyle_risk_absence"} or "LYSOGENY_MARKERS" in leaf_claim_id:
-        return ("lytic lifecycle", "lysogeny OR integrase OR prophage")
+        return ('("lysis time" OR "obligatory lytic" OR "obligately lytic")', "lysogeny OR integrase OR prophage")
     if claim_type in {"transduction_safety", "transduction_safety_absence"} or "TRANSDUCTION_SAFETY" in leaf_claim_id:
         return ("DNA packaging", "generalized transduction OR lateral gene transfer")
     return ("genome characterization", request_domain_query_terms(request))
@@ -3880,8 +3893,9 @@ def append_database_attempt(outputs_dir: Path, sample: str, request: dict, query
 
     The common manifest is intentionally shared with literature actions so
     reconciliation can prove every planned score leaf reached its actual
-    executor.  Database annotation output is not converted into a literature
-    proof row and cannot create a confidence gain by itself.
+    executor. Database output remains distinct from literature. A positive,
+    exact-reference metric comparison may resolve its matching material score
+    claim; annotation silence must never support an absence claim.
     """
     manifest = load_fetch_attempt_manifest(outputs_dir)
     query_text = str(
@@ -4222,6 +4236,7 @@ def build_evidence_need_plan(args, score_files, iteration=1, prior_iteration_out
                     request_is_score_critical(request)
                     and request.get("leaf_registry_key") in {
                         "amr_virulence", "lysogeny_lifestyle", "transduction_safety",
+                        "genome_quality", "annotation", "score_provenance",
                     }
                 )
             )
@@ -6638,7 +6653,14 @@ def write_pipeline_state(outputs_dir: Path, summary: dict, timing_rows: list, st
     return snapshot, summary_path, timing_path
 
 
-def build_run_completion(outputs_dir: Path, run_id: str, runtime_seconds: float, integrity_valid: bool, timing_rows=None):
+def build_run_completion(
+    outputs_dir: Path,
+    run_id: str,
+    runtime_seconds: float,
+    integrity_valid: bool,
+    timing_rows=None,
+    execution_summary=None,
+):
     """Derive the terminal CLI state from the verified report, never from prose."""
     outputs_dir = Path(outputs_dir)
     report_path = outputs_dir / "ranking_validation_report.json"
@@ -6720,11 +6742,17 @@ def build_run_completion(outputs_dir: Path, run_id: str, runtime_seconds: float,
         for row in report.get("candidate_score_consistency") or []
         if row.get("candidate_id")
     }
+    flow_by_candidate = {
+        str(row.get("candidate_id")): row
+        for row in report.get("candidate_evidence_flow") or []
+        if row.get("candidate_id")
+    }
     for phage in ranked_phages:
         candidate_id = str(phage.get("phage_id") or "unknown_candidate")
         route = phage.get("external_evidence_route") or {}
         verdict = route.get("score_vs_literature_verdict") or phage.get("score_vs_literature_verdict") or {}
         consistency = consistency_by_candidate.get(candidate_id, {})
+        flow = flow_by_candidate.get(candidate_id, {})
         coverage = verdict.get("search_coverage_trace") or []
         candidate_proofs = [
             row for row in proof_rows
@@ -6746,6 +6774,7 @@ def build_run_completion(outputs_dir: Path, run_id: str, runtime_seconds: float,
         ]
         candidate_score_validation.append({
             "candidate": candidate_id,
+            "material_claims_discovered": list(verdict.get("material_json_score_claims") or []),
             "reported_delfi_score": consistency.get("reported_delfi_score", (
                 (phage.get("reported_score_basis") or {}).get("reported_genomic_safety_score")
                 if isinstance(phage.get("reported_score_basis"), dict)
@@ -6754,7 +6783,7 @@ def build_run_completion(outputs_dir: Path, run_id: str, runtime_seconds: float,
             "verdict": verdict.get("verdict", "not_classified"),
             "score_consistency_verdict": consistency.get(
                 "score_consistency_verdict",
-                verdict.get("score_consistency_verdict", "not_enough_external_evidence"),
+                verdict.get("score_consistency_verdict", "not_externally_verified"),
             ),
             "verdict_confidence": float(verdict.get("verdict_confidence") or 0.0),
             "external_validation_confidence": float(
@@ -6770,6 +6799,15 @@ def build_run_completion(outputs_dir: Path, run_id: str, runtime_seconds: float,
                 )
             ),
             "classification_target": float(verdict.get("classification_target") or 0.90),
+            "evidence_link_strength": dict(consistency.get("evidence_link_strength") or verdict.get("evidence_link_strength") or {}),
+            "leaf_direction_confidence": dict(consistency.get("leaf_direction_confidence") or verdict.get("leaf_direction_confidence") or {}),
+            "material_claim_coverage": dict(consistency.get("material_claim_coverage") or verdict.get("material_claim_coverage") or {}),
+            "whole_score_validation_confidence": float(
+                consistency.get("whole_score_validation_confidence")
+                if consistency.get("whole_score_validation_confidence") is not None
+                else verdict.get("whole_score_validation_confidence") or 0.0
+            ),
+            "ranking_reliability_confidence": float(consistency.get("ranking_reliability_confidence") or 0.0),
             "material_claims_addressed": list(consistency.get(
                 "material_claims_addressed",
                 verdict.get("material_score_claims_addressed") or [],
@@ -6799,12 +6837,25 @@ def build_run_completion(outputs_dir: Path, run_id: str, runtime_seconds: float,
             }),
             "iterations": sum(len((route.get("leaf_routes") or {}).get(leaf_id, {}).get("iteration_traces") or []) for leaf_id in route.get("leaf_routes") or {}),
             "queries": sum(int(row.get("literature_search_actions_executed") or 0) for row in coverage),
+            "records_retrieved": int(flow.get("records_returned") or 0),
+            "exact_identity_survivors": int(flow.get("identity_survivors") or 0),
+            "fulltext_attempts": int(flow.get("fulltext_attempts") or 0),
             "fulltexts_checked": int(consistency.get("fulltexts_obtained") or 0) or sum(
                 1 for row in candidate_proofs
                 if row.get("fulltext_checked") is True
                 or row.get("snippet_source_type") in {"full_text", "local_pdf"}
             ),
             "judgments_consumed": int(consistency.get("judgments_consumed") or 0),
+            "claim_addressing_passages": int(flow.get("claim_addressing_passages") or 0),
+            "deterministic_judgments": int(flow.get("deterministic_judgments") or 0),
+            "llm_attempts": sum(1 for event in candidate_events if event.get("attempted") is True),
+            "llm_successes": sum(
+                1 for event in candidate_events
+                if event.get("attempted") is True
+                and event.get("timed_out") is not True
+                and event.get("error") in {None, ""}
+            ),
+            "llm_timeouts": sum(1 for event in candidate_events if event.get("timed_out") is True),
             "llm_judgments_consumed": int(consistency.get("llm_judgments_consumed") or 0) or sum(
                 1 for event in candidate_events
                 if event.get("stage") in {"final_judge", "finalist_judge"}
@@ -6830,6 +6881,21 @@ def build_run_completion(outputs_dir: Path, run_id: str, runtime_seconds: float,
     canonical_state_path = outputs_dir / "audit_integrity_artifacts" / "canonical_run_state.json"
     manifest_path = outputs_dir / "audit_integrity_artifacts" / "audit_manifest.json"
     manifest = load_json_file(manifest_path) if manifest_path.exists() else {}
+    execution_summary = execution_summary or load_json_file(outputs_dir / "evidence_pipeline_run.json") or {}
+    iterative = (execution_summary.get("phases") or {}).get("iterative") or {}
+    verification_sidecar = load_json_file(outputs_dir / "audit_integrity_verification.json") or {}
+    budget_allocation = []
+    for phage in ranked_phages:
+        candidate_id = str(phage.get("phage_id") or "unknown_candidate")
+        for leaf_id, leaf in ((phage.get("external_evidence_route") or {}).get("leaf_routes") or {}).items():
+            budget_allocation.append({
+                "candidate_id": candidate_id,
+                "leaf_claim_id": leaf_id,
+                "planned_query_slots": len(leaf.get("planned_slot_ids") or []),
+                "executed_query_slots": len(leaf.get("executed_slot_ids") or []),
+                "terminal_query_slots": len(leaf.get("terminal_slot_ids") or []),
+                "logical_queries_executed": int(leaf.get("logical_queries_executed") or 0),
+            })
     if integrity_valid:
         exit_status = 0 if audit_complete and client_publishable else 2
     else:
@@ -6852,17 +6918,23 @@ def build_run_completion(outputs_dir: Path, run_id: str, runtime_seconds: float,
         "total": len(candidate_score_validation),
         "externally_validated": sum(
             row.get("score_consistency_verdict") in {
-                "consistent_with_external_evidence", "conflicts_with_external_evidence",
+                "consistent_with_external_evidence",
+                "potentially_inconsistent_with_external_evidence",
+                "conflicts_with_external_evidence",
             }
             and row.get("external_validation_confidence", 0.0) >= row.get("classification_target", 0.90)
             for row in candidate_score_validation
         ),
         "not_enough_external_evidence": sum(
-            row.get("score_consistency_verdict") == "not_enough_external_evidence"
+            row.get("score_consistency_verdict") in {"not_enough_external_evidence", "not_externally_verified"}
             for row in candidate_score_validation
         ),
         "partially_consistent": sum(
             row.get("score_consistency_verdict") == "partially_consistent_with_external_evidence"
+            for row in candidate_score_validation
+        ),
+        "potentially_inconsistent": sum(
+            row.get("score_consistency_verdict") == "potentially_inconsistent_with_external_evidence"
             for row in candidate_score_validation
         ),
         "conflicts": sum(
@@ -6880,7 +6952,7 @@ def build_run_completion(outputs_dir: Path, run_id: str, runtime_seconds: float,
         ),
     }
     return {
-        "schema_version": "2026-07-19.pipeline-completion-v2",
+        "schema_version": "2026-07-21.pipeline-completion-v3",
         "run_id": run_id,
         "integrity_valid": bool(integrity_valid),
         "audit_complete": audit_complete,
@@ -6900,6 +6972,20 @@ def build_run_completion(outputs_dir: Path, run_id: str, runtime_seconds: float,
             "hits": int(rag_execution.get("embedding_cache_vectors") or 0),
             "fresh": int(rag_execution.get("embedding_fresh_vectors") or 0),
         },
+        "rag_use": {
+            "required": bool(rag_execution.get("rag_execution_required")),
+            "executed": bool(rag_execution.get("rag_executed")),
+            "skip_reason": rag_execution.get("rag_skip_reason"),
+        },
+        "effective_resolved_resource_policy": context.get("resolved_research_resource_policy") or {},
+        "budget_allocation_per_candidate_claim": budget_allocation,
+        "extensions_granted": {
+            "granted": bool(iterative.get("adaptive_extension_granted")),
+            "reasons": list(iterative.get("adaptive_extension_reasons") or []),
+        },
+        "fulltext_request_count": sum(int(row.get("fulltext_attempts") or 0) for row in candidate_score_validation),
+        "report_generation_count": int(verification_sidecar.get("report_generation_count") or execution_summary.get("report_generation_count") or 0),
+        "verification_count": int(verification_sidecar.get("verifier_count") or execution_summary.get("verifier_count") or 0),
         "canonical_state": str(canonical_state_path),
         "persistent_run_directory": str(outputs_dir),
         "artifact_manifest": str(manifest_path),
@@ -6952,6 +7038,7 @@ def write_run_completion(outputs_dir: Path, completion: dict):
     for row in candidate_rows:
         legacy_verdict = {
             "matches_literature": "MATCHES",
+            "potentially_inconsistent_with_literature": "POTENTIALLY INCONSISTENT",
             "conflicts_with_literature": "CONFLICTS",
             "literature_insufficient": "INSUFFICIENT",
         }.get(row["verdict"], "NOT_CLASSIFIED")
@@ -6972,7 +7059,10 @@ def write_run_completion(outputs_dir: Path, completion: dict):
         f"{candidate_counts.get('classified', 0)}/{candidate_counts.get('total', len(candidate_rows))}"
     )
     all_candidate_verdicts_target = bool(candidate_rows) and all(
-        row["verdict"] in {"matches_literature", "conflicts_with_literature", "literature_insufficient"}
+        row["verdict"] in {
+            "matches_literature", "potentially_inconsistent_with_literature",
+            "conflicts_with_literature", "literature_insufficient",
+        }
         and row["verdict_confidence"] >= row["classification_target"]
         for row in candidate_rows
     )
@@ -6982,8 +7072,10 @@ def write_run_completion(outputs_dir: Path, completion: dict):
         compact_verdict = {
             "consistent_with_external_evidence": "CONSISTENT",
             "partially_consistent_with_external_evidence": "PARTIAL",
+            "potentially_inconsistent_with_external_evidence": "POTENTIALLY INCONSISTENT",
             "conflicts_with_external_evidence": "CONFLICTS",
             "not_enough_external_evidence": "NOT ENOUGH EVIDENCE",
+            "not_externally_verified": "NOT EXTERNALLY VERIFIED",
         }.get(row.get("score_consistency_verdict"), "NOT ENOUGH EVIDENCE")
         print(
             f"{row['candidate']}: {compact_verdict} ({row['external_validation_confidence']:.2f}); "
@@ -6999,8 +7091,25 @@ def write_run_completion(outputs_dir: Path, completion: dict):
             f"external-validation confidence={row['external_validation_confidence']:.2f}; "
             f"stop={row['final_stop_reason']}"
         )
+        print(
+            f"  evidence flow: claims_discovered={len(row.get('material_claims_discovered') or [])}; "
+            f"records_retrieved={row.get('records_retrieved', 0)}; "
+            f"exact_identity_survivors={row.get('exact_identity_survivors', 0)}; "
+            f"fulltext_attempts={row.get('fulltext_attempts', 0)}; "
+            f"fulltexts_obtained={row.get('fulltexts_checked', 0)}; "
+            f"claim_addressing_passages={row.get('claim_addressing_passages', 0)}; "
+            f"deterministic_judgments={row.get('deterministic_judgments', 0)}; "
+            f"llm_attempts/successes/timeouts={row.get('llm_attempts', 0)}/{row.get('llm_successes', 0)}/{row.get('llm_timeouts', 0)}"
+        )
+        print(
+            f"  confidence: leaf_direction={json.dumps(row.get('leaf_direction_confidence') or {}, sort_keys=True)}; "
+            f"material_coverage={json.dumps(row.get('material_claim_coverage') or {}, sort_keys=True)}; "
+            f"whole_score={row.get('whole_score_validation_confidence', 0.0):.2f}; "
+            f"ranking_reliability={row.get('ranking_reliability_confidence', 0.0):.2f}"
+        )
     print(f"Externally validated candidates: {consistency_counts.get('externally_validated', 0)}/{consistency_counts.get('total', len(candidate_rows))}")
     print(f"Not enough external evidence: {consistency_counts.get('not_enough_external_evidence', 0)}")
+    print(f"Potentially inconsistent: {consistency_counts.get('potentially_inconsistent', 0)}")
     print(f"Full texts examined: {consistency_counts.get('fulltexts_examined', 0)}")
     print(f"Evidence judgments consumed: {consistency_counts.get('evidence_judgments_consumed', 0)}")
     print(f"LLM judgments consumed: {consistency_counts.get('llm_judgments_consumed', 0)}")
@@ -7011,6 +7120,13 @@ def write_run_completion(outputs_dir: Path, completion: dict):
     print(f"Audit complete: {'YES' if completion['audit_complete'] else 'NO'}")
     rag_cache = completion.get("rag_cache") or {}
     print(f"RAG cache: hits={rag_cache.get('hits', 0)}, fresh={rag_cache.get('fresh', 0)}")
+    print("Effective resolved resource policy: " + json.dumps(completion.get("effective_resolved_resource_policy") or {}, sort_keys=True))
+    print("Budget allocation per candidate/claim: " + json.dumps(completion.get("budget_allocation_per_candidate_claim") or [], sort_keys=True))
+    print("Extensions granted: " + json.dumps(completion.get("extensions_granted") or {}, sort_keys=True))
+    print("RAG use: " + json.dumps(completion.get("rag_use") or {}, sort_keys=True))
+    print(f"Full-text request count: {completion.get('fulltext_request_count', 0)}")
+    print(f"Report-generation count: {completion.get('report_generation_count', 0)}")
+    print(f"Verification count: {completion.get('verification_count', 0)}")
     print(f"Canonical state: {completion.get('canonical_state')}")
     print(f"Persistent run directory: {completion.get('persistent_run_directory')}")
     print(f"Blocked leaves: {blocked_text}")
@@ -7558,6 +7674,7 @@ def run_pipeline(args):
         time.perf_counter() - started,
         integrity_valid=integrity_valid,
         timing_rows=timing_rows,
+        execution_summary=summary,
     )
     summary.update({
         "integrity_valid": completion["integrity_valid"],
@@ -7597,6 +7714,7 @@ def run_pipeline(args):
         time.perf_counter() - started,
         integrity_valid=integrity_valid,
         timing_rows=timing_rows,
+        execution_summary=summary,
     )
     summary.update({
         "integrity_valid": completion["integrity_valid"],
@@ -7755,6 +7873,11 @@ def build_parser():
     parser.add_argument("--ignore-manual-papers", action="store_true", help="Audit only papers_auto evidence; exclude manual PDFs/text files under papers/.")
     parser.add_argument("--use-rag", action="store_true", help="Enable Ollama embedding/RAG during sequential audits.")
     parser.add_argument("--use-llm-judge", action="store_true", help="Enable optional local Ollama paper-vs-JSON judge.")
+    parser.add_argument(
+        "--disable-llm-judge",
+        action="store_true",
+        help="Explicitly disable local LLM judgment, including in full-clean mode; deterministic judgments still run.",
+    )
     parser.add_argument("--llm-rejudge-ranking-finalists", action="store_true", help="Use the optional LLM judge only on ranking-critical finalist evidence, contradictions, possible direct separators, and ambiguous domain cases.")
     parser.add_argument("--llm-judge-model", default=evidence_audit.LLM_JUDGE_MODEL, help=f"Local Ollama model for --use-llm-judge. Default: {evidence_audit.LLM_JUDGE_MODEL}.")
     parser.add_argument("--llm-timeout", type=float, default=120.0, help="Initial judgment timeout after model warm-up. Default: 120 seconds; cold-model allowance is 180 and focused retry is 240.")
@@ -8064,6 +8187,16 @@ def apply_pipeline_mode(args):
         args.max_seconds_per_claim = int(getattr(args, "max_seconds_per_claim", 2700) or 2700)
         args.deterministic_prefilter = True
         args.judge_finalists_only = True
+
+    if getattr(args, "disable_llm_judge", False):
+        args.use_llm_judge = False
+        args.use_qwen8_judge = False
+        args.refresh_llm_judge_cache = False
+        args.max_live_llm_calls_total = 0
+        args.max_llm_calls_per_claim = 0
+        args.max_llm_judgments_per_claim = 0
+        args.max_llm_judgments_per_pair = 0
+        args.disable_llm_borderline_triage = True
 
     triage_requested = bool(
         getattr(args, "enable_llm_borderline_triage", False)

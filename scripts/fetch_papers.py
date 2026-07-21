@@ -532,7 +532,11 @@ def load_query_plan(query_plan: Path, max_queries_per_claim: int = 5, priorities
             strategy_class = (
                 query.get("strategy_class") if isinstance(query, dict) else None
             ) or request.get("strategy_class") or "deterministic_base_search"
-            key = (epmc_query.lower(), pubmed_query.lower(), candidate_id, strategy_class)
+            # Identical text can intentionally audit different material score
+            # leaves. Preserve both owners; downstream backend caching may
+            # reuse the HTTP response without silently dropping leaf lineage.
+            leaf_owner = request.get("leaf_claim_id") or request.get("claim_id")
+            key = (epmc_query.lower(), pubmed_query.lower(), candidate_id, leaf_owner, strategy_class)
             if key in seen:
                 continue
             seen.add(key)
@@ -920,7 +924,10 @@ def fetch_pubmed_records(pmids):
         doi = None
         pmcid = None
 
-        for id_node in article.findall(".//ArticleId"):
+        # Only the article's own identifier list is authoritative.  A broad
+        # descendant search also walks PubMedData/ReferenceList and can let a
+        # cited paper's PMCID overwrite the requested article's PMCID.
+        for id_node in article.findall("./PubmedData/ArticleIdList/ArticleId"):
             id_type = id_node.attrib.get("IdType")
             if id_type == "doi":
                 doi = id_node.text
@@ -1045,6 +1052,21 @@ def extract_text_from_xml_bytes(xml_bytes: bytes):
     return text if len(text) >= 1000 else None
 
 
+def extract_xml_article_title(xml_bytes: bytes):
+    """Return the JATS article's own title, excluding cited-reference titles."""
+    try:
+        root = ET.fromstring(xml_bytes)
+    except Exception:
+        return None
+    for elem in root.iter():
+        if elem.tag.split("}")[-1] != "article-title":
+            continue
+        title = " ".join(" ".join(elem.itertext()).split())
+        if title:
+            return title
+    return None
+
+
 def extract_text_from_bioc_json(data):
     passages = []
 
@@ -1063,7 +1085,20 @@ def extract_text_from_bioc_json(data):
     return text if len(text) >= 1000 else None
 
 
-def structured_fulltext_matches_record(text: str, record: dict):
+def extract_bioc_article_title(data):
+    documents = data if isinstance(data, list) else [data]
+    for document in documents:
+        for passage in (document or {}).get("passages") or []:
+            infons = passage.get("infons") or {}
+            passage_type = str(infons.get("type") or infons.get("section_type") or "").lower()
+            if passage_type in {"title", "article-title", "front"}:
+                title = " ".join(str(passage.get("text") or "").split())
+                if title:
+                    return title
+    return None
+
+
+def structured_fulltext_matches_record(text: str, record: dict, declared_article_title: str = None):
     """Reject a PMC/BioC body when it is not the requested article.
 
     PMC identifiers occasionally arrive through an upstream bibliographic
@@ -1078,7 +1113,14 @@ def structured_fulltext_matches_record(text: str, record: dict):
     title = str(record.get("title") or "").strip()
     if not title:
         return False, "record has no title for structured-text identity check"
-    overlap = title_overlap_score(title, text)
+    if declared_article_title:
+        declared_overlap = title_overlap_score(title, declared_article_title)
+        if declared_overlap < 0.75:
+            return False, (
+                "structured-text declared article-title mismatch "
+                f"(overlap={declared_overlap:.2f}; declared={declared_article_title!r})"
+            )
+    overlap = title_overlap_score(title, declared_article_title or text[:4000])
     if overlap < 0.50:
         return False, f"structured-text title mismatch (overlap={overlap:.2f})"
     return True, f"structured-text title overlap={overlap:.2f}"
@@ -1108,7 +1150,9 @@ def fetch_pmc_fulltext(record: dict):
             if response.status_code == 200 and response.content:
                 text = extract_text_from_xml_bytes(response.content)
                 if text:
-                    matches, reason = structured_fulltext_matches_record(text, record)
+                    matches, reason = structured_fulltext_matches_record(
+                        text, record, declared_article_title=extract_xml_article_title(response.content),
+                    )
                     if matches:
                         return ("NCBI_EFetch_PMC_XML", text), "downloaded"
                     attempts.append({"source": "NCBI EFetch PMC XML", "error": reason})
@@ -1124,7 +1168,10 @@ def fetch_pmc_fulltext(record: dict):
             data = response.json()
             text = extract_text_from_bioc_json(data)
             if text:
-                matches, reason = structured_fulltext_matches_record(text, record)
+                declared_title = extract_bioc_article_title(data)
+                matches, reason = structured_fulltext_matches_record(
+                    text, record, declared_article_title=declared_title,
+                )
                 if matches:
                     return ("PMC_BioC_JSON", text), "downloaded"
                 attempts.append({"source": "PMC BioC JSON", "error": reason})
@@ -1970,6 +2017,60 @@ def title_is_engineered_derivative(title: str, sample: str):
     )
 
 
+def title_is_distinct_named_variant(title: str, aliases):
+    """Reject names such as T7-Ah when the candidate is canonical T7."""
+    title_text_value = " ".join(str(title or "").lower().split())
+    for alias in sorted(
+        {str(value or "").strip().lower() for value in aliases},
+        key=len,
+        reverse=True,
+    ):
+        if not alias:
+            continue
+        if re.search(
+            rf"(?<![a-z0-9]){re.escape(alias)}(?:[-‐-—][a-z0-9]+|[a-z]+\d*)\b",
+            title_text_value,
+        ):
+            return True
+    return False
+
+
+def title_explicitly_names_other_phage(title: str, aliases):
+    """Return true when the title's grammatical subject is another phage."""
+    title_text_value = " ".join(str(title or "").lower().split())
+    if text_contains_alias(title_text_value, aliases):
+        return False
+    # Capture the immediate name after ``phage``.  Allowing optional tokens
+    # here made the regex consume ``T1`` and return the following generic word
+    # ``infection``, incorrectly retaining a T1 paper for candidate T3.
+    match = re.search(
+        r"\b(?:bacteriophage|phage)\s+([a-z0-9φ][a-z0-9φ._-]*)\b",
+        title_text_value,
+    )
+    if not match:
+        return False
+    named_subject = match.group(1)
+    generic_subjects = {
+        "biology", "characterization", "display", "genome", "host-range",
+        "host", "infection", "lifecycle", "principles", "therapy", "vector",
+    }
+    return named_subject not in generic_subjects
+
+
+def text_designates_candidate_as_distinct_variant(text: str, aliases):
+    """Detect explicit isolate/derivative designations of a canonical name."""
+    normalized = " ".join(str(text or "").lower().split())
+    for alias in sorted({str(value or "").strip().lower() for value in aliases}, key=len, reverse=True):
+        if not alias:
+            continue
+        if re.search(
+            rf"(?<![a-z0-9]){re.escape(alias)}\b.{{0,45}}\b(?:designated|named|called)\s+(?:as\s+)?[a-z0-9][a-z0-9._-]+",
+            normalized,
+        ):
+            return True
+    return False
+
+
 def pre_pdf_screen_record(record: dict, sample: str):
     title = str(record.get("title") or "")
     abstract = str(record.get("abstract") or "")
@@ -1999,6 +2100,11 @@ def pre_pdf_screen_record(record: dict, sample: str):
     source_is_family_background = any(term in text for term in family_terms)
     source_is_tool_component = any(term in text for term in tool_component_terms)
     source_is_engineered_derivative = title_is_engineered_derivative(title, sample)
+    source_is_distinct_variant = (
+        title_is_distinct_named_variant(title, aliases)
+        or text_designates_candidate_as_distinct_variant(text, aliases)
+    )
+    source_names_other_phage = title_explicitly_names_other_phage(title, aliases)
     source_is_component_or_family = source_is_family_background or source_is_tool_component
     exact_title_identity_pass = bool(
         record.get("evidence_scope") == "sample_specific"
@@ -2006,6 +2112,8 @@ def pre_pdf_screen_record(record: dict, sample: str):
         and title_has_identity
         and not source_is_component_or_family
         and not source_is_engineered_derivative
+        and not source_is_distinct_variant
+        and not source_names_other_phage
     )
     ambiguous_exact_candidate = bool(
         record.get("evidence_scope") == "sample_specific"
@@ -2013,6 +2121,8 @@ def pre_pdf_screen_record(record: dict, sample: str):
         and not title_has_identity
         and not source_is_component_or_family
         and not source_is_engineered_derivative
+        and not source_is_distinct_variant
+        and not source_names_other_phage
     )
     # Ambiguous records that still name the candidate are retained for the
     # deterministic/LLM judgment stage. They are not promoted to exact
@@ -2075,7 +2185,13 @@ def pre_pdf_screen_record(record: dict, sample: str):
         direct_terms = direct_terms_by_claim["risk"]
     else:
         direct_terms = direct_terms_by_claim["host"] + direct_terms_by_claim["therapy"] + direct_terms_by_claim["risk"]
-    review_only = any(term in title.lower() for term in ("review", "guideline", "requirements", "perspective"))
+    review_only = (
+        any(term in title.lower() for term in ("review", "guideline", "requirements", "perspective"))
+        or any(term in abstract.lower() for term in (
+            "in this review", "this review summarizes", "we review ",
+            "systematic review", "scoping review", "this perspective",
+        ))
+    )
     directness_pass = bool(domain_pass and not review_only and any(term in text for term in direct_terms))
 
     configured_gain = record.get("expected_confidence_gain")
@@ -2091,6 +2207,10 @@ def pre_pdf_screen_record(record: dict, sample: str):
         skip_reason = "tool_component"
     elif source_is_family_background:
         skip_reason = "family_background"
+    elif source_is_distinct_variant:
+        skip_reason = "wrong_identity"
+    elif source_names_other_phage:
+        skip_reason = "wrong_identity"
     elif not identity_pass:
         skip_reason = "wrong_identity"
     elif not domain_pass:
@@ -2105,8 +2225,8 @@ def pre_pdf_screen_record(record: dict, sample: str):
         "metadata_identity_pass": identity_pass,
         "candidate_identity_tier": (
             "tool/component" if source_is_tool_component else
-            "related_phage" if source_is_family_background else
             "engineered_or_recombinant_derivative" if source_is_engineered_derivative else
+            "related_phage" if source_is_family_background or source_is_distinct_variant or source_names_other_phage else
             "exact_canonical_name" if exact_title_identity_pass else
             "ambiguous_exact_candidate" if ambiguous_exact_candidate else
             "ambiguous"
@@ -2120,6 +2240,8 @@ def pre_pdf_screen_record(record: dict, sample: str):
         "source_is_tool_component": source_is_tool_component,
         "source_is_family_background": source_is_family_background,
         "source_is_engineered_derivative": source_is_engineered_derivative,
+        "source_is_distinct_named_variant": source_is_distinct_variant,
+        "source_names_other_phage": source_names_other_phage,
         "expected_confidence_gain": expected_gain,
         "expected_confidence_gain_pass": expected_gain_pass,
         "selected_for_expensive_fulltext": skip_reason is None and bool(record.get("pdf_required")),

@@ -198,6 +198,13 @@ def parse_genbank_annotations(genbank_text):
     annotation_text = " ".join(
         qualifier for feature in features for qualifier in feature.get("qualifiers") or []
     ).lower()
+    locus_match = re.search(r"^LOCUS\s+\S+\s+(\d+)\s+bp\b", genbank_text or "", re.MULTILINE)
+    definition_match = re.search(r"^DEFINITION\s+(.+?)(?=\n[A-Z][A-Z ]{2,}\s)", genbank_text or "", re.MULTILINE | re.DOTALL)
+    definition = " ".join((definition_match.group(1) if definition_match else "").split())
+    feature_type_counts = {}
+    for feature in features:
+        feature_type = str(feature.get("feature_type") or "unknown")
+        feature_type_counts[feature_type] = feature_type_counts.get(feature_type, 0) + 1
     terms = {
         "amr_or_virulence_annotations": [
             term for term in ("antibiotic resistance", "drug resistance", "beta-lactam", "virulence", "toxin")
@@ -220,6 +227,11 @@ def parse_genbank_annotations(genbank_text):
     }
     return {
         "feature_count": len(features),
+        "feature_type_counts": feature_type_counts,
+        "cds_count": int(feature_type_counts.get("CDS") or 0),
+        "genome_length": int(locus_match.group(1)) if locus_match else None,
+        "definition": definition or None,
+        "complete_genome_declared": "complete genome" in definition.lower(),
         "annotation_term_hits": terms,
         "annotation_excerpt_hash": hashlib.sha256(annotation_text.encode("utf-8")).hexdigest(),
     }

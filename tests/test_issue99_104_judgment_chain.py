@@ -177,7 +177,7 @@ Abstract: Phage phi29 is a virulent phage of Bacillus subtilis with no known lys
         self.assertEqual(link["source_type"], "exact_natural_lifecycle_literature")
         self.assertTrue(link["consumed"])
         self.assertEqual(link["judgment_method"], "deterministic")
-        self.assertEqual(link["verdict_confidence"], 0.8)
+        self.assertEqual(link["verdict_confidence"], 0.9)
 
     def test_fulltext_required_route_is_not_consumed_as_a_weakening_link(self):
         row = {

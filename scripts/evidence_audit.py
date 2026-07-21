@@ -2858,7 +2858,10 @@ def schema_claim_queries(sample: str, claim: dict) -> list[str]:
     queries = []
     domain_terms = {
         "amr_virulence": "genome antibiotic resistance virulence toxin",
-        "lysogeny_lifestyle": "lysogeny temperate integrase prophage",
+        # Search both directions. An absence claim needs contradiction
+        # retrieval, but an exact paper explicitly calling the phage
+        # obligately lytic/virulent is also direct consistency evidence.
+        "lysogeny_lifestyle": '("obligately lytic" OR "obligatory lytic" OR "strictly lytic" OR "virulent phage")',
         "transduction_safety": "generalized transduction horizontal gene transfer packaging",
         "genome_quality": "complete genome assembly annotation",
         "annotation": "published genome annotation coding sequences",
