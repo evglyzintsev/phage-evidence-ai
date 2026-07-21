@@ -582,7 +582,7 @@ Bacteriophage T7 was prepared in Lysogeny broth (LB) medium with poly-L-lysine a
 
         self.assertEqual(annotated[0]["paper_json_route"], "rejected_for_this_claim")
         self.assertFalse(annotated[0]["llm_judge_used"])
-        self.assertEqual(annotated[0]["llm_judge_skipped_reason"], "claim_type_policy_skips_llm")
+        self.assertEqual(annotated[0]["llm_judge_skipped_reason"], "deterministic_clear_rejection")
 
     def test_llm_downgrade_is_accepted(self):
         class FakeResponse:
@@ -629,10 +629,9 @@ Bacteriophage P22 establishes lysogeny in Salmonella typhimurium through prophag
             )
 
         self.assertEqual(annotated[0]["deterministic_paper_json_route"], "supports_risk_penalty")
-        self.assertFalse(annotated[0]["llm_judge_used"])
-        self.assertEqual(annotated[0]["llm_judge_skipped_reason"], "claim_type_policy_skips_llm")
-        self.assertEqual(annotated[0]["paper_json_route"], "supports_risk_penalty")
-        self.assertIn(annotated[0]["claim_support_quality"], {"risk_context", "direct_support"})
+        self.assertTrue(annotated[0]["llm_judge_used"])
+        self.assertEqual(annotated[0]["paper_json_route"], "does_not_address_score_claim")
+        self.assertEqual(annotated[0]["claim_support_quality"], "does_not_support_claim")
 
     def test_llm_cannot_upgrade_metadata_contaminated_evidence_to_direct(self):
         class FakeResponse:
@@ -690,7 +689,7 @@ African swine fever virus p22 is a viral protein. This record is not about a bac
             )
 
         self.assertFalse(merged["llm_judge_used"])
-        self.assertEqual(merged["llm_judge_skipped_reason"], "claim_type_policy_skips_llm")
+        self.assertEqual(merged["llm_judge_skipped_reason"], "deterministic_clear_rejection")
         self.assertEqual(merged["paper_json_route"], "rejected_for_this_claim")
         self.assertEqual(merged["claim_support_quality"], "non_target")
 

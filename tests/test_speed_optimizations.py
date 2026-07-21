@@ -81,13 +81,13 @@ class SpeedOptimizationTests(unittest.TestCase):
         self.assertEqual(payload["paper_id"], "pmcid_pmc123")
         self.assertEqual(loaded["record"]["title"], "Example title")
 
-    def test_llm_candidate_limits_default_to_zero_for_pipeline_and_safety(self):
+    def test_unprovided_llm_candidate_limits_inherit_global_allocation(self):
         evidence_audit.configure_llm_judge_candidate_limits(global_limit=5)
 
-        self.assertEqual(evidence_audit.llm_judge_candidate_limit("lifestyle_safety"), 0)
-        self.assertEqual(evidence_audit.llm_judge_candidate_limit("amr_virulence"), 0)
-        self.assertEqual(evidence_audit.llm_judge_candidate_limit("host_evidence"), 2)
-        self.assertEqual(evidence_audit.llm_judge_candidate_limit("therapeutic_interpretation"), 3)
+        self.assertEqual(evidence_audit.llm_judge_candidate_limit("lifestyle_safety"), 5)
+        self.assertEqual(evidence_audit.llm_judge_candidate_limit("amr_virulence"), 5)
+        self.assertEqual(evidence_audit.llm_judge_candidate_limit("host_evidence"), 5)
+        self.assertEqual(evidence_audit.llm_judge_candidate_limit("therapeutic_interpretation"), 5)
 
     def test_hard_safety_therapeutic_claim_does_not_trigger_targeted_fetch(self):
         claim = {

@@ -2546,6 +2546,52 @@ def try_download_for_record(record: dict, raw_europe_pmc_record: dict | None, re
     # If we reached here, full text is still missing and manual PDF may be needed.
     return record
 
+
+def process_pending_fulltext_actions(metadata_path: Path):
+    """Drain already-selected full-text work without issuing a new search."""
+    global AUTO_DIR
+    metadata_path = Path(metadata_path)
+    if not metadata_path.exists():
+        return {"attempted": 0, "obtained": 0, "remaining": 0}
+    payload = json.loads(metadata_path.read_text(encoding="utf-8"))
+    records = list(payload.get("records") or [])
+    previous_auto_dir = AUTO_DIR
+    AUTO_DIR = metadata_path.parent
+    ensure_dirs(AUTO_DIR)
+    attempted = 0
+    obtained = 0
+    try:
+        for index, record in enumerate(records, start=1):
+            screen = record.get("pre_pdf_screen") or {}
+            attempts = (
+                record.get("download_attempts") or record.get("fulltext_attempts")
+                or record.get("html_fulltext_attempts") or []
+            )
+            already_obtained = bool(
+                record.get("full_text_downloaded") or record.get("local_fulltext_path")
+                or record.get("local_pdf_path")
+            )
+            if not screen.get("selected_for_expensive_fulltext") or attempts or already_obtained:
+                continue
+            record["pdf_required"] = True
+            records[index - 1] = try_download_for_record(record, None, index)
+            attempted += 1
+            if records[index - 1].get("full_text_downloaded"):
+                obtained += 1
+        payload["records"] = records
+        metadata_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    finally:
+        AUTO_DIR = previous_auto_dir
+    remaining = sum(
+        1 for record in records
+        if (record.get("pre_pdf_screen") or {}).get("selected_for_expensive_fulltext")
+        and not (
+            record.get("download_attempts") or record.get("fulltext_attempts")
+            or record.get("html_fulltext_attempts") or record.get("full_text_downloaded")
+        )
+    )
+    return {"attempted": attempted, "obtained": obtained, "remaining": remaining}
+
 # ============================================================
 # Main fetch logic
 # ============================================================

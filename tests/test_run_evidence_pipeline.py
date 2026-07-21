@@ -1375,7 +1375,7 @@ class RunEvidencePipelineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             run_evidence_pipeline.apply_pipeline_mode(args)
 
-    def test_deep_research_mode_keeps_ranking_profile_pair_budget_without_forcing_llm(self):
+    def test_deep_research_mode_keeps_score_leaf_budget_without_forcing_llm(self):
         args = self.make_args(
             Path("/tmp/reports"),
             Path("/tmp/outputs"),
@@ -1388,13 +1388,13 @@ class RunEvidencePipelineTests(unittest.TestCase):
         run_evidence_pipeline.apply_pipeline_mode(args)
 
         self.assertEqual(args.max_results, 20)
-        self.assertEqual(args.max_queries_per_claim, 2)
+        self.assertEqual(args.max_queries_per_claim, 10)
         self.assertFalse(args.use_llm_judge)
         self.assertTrue(args.ranking_first)
         self.assertTrue(args.fetch_ranking_critical_only)
         self.assertTrue(args.skip_non_ranking_critical_claims)
 
-    def test_evidence_improve_mode_enforces_bounded_budget(self):
+    def test_evidence_improve_mode_preserves_explicit_research_allocations(self):
         args = self.make_args(
             Path("/tmp/reports"),
             Path("/tmp/outputs"),
@@ -1412,11 +1412,11 @@ class RunEvidencePipelineTests(unittest.TestCase):
 
         self.assertFalse(args.fetch_first)
         self.assertFalse(args.iterative)
-        self.assertEqual(args.max_queries_per_claim, 2)
-        self.assertEqual(args.max_sources_per_claim, 5)
-        self.assertEqual(args.max_llm_calls_per_claim, 1)
-        self.assertEqual(args.max_seconds_per_claim, 30)
-        self.assertEqual(args.max_total_improvement_seconds, 180)
+        self.assertEqual(args.max_queries_per_claim, 8)
+        self.assertEqual(args.max_sources_per_claim, 12)
+        self.assertEqual(args.max_llm_calls_per_claim, 4)
+        self.assertEqual(args.max_seconds_per_claim, 90)
+        self.assertEqual(args.max_total_improvement_seconds, 600)
 
     def test_force_research_alias_forces_fetch_attempt_cache_refresh(self):
         args = self.make_args(
@@ -1429,7 +1429,7 @@ class RunEvidencePipelineTests(unittest.TestCase):
 
         self.assertTrue(args.force_fetch)
 
-    def test_ranking_reliability_profile_caps_pair_budgets(self):
+    def test_ranking_reliability_pair_budgets_do_not_clamp_score_leaves(self):
         args = self.make_args(
             Path("/tmp/reports"),
             Path("/tmp/outputs"),
@@ -1448,9 +1448,9 @@ class RunEvidencePipelineTests(unittest.TestCase):
         self.assertTrue(args.fetch_ranking_critical_only)
         self.assertTrue(args.skip_non_ranking_critical_claims)
         self.assertFalse(args.fetch_first)
-        self.assertEqual(args.max_queries_per_claim, 3)
-        self.assertEqual(args.max_sources_per_claim, 4)
-        self.assertEqual(args.max_llm_calls_per_claim, 2)
+        self.assertEqual(args.max_queries_per_claim, 8)
+        self.assertEqual(args.max_sources_per_claim, 12)
+        self.assertEqual(args.max_llm_calls_per_claim, 5)
 
     def test_preferred_budget_aliases_feed_internal_budget_names(self):
         args = self.make_args(
@@ -1466,11 +1466,11 @@ class RunEvidencePipelineTests(unittest.TestCase):
 
         run_evidence_pipeline.apply_pipeline_mode(args)
 
-        self.assertEqual(args.max_sources_per_claim, 4)
-        self.assertEqual(args.max_records_per_claim, 4)
-        self.assertEqual(args.max_llm_calls_per_claim, 2)
-        self.assertEqual(args.max_llm_judgments_per_claim, 2)
-        self.assertEqual(args.max_seconds_per_claim, 12)
+        self.assertEqual(args.max_sources_per_claim, 6)
+        self.assertEqual(args.max_records_per_claim, 6)
+        self.assertEqual(args.max_llm_calls_per_claim, 3)
+        self.assertEqual(args.max_llm_judgments_per_claim, 3)
+        self.assertEqual(args.max_seconds_per_claim, 50)
         self.assertTrue(args.deterministic_prefilter)
         self.assertTrue(args.judge_finalists_only)
 
@@ -1652,9 +1652,9 @@ class RunEvidencePipelineTests(unittest.TestCase):
         self.assertEqual(args.adaptive_max_records_per_iteration, 20)
         self.assertEqual(args.base_max_fulltexts_per_claim, 4)
         self.assertEqual(args.adaptive_max_fulltexts_per_claim, 20)
-        self.assertEqual(args.base_max_live_llm_per_claim, 3)
-        self.assertEqual(args.adaptive_max_live_llm_per_claim, 12)
-        self.assertGreaterEqual(args.max_total_improvement_seconds, 1800)
+        self.assertEqual(args.base_max_live_llm_per_claim, 4)
+        self.assertEqual(args.adaptive_max_live_llm_per_claim, 4)
+        self.assertGreaterEqual(args.max_total_improvement_seconds, 2700)
         self.assertGreaterEqual(args.max_backend_queries_total, 600)
         self.assertTrue(args.adaptive_extension_enabled)
 

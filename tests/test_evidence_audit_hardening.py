@@ -49,16 +49,18 @@ class EvidenceAuditHardeningTests(unittest.TestCase):
         evidence_audit.LLM_JUDGE_FINALISTS_ONLY = False
         evidence_audit.LLM_JUDGE_ALLOW_NON_FINALIST_DEBUG = False
         evidence_audit.LLM_JUDGE_MODEL = "llama3.1:8b"
-        evidence_audit.LLM_JUDGE_TIMEOUT_SECONDS = 15.0
+        evidence_audit.LLM_JUDGE_TIMEOUT_SECONDS = 120.0
         evidence_audit.LLM_JUDGE_CACHE_ENABLED = True
         evidence_audit.LLM_JUDGE_REFRESH_CACHE = False
         evidence_audit.configure_llm_judge_runtime_limits(
             max_live_calls_total=None,
-            max_timeouts=2,
-            disable_after_timeout_rate=0.5,
+            max_timeouts=3,
+            disable_after_timeout_rate=0.75,
         )
         evidence_audit.LLM_JUDGE_COUNTERS = evidence_audit.new_llm_judge_counters()
         evidence_audit._LLM_JUDGE_SEEN_KEYS = set()
+        evidence_audit._LLM_JUDGE_READY_MODELS.clear()
+        evidence_audit.reset_llm_run_resource_state()
 
     def test_direct_amr_virulence_screening_supports_absence_claim(self):
         screening = chunk(
@@ -205,6 +207,18 @@ Genome analysis of bacteriophage T7 found no antibiotic resistance genes, virule
         self.assertEqual(result["evidence_verdict"], "does_not_validate_reported_claim")
         self.assertEqual(result["paper_json_route"], "does_not_address_score_claim")
 
+    def test_judge_accepts_route_vocabulary_in_verdict_field(self):
+        result = evidence_audit.validate_llm_judge_response({
+            "evidence_verdict": "contradicts_score_claim",
+            "claim_support_quality": "direct_support",
+            "paper_json_route": "contradicts_score_claim",
+            "manual_review_required": True,
+            "confidence": "high",
+            "quoted_trigger": "T3 can enter transient lysogeny under starvation.",
+        })
+
+        self.assertEqual(result["evidence_verdict"], "contradicts_reported_claim")
+
     def test_judge_prompt_has_no_literal_placeholder_values(self):
         prompt = evidence_audit.build_llm_judge_prompt(
             {
@@ -328,6 +342,7 @@ Genome analysis of bacteriophage T7 found no antibiotic resistance genes, virule
                 second = evidence_audit.apply_optional_llm_judge(
                     dict(item), "T7", "therapeutic_interpretation", {"host_evidence_score": None}, model="test-model", enabled=True
                 )
+                cache_files = list(Path(tmp).glob("*.json"))
 
         self.assertTrue(first["llm_judge_used"])
         self.assertTrue(second["llm_judge_used"])
@@ -335,7 +350,11 @@ Genome analysis of bacteriophage T7 found no antibiotic resistance genes, virule
         self.assertEqual(evidence_audit.LLM_JUDGE_COUNTERS["llm_judge_calls"], 1)
         self.assertEqual(evidence_audit.LLM_JUDGE_COUNTERS["llm_judge_cache_hits"], 1)
 
-    def test_llm_judge_timeout_is_cached_as_non_validation(self):
+    def test_llm_judge_timeout_is_retryable_and_not_cached_as_science(self):
+        evidence_audit.configure_llm_judge_runtime_limits(
+            max_live_calls_total=60, max_timeouts=3, disable_after_timeout_rate=0.75,
+        )
+        evidence_audit.reset_llm_run_resource_state()
         item = {
             "source": "therapy_context.txt",
             "source_type": "abstract_or_metadata_text",
@@ -360,25 +379,20 @@ Genome analysis of bacteriophage T7 found no antibiotic resistance genes, virule
                 second = evidence_audit.apply_optional_llm_judge(
                     dict(item), "T7", "therapeutic_interpretation", {"host_evidence_score": None}, model="test-model", enabled=True
                 )
+                cache_files = list(Path(tmp).glob("*.json"))
 
         self.assertFalse(first["llm_judge_used"])
-        self.assertEqual(first["llm_status"], "timeout")
+        self.assertEqual(first["llm_status"], "timeout_exhausted")
         self.assertEqual(first["llm_judgement"], "not_validated")
         self.assertEqual(first["judgement"], "not_validated")
         self.assertEqual(first["confidence"], "low")
-        self.assertEqual(first["claim_support_quality"], "does_not_support_claim")
-        self.assertEqual(first["paper_json_route"], "does_not_address_score_claim")
-        self.assertFalse(second["llm_judge_used"])
-        self.assertEqual(second["llm_status"], "cached_timeout")
-        self.assertEqual(second["judgement"], "not_validated")
-        self.assertEqual(second["confidence"], "low")
-        self.assertEqual(second["claim_support_quality"], "does_not_support_claim")
-        self.assertEqual(second["paper_json_route"], "does_not_address_score_claim")
-        self.assertEqual(post.call_count, 1)
-        self.assertEqual(evidence_audit.LLM_JUDGE_COUNTERS["llm_judge_calls"], 1)
-        self.assertEqual(evidence_audit.LLM_JUDGE_COUNTERS["llm_judge_timeouts"], 1)
-        self.assertEqual(evidence_audit.LLM_JUDGE_COUNTERS["llm_judge_cache_hits"], 1)
-        self.assertEqual(evidence_audit.LLM_JUDGE_COUNTERS["llm_judge_cached_timeouts"], 1)
+        self.assertEqual(first["claim_support_quality"], "general_context")
+        self.assertEqual(first["paper_json_route"], "supports_therapeutic_context_only")
+        self.assertEqual(post.call_count, 3)
+        self.assertEqual(second["llm_status"], "skipped_runtime_budget")
+        self.assertEqual(cache_files, [])
+        self.assertEqual(evidence_audit.LLM_JUDGE_COUNTERS["llm_judge_cache_hits"], 0)
+        self.assertEqual(evidence_audit.LLM_JUDGE_COUNTERS["llm_judge_cached_timeouts"], 0)
 
     def test_llm_timeout_storm_stops_further_live_judging(self):
         evidence_audit.configure_llm_judge_runtime_limits(
@@ -387,11 +401,13 @@ Genome analysis of bacteriophage T7 found no antibiotic resistance genes, virule
             disable_after_timeout_rate=0.5,
         )
         evidence_audit.LLM_JUDGE_COUNTERS = evidence_audit.new_llm_judge_counters()
-        evidence_audit.LLM_JUDGE_COUNTERS["llm_judge_calls"] = 2
-        evidence_audit.LLM_JUDGE_COUNTERS["llm_judge_timeouts"] = 2
-        evidence_audit.LLM_JUDGE_COUNTERS["llm_judge_consecutive_timeouts"] = 2
+        evidence_audit.LLM_JUDGE_COUNTERS["llm_judge_calls"] = 1
+        evidence_audit.LLM_JUDGE_COUNTERS["llm_judge_timeouts"] = 1
+        evidence_audit.LLM_JUDGE_COUNTERS["llm_judge_consecutive_technical_failures"] = 1
 
-        self.assertEqual(evidence_audit.live_llm_budget_stop_reason(), "max_llm_timeouts_exceeded")
+        self.assertIsNone(evidence_audit.live_llm_budget_stop_reason())
+        evidence_audit.LLM_JUDGE_COUNTERS["llm_judge_consecutive_technical_failures"] = 2
+        self.assertEqual(evidence_audit.live_llm_budget_stop_reason(), "consecutive_llm_technical_failures_exceeded")
 
         evidence_audit.configure_llm_judge_runtime_limits(
             max_live_calls_total=None,
@@ -399,19 +415,33 @@ Genome analysis of bacteriophage T7 found no antibiotic resistance genes, virule
             disable_after_timeout_rate=0.5,
         )
         evidence_audit.LLM_JUDGE_COUNTERS = evidence_audit.new_llm_judge_counters()
-        evidence_audit.LLM_JUDGE_COUNTERS["llm_judge_calls"] = 3
-        evidence_audit.LLM_JUDGE_COUNTERS["llm_judge_timeouts"] = 2
+        evidence_audit.LLM_JUDGE_COUNTERS["llm_judge_calls"] = 4
+        evidence_audit.LLM_JUDGE_COUNTERS["llm_judge_timeouts"] = 3
 
         self.assertEqual(evidence_audit.live_llm_budget_stop_reason(), "llm_timeout_rate_exceeded")
 
-    def test_llm_judge_skips_clear_pipeline_marker_claims(self):
+    def test_llm_judge_allows_ambiguous_material_marker_claims(self):
         item = {
             "text": "Title: T7 genome context\nAbstract:\nBacteriophage T7 genome context.",
             "claim_support_quality": "partial_support",
             "paper_json_route": "partially_supports_score_claim",
         }
 
-        with patch.object(evidence_audit.requests, "post", side_effect=AssertionError("LLM should be skipped")):
+        response = {
+            "claim_support_quality": "partial_support",
+            "paper_json_route": "partially_supports_score_claim",
+            "evidence_verdict": "does_not_validate_reported_claim",
+            "identity_scope": "exact_candidate",
+            "required_domain": "lifestyle_and_transduction_risk",
+            "manual_review_required": True,
+            "confidence": "medium",
+            "route_reason": "Ambiguous material passage.",
+            "paper_fact_used": "T7 genome context.",
+            "score_json_fact_used": "No lifestyle markers.",
+            "quoted_trigger": "T7 genome context",
+            "evidence_spans": [{"text": "T7 genome context"}],
+        }
+        with patch.object(evidence_audit, "llm_judge_paper_json_route", return_value=response):
             result = evidence_audit.apply_optional_llm_judge(
                 item,
                 "T7",
@@ -421,9 +451,8 @@ Genome analysis of bacteriophage T7 found no antibiotic resistance genes, virule
                 enabled=True,
             )
 
-        self.assertFalse(result["llm_judge_used"])
-        self.assertEqual(result["llm_judge_skipped_reason"], "claim_type_policy_skips_llm")
-        self.assertEqual(evidence_audit.LLM_JUDGE_COUNTERS["llm_judge_skipped_pipeline_claims"], 1)
+        self.assertTrue(result["llm_judge_used"])
+        self.assertTrue(result["llm_response_parsed"])
 
     def test_literature_confidence_cap_for_context_only_or_rejected_evidence(self):
         paper_refs = [

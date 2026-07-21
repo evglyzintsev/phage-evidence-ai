@@ -43,22 +43,26 @@ LLM_JUDGE_FINALISTS_ONLY = False
 LLM_JUDGE_ALLOW_NON_FINALIST_DEBUG = False
 LLM_JUDGE_MAX_CANDIDATES = 4
 LLM_JUDGE_MAX_CANDIDATES_BY_CLAIM_TYPE = {
-    "safety": 0,
-    "pipeline": 0,
+    "safety": 4,
+    "pipeline": 4,
     "host": 2,
     "therapy": 3,
     "ranking": 2,
-    "contradiction": 3,
+    "contradiction": 4,
 }
 LLM_JUDGE_CACHE_ENABLED = True
 LLM_JUDGE_REFRESH_CACHE = False
 LLM_JUDGE_PROMPT_VERSION = "paper-json-route-v3"
 LLM_JUDGE_MAX_LIVE_CALLS_TOTAL = None
-LLM_JUDGE_MAX_TIMEOUTS_PER_RUN = 2
-LLM_JUDGE_DISABLE_AFTER_TIMEOUT_RATE = 0.5
+LLM_JUDGE_MAX_TIMEOUTS_PER_RUN = 3
+LLM_JUDGE_DISABLE_AFTER_TIMEOUT_RATE = 0.75
+LLM_JUDGE_TIMEOUT_RATE_MIN_ATTEMPTS = 4
+LLM_JUDGE_RETRY_COUNT = 1
+LLM_JUDGE_WARMUP_TIMEOUT_SECONDS = env_float("PHAGE_AI_LLM_WARMUP_TIMEOUT", 180.0)
+LLM_JUDGE_RETRY_TIMEOUT_SECONDS = env_float("PHAGE_AI_LLM_RETRY_TIMEOUT", 240.0)
 AUDIT_SCHEMA_VERSION = "0.9.1"
 EVIDENCE_INDEX_SCHEMA_VERSION = "2026-07-08.evidence-index-v1"
-LLM_JUDGE_TIMEOUT_SECONDS = env_float("PHAGE_AI_LLM_TIMEOUT", 15.0)
+LLM_JUDGE_TIMEOUT_SECONDS = env_float("PHAGE_AI_LLM_TIMEOUT", 120.0)
 VERIFY_METADATA_ONLINE = False
 STANDARD_MARKDOWN_MAX_EVIDENCE_ROWS = 3
 STANDARD_MARKDOWN_MAX_MISSING_ROWS_PER_CLAIM = 5
@@ -76,6 +80,8 @@ EMBED_MODEL_REVISION = os.environ.get("PHAGE_AI_EMBED_MODEL_REVISION", "unspecif
 EMBEDDING_BATCH_SIZE = 16
 _OLLAMA_SESSION = None
 _OLLAMA_SESSION_INITIALIZATION_COUNT = 0
+_LLM_JUDGE_READY_MODELS = set()
+_LLM_RUN_LIVE_CALLS = 0
 
 
 # ============================================================
@@ -1946,6 +1952,8 @@ def infer_literature_consistency(score_json: dict, chunks):
 
     return {
         "status": status,
+        "judgment_status": item.get("judgment_status") or status,
+        "attempt_statuses": list(item.get("llm_attempt_statuses") or []),
         "summary": " ".join(notes),
         "supporting_risk_evidence": supporting_risk,
         "contradicting_evidence": contradicting,
@@ -3338,10 +3346,15 @@ def validate_llm_judge_response(data: dict) -> dict:
     # in evidence_verdict by a local model) before validating the response.
     verdict_aliases = {
         "supports": "supports_reported_claim",
+        "supports_score_claim": "supports_reported_claim",
+        "partially_supports_score_claim": "supports_reported_claim",
         "weakens": "weakens_reported_claim",
+        "weakens_score_claim": "weakens_reported_claim",
         "contradicts": "contradicts_reported_claim",
+        "contradicts_score_claim": "contradicts_reported_claim",
         "does_not_address": "does_not_validate_reported_claim",
         "does_not_address_score_claim": "does_not_validate_reported_claim",
+        "requires_full_text_for_score_claim": "insufficient_text",
     }
     if isinstance(evidence_verdict, str):
         evidence_verdict = verdict_aliases.get(evidence_verdict.strip(), evidence_verdict.strip())
@@ -3490,6 +3503,8 @@ def build_llm_judge_prompt(item: dict, sample: str, claim_type: str, report_valu
         "allowed_paper_json_route": PAPER_JSON_ROUTES,
         "allowed_evidence_verdict": sorted(LLM_EVIDENCE_VERDICTS),
     }
+    expected_domain = score_json_claim["required_domain"]
+    exact_claim = str(score_json_claim["exact_delphi_claim"] or "the reported claim")
     return (
         "You are a conservative Paper-vs-JSON evidence routing judge for a phage evidence audit.\n"
         "Return strict JSON only. Do not decide phage safety, score arithmetic, safety tier, ranking, or therapeutic readiness.\n"
@@ -3512,19 +3527,24 @@ def build_llm_judge_prompt(item: dict, sample: str, claim_type: str, report_valu
         "Set more_fetching_needed and suggested_next_query when the claim remains unresolved.\n"
         "13. Return every key below with a real value. Never write ellipses, angle-bracket placeholders, "
         "or pipe-delimited option lists as a value.\n\n"
+        "14. Compare PAPER_EVIDENCE to exact_delphi_claim as a proposition. If the claim says an attribute "
+        "is absent or poses no risk and the evidence says that attribute exists, the evidence weakens or "
+        "contradicts the claim; it does not support it.\n"
+        "15. required_domain must repeat SCORE_JSON_CLAIM.required_domain exactly. Do not invent a synonym. "
+        "evidence_verdict and paper_json_route are different fields and must use their respective vocabularies.\n\n"
         "Return JSON with these keys. This is only a concrete shape example; choose values from the "
         "allowed vocabularies in the input:\n"
         "{"
         "\"evidence_verdict\":\"does_not_address\","
         "\"identity_scope\":\"exact_candidate\","
-        "\"required_domain\":\"host_range\","
+        f"\"required_domain\":{json.dumps(expected_domain)},"
         "\"claim_support_quality\":\"does_not_support_claim\","
         "\"paper_json_route\":\"does_not_address_score_claim\","
         "\"manual_review_required\":false,"
         "\"confidence\":\"low\","
         "\"route_reason\":\"The cited passage names the candidate but does not assess the score claim.\","
         "\"paper_fact_used\":\"The cited passage names the candidate.\","
-        "\"score_json_fact_used\":\"The score claim requires host-range evidence.\","
+        f"\"score_json_fact_used\":{json.dumps(exact_claim)},"
         "\"quoted_trigger\":\"candidate name\","
         "\"exact_evidence_spans\":[\"verbatim passage from PAPER_EVIDENCE\"],"
         "\"more_fetching_needed\":true,"
@@ -3551,6 +3571,10 @@ def new_llm_judge_counters() -> dict:
         "llm_judge_skipped_stop_early": 0,
         "llm_judge_skipped_runtime_budget": 0,
         "llm_judge_consecutive_timeouts": 0,
+        "llm_judge_consecutive_technical_failures": 0,
+        "llm_judge_focused_retries": 0,
+        "llm_judge_timeout_retryable": 0,
+        "llm_judge_timeout_exhausted": 0,
         "llm_judge_live_disabled_reason": None,
         "llm_judge_cache_hits": 0,
         "llm_judge_cache_misses": 0,
@@ -3615,7 +3639,13 @@ def configure_llm_judge_candidate_limits(
         "ranking": ranking,
         "contradiction": contradiction,
     }
-    configured = dict(LLM_JUDGE_MAX_CANDIDATES_BY_CLAIM_TYPE)
+    # An unprovided category inherits the global research allocation.  This is
+    # resolved afresh for every audit worker so historical zero-valued module
+    # defaults cannot silently disable material score domains.
+    configured = {
+        key: max(0, int(LLM_JUDGE_MAX_CANDIDATES))
+        for key in ("safety", "pipeline", "host", "therapy", "ranking", "contradiction")
+    }
     for key, value in updates.items():
         if value is not None:
             configured[key] = max(0, int(value))
@@ -3635,6 +3665,19 @@ def configure_llm_judge_runtime_limits(
         LLM_JUDGE_DISABLE_AFTER_TIMEOUT_RATE = max(0.0, float(disable_after_timeout_rate))
 
 
+def reset_llm_run_resource_state():
+    global _LLM_RUN_LIVE_CALLS
+    _LLM_RUN_LIVE_CALLS = 0
+
+
+def reserve_llm_live_call() -> bool:
+    global _LLM_RUN_LIVE_CALLS
+    if LLM_JUDGE_MAX_LIVE_CALLS_TOTAL is not None and _LLM_RUN_LIVE_CALLS >= LLM_JUDGE_MAX_LIVE_CALLS_TOTAL:
+        return False
+    _LLM_RUN_LIVE_CALLS += 1
+    return True
+
+
 def live_llm_budget_stop_reason() -> str | None:
     disabled = LLM_JUDGE_COUNTERS.get("llm_judge_live_disabled_reason")
     if disabled:
@@ -3642,13 +3685,12 @@ def live_llm_budget_stop_reason() -> str | None:
     calls = int(LLM_JUDGE_COUNTERS.get("llm_judge_calls") or 0)
     timeouts = int(LLM_JUDGE_COUNTERS.get("llm_judge_timeouts") or 0)
     consecutive_timeouts = int(LLM_JUDGE_COUNTERS.get("llm_judge_consecutive_timeouts") or 0)
-    if LLM_JUDGE_MAX_LIVE_CALLS_TOTAL is not None and calls >= LLM_JUDGE_MAX_LIVE_CALLS_TOTAL:
+    consecutive_failures = int(LLM_JUDGE_COUNTERS.get("llm_judge_consecutive_technical_failures") or 0)
+    if LLM_JUDGE_MAX_LIVE_CALLS_TOTAL is not None and _LLM_RUN_LIVE_CALLS >= LLM_JUDGE_MAX_LIVE_CALLS_TOTAL:
         return "max_live_llm_calls_total_exceeded"
-    if LLM_JUDGE_MAX_TIMEOUTS_PER_RUN is not None and timeouts >= LLM_JUDGE_MAX_TIMEOUTS_PER_RUN:
-        return "max_llm_timeouts_exceeded"
-    if LLM_JUDGE_MAX_TIMEOUTS_PER_RUN is not None and consecutive_timeouts >= LLM_JUDGE_MAX_TIMEOUTS_PER_RUN:
-        return "consecutive_llm_timeouts_exceeded"
-    if calls > 0 and LLM_JUDGE_DISABLE_AFTER_TIMEOUT_RATE > 0:
+    if LLM_JUDGE_MAX_TIMEOUTS_PER_RUN is not None and consecutive_failures >= LLM_JUDGE_MAX_TIMEOUTS_PER_RUN:
+        return "consecutive_llm_technical_failures_exceeded"
+    if calls >= LLM_JUDGE_TIMEOUT_RATE_MIN_ATTEMPTS and LLM_JUDGE_DISABLE_AFTER_TIMEOUT_RATE > 0:
         timeout_rate = float(timeouts) / calls
         if timeout_rate > LLM_JUDGE_DISABLE_AFTER_TIMEOUT_RATE:
             return "llm_timeout_rate_exceeded"
@@ -3733,10 +3775,8 @@ def llm_judge_input_hashes(item: dict, report_values: dict) -> dict:
     }
 
 
-def timeout_llm_judge_result(reason: str) -> dict:
+def timeout_llm_judge_result(reason: str, exhausted: bool = True) -> dict:
     return {
-        "claim_support_quality": "does_not_support_claim",
-        "paper_json_route": "does_not_address_score_claim",
         "manual_review_required": True,
         "confidence": "low",
         "route_reason": (
@@ -3746,16 +3786,16 @@ def timeout_llm_judge_result(reason: str) -> dict:
         "paper_fact_used": "",
         "score_json_fact_used": "",
         "quoted_trigger": "",
-        "llm_status": "timeout",
+        "llm_status": "timeout_exhausted" if exhausted else "timeout_retryable",
+        "judgment_status": "timeout_exhausted" if exhausted else "timeout_retryable",
         "judgement": "not_validated",
+        "scientific_verdict": None,
         "llm_error": str(reason or "").strip()[:600],
     }
 
 
 def error_llm_judge_result(reason: str) -> dict:
     return {
-        "claim_support_quality": "does_not_support_claim",
-        "paper_json_route": "does_not_address_score_claim",
         "manual_review_required": True,
         "confidence": "low",
         "route_reason": (
@@ -3765,8 +3805,10 @@ def error_llm_judge_result(reason: str) -> dict:
         "paper_fact_used": "",
         "score_json_fact_used": "",
         "quoted_trigger": "",
-        "llm_status": "error",
+        "llm_status": "technical_error",
+        "judgment_status": "technical_error",
         "judgement": "not_validated",
+        "scientific_verdict": None,
         "llm_error": str(reason or "").strip()[:600],
     }
 
@@ -3818,25 +3860,25 @@ def llm_judge_paper_json_route(item: dict, sample: str, claim_type: str, report_
 
     cache_lookup_start = time.time()
     if LLM_JUDGE_CACHE_ENABLED and not LLM_JUDGE_REFRESH_CACHE and cache_path.exists():
-        LLM_JUDGE_COUNTERS["llm_judge_cache_hits"] += 1
         data = json.loads(cache_path.read_text(encoding="utf-8"))
-        result = validate_llm_judge_response(data["result"])
-        LLM_JUDGE_COUNTERS["llm_judge_cache_lookup_seconds"] = round(
-            LLM_JUDGE_COUNTERS.get("llm_judge_cache_lookup_seconds", 0.0) + (time.time() - cache_lookup_start),
-            3,
-        )
-        if data.get("status") == "timeout" or result.get("llm_status") == "timeout":
+        if data.get("status") == "ok":
+            LLM_JUDGE_COUNTERS["llm_judge_cache_hits"] += 1
+            result = validate_llm_judge_response(data["result"])
+            LLM_JUDGE_COUNTERS["llm_judge_cache_lookup_seconds"] = round(
+                LLM_JUDGE_COUNTERS.get("llm_judge_cache_lookup_seconds", 0.0) + (time.time() - cache_lookup_start),
+                3,
+            )
+            result = dict(result)
+            result["llm_cache_hit"] = True
+            result["judgment_status"] = "completed_cached"
+            return result
+        # Technical failures from older builds are deliberately ignored.  A
+        # timeout/error is retryable execution state, never a cached paper
+        # judgment or a scientific does-not-address verdict.
+        if data.get("status") == "timeout":
             LLM_JUDGE_COUNTERS["llm_judge_cached_timeouts"] += 1
-            result["llm_status"] = "cached_timeout"
-            result["judgement"] = "not_validated"
-            result["confidence"] = "low"
-            result["claim_support_quality"] = "does_not_support_claim"
-            result["paper_json_route"] = "does_not_address_score_claim"
-        elif data.get("status") == "error" or result.get("llm_status") == "error":
+        elif data.get("status") == "error":
             LLM_JUDGE_COUNTERS["llm_judge_cached_errors"] += 1
-        result = dict(result)
-        result["llm_cache_hit"] = True
-        return result
 
     LLM_JUDGE_COUNTERS["llm_judge_cache_lookup_seconds"] = round(
         LLM_JUDGE_COUNTERS.get("llm_judge_cache_lookup_seconds", 0.0) + (time.time() - cache_lookup_start),
@@ -3855,80 +3897,156 @@ def llm_judge_paper_json_route(item: dict, sample: str, claim_type: str, report_
         result["llm_cache_hit"] = False
         return result
 
-    LLM_JUDGE_COUNTERS["llm_judge_calls"] += 1
-    started = time.time()
-    try:
-        response = requests.post(
-            f"{OLLAMA_URL}/api/generate",
-            json={
-                "model": model,
-                "prompt": prompt,
-                "stream": False,
-                "format": "json",
-                "options": {"temperature": 0},
-            },
-            timeout=LLM_JUDGE_TIMEOUT_SECONDS,
-        )
-        response.raise_for_status()
-    except requests.Timeout as exc:
-        LLM_JUDGE_COUNTERS["llm_judge_timeouts"] += 1
-        LLM_JUDGE_COUNTERS["llm_judge_consecutive_timeouts"] += 1
-        LLM_JUDGE_COUNTERS["llm_judge_seconds"] = round(
-            LLM_JUDGE_COUNTERS.get("llm_judge_seconds", 0.0) + (time.time() - started),
-            3,
-        )
+    response = None
+    attempt_statuses = []
+    for attempt in range(LLM_JUDGE_RETRY_COUNT + 1):
         stop_reason = live_llm_budget_stop_reason()
         if stop_reason:
+            LLM_JUDGE_COUNTERS["llm_judge_skipped_runtime_budget"] += 1
             LLM_JUDGE_COUNTERS["llm_judge_live_disabled_reason"] = stop_reason
-        result = timeout_llm_judge_result(str(exc))
-        write_llm_judge_cache_record(cache_path, cache_key, model, result, "timeout", input_hashes)
-        result["llm_cache_hit"] = False
-        return result
-    except requests.HTTPError as exc:
-        detail = response.text[:500] if getattr(response, "text", None) else ""
-        LLM_JUDGE_COUNTERS["llm_judge_errors"] += 1
-        LLM_JUDGE_COUNTERS["llm_judge_consecutive_timeouts"] = 0
-        LLM_JUDGE_COUNTERS["llm_judge_seconds"] = round(
-            LLM_JUDGE_COUNTERS.get("llm_judge_seconds", 0.0) + (time.time() - started),
-            3,
+            result = skipped_llm_judge_result(stop_reason)
+            result["llm_cache_hit"] = False
+            result["attempt_statuses"] = attempt_statuses
+            return result
+        if not reserve_llm_live_call():
+            result = skipped_llm_judge_result("max_live_llm_calls_total_exceeded")
+            result["llm_cache_hit"] = False
+            result["attempt_statuses"] = attempt_statuses
+            return result
+        timeout_seconds = (
+            LLM_JUDGE_RETRY_TIMEOUT_SECONDS
+            if attempt else
+            LLM_JUDGE_WARMUP_TIMEOUT_SECONDS
+            if model not in _LLM_JUDGE_READY_MODELS else
+            LLM_JUDGE_TIMEOUT_SECONDS
         )
-        result = error_llm_judge_result(f"Ollama judge request failed for model {model}: {exc}. {detail}")
-        write_llm_judge_cache_record(cache_path, cache_key, model, result, "error", input_hashes)
-        result["llm_cache_hit"] = False
-        return result
-    except requests.RequestException as exc:
-        LLM_JUDGE_COUNTERS["llm_judge_errors"] += 1
-        LLM_JUDGE_COUNTERS["llm_judge_consecutive_timeouts"] = 0
-        LLM_JUDGE_COUNTERS["llm_judge_seconds"] = round(
-            LLM_JUDGE_COUNTERS.get("llm_judge_seconds", 0.0) + (time.time() - started),
-            3,
-        )
-        result = error_llm_judge_result(str(exc))
-        write_llm_judge_cache_record(cache_path, cache_key, model, result, "error", input_hashes)
-        result["llm_cache_hit"] = False
-        return result
+        LLM_JUDGE_COUNTERS["llm_judge_calls"] += 1
+        if attempt:
+            LLM_JUDGE_COUNTERS["llm_judge_focused_retries"] += 1
+        started = time.time()
+        try:
+            response = requests.post(
+                f"{OLLAMA_URL}/api/generate",
+                json={
+                    "model": model,
+                    "prompt": prompt,
+                    "stream": False,
+                    "format": "json",
+                    "options": {"temperature": 0},
+                },
+                timeout=timeout_seconds,
+            )
+            response.raise_for_status()
+            _LLM_JUDGE_READY_MODELS.add(model)
+            attempt_statuses.append("completed_after_retry" if attempt else "completed")
+            break
+        except requests.Timeout as exc:
+            LLM_JUDGE_COUNTERS["llm_judge_timeouts"] += 1
+            LLM_JUDGE_COUNTERS["llm_judge_consecutive_timeouts"] += 1
+            LLM_JUDGE_COUNTERS["llm_judge_consecutive_technical_failures"] += 1
+            LLM_JUDGE_COUNTERS["llm_judge_seconds"] = round(
+                LLM_JUDGE_COUNTERS.get("llm_judge_seconds", 0.0) + (time.time() - started), 3,
+            )
+            if attempt < LLM_JUDGE_RETRY_COUNT:
+                LLM_JUDGE_COUNTERS["llm_judge_timeout_retryable"] += 1
+                attempt_statuses.append("timeout_retryable")
+                continue
+            LLM_JUDGE_COUNTERS["llm_judge_timeout_exhausted"] += 1
+            attempt_statuses.append("timeout_exhausted")
+            stop_reason = live_llm_budget_stop_reason()
+            if stop_reason:
+                LLM_JUDGE_COUNTERS["llm_judge_live_disabled_reason"] = stop_reason
+            result = timeout_llm_judge_result(str(exc), exhausted=True)
+            result["llm_cache_hit"] = False
+            result["attempt_statuses"] = attempt_statuses
+            return result
+        except requests.RequestException as exc:
+            LLM_JUDGE_COUNTERS["llm_judge_errors"] += 1
+            LLM_JUDGE_COUNTERS["llm_judge_consecutive_timeouts"] = 0
+            LLM_JUDGE_COUNTERS["llm_judge_consecutive_technical_failures"] += 1
+            LLM_JUDGE_COUNTERS["llm_judge_seconds"] = round(
+                LLM_JUDGE_COUNTERS.get("llm_judge_seconds", 0.0) + (time.time() - started), 3,
+            )
+            result = error_llm_judge_result(str(exc))
+            result["llm_cache_hit"] = False
+            result["attempt_statuses"] = [*attempt_statuses, "technical_error"]
+            return result
     try:
         body = response.json()
         result = validate_llm_judge_response(extract_json_object(body.get("response", "")))
     except Exception as exc:
         LLM_JUDGE_COUNTERS["llm_judge_errors"] += 1
         LLM_JUDGE_COUNTERS["llm_judge_consecutive_timeouts"] = 0
+        LLM_JUDGE_COUNTERS["llm_judge_consecutive_technical_failures"] += 1
         LLM_JUDGE_COUNTERS["llm_judge_seconds"] = round(
             LLM_JUDGE_COUNTERS.get("llm_judge_seconds", 0.0) + (time.time() - started),
             3,
         )
         result = error_llm_judge_result(f"Could not parse LLM judge response: {exc}")
-        write_llm_judge_cache_record(cache_path, cache_key, model, result, "error", input_hashes)
         result["llm_cache_hit"] = False
+        result["attempt_statuses"] = [*attempt_statuses, "technical_error"]
         return result
     LLM_JUDGE_COUNTERS["llm_judge_seconds"] = round(
         LLM_JUDGE_COUNTERS.get("llm_judge_seconds", 0.0) + (time.time() - started),
         3,
     )
     LLM_JUDGE_COUNTERS["llm_judge_consecutive_timeouts"] = 0
+    LLM_JUDGE_COUNTERS["llm_judge_consecutive_technical_failures"] = 0
     write_llm_judge_cache_record(cache_path, cache_key, model, result, "ok", input_hashes)
     result["llm_cache_hit"] = False
+    result["judgment_status"] = "completed_after_retry" if "timeout_retryable" in attempt_statuses else "completed"
+    result["attempt_statuses"] = attempt_statuses
     return result
+
+
+def deterministic_material_conflict_verdict(item: dict) -> tuple[str | None, str | None]:
+    """Catch a narrow, high-certainty polarity inversion in material safety claims.
+
+    This is intentionally not a general semantic judge.  It only fires when
+    the reported proposition explicitly says a material hazard is absent and
+    the evidence explicitly says that same hazard is present.  Conditional or
+    transient lifestyle observations weaken the absence claim; unqualified
+    observations contradict it.
+    """
+    claim = normalize_for_search(item.get("claim_text") or item.get("claim") or "")
+    evidence = normalize_for_search(item.get("text") or item.get("excerpt") or item.get("summary") or "")
+    claim_type = str(item.get("claim_type") or "")
+    if not re.search(r"\b(?:no|not|without|lack|lacks|absent|absence|undetected)\b", claim):
+        return None, None
+
+    lifestyle_positive = any(phrase_in_text(term, evidence) for term in (
+        "lysogenic infection", "enters lysogeny", "enter lysogeny", "forms lysogens",
+        "form lysogens", "temperate phage", "prophage integration", "integrase gene present",
+    ))
+    transduction_positive = any(phrase_in_text(term, evidence) for term in (
+        "generalized transduction", "specialized transduction", "transducing phage",
+        "mediates transduction", "mediated transduction",
+    ))
+    amr_positive = bool(re.search(
+        r"\b(?:antibiotic|antimicrobial) resistance (?:gene|genes|determinant|determinants)\b",
+        evidence,
+    )) and bool(re.search(r"\b(?:contains?|carries|carried|detected|present|encodes?|identified)\b", evidence))
+    virulence_positive = bool(re.search(
+        r"\bvirulence (?:gene|genes|factor|factors|determinant|determinants)\b",
+        evidence,
+    )) and bool(re.search(r"\b(?:contains?|carries|carried|detected|present|encodes?|identified)\b", evidence))
+
+    relevant_conflict = (
+        claim_type == "lifestyle_safety" and (lifestyle_positive or transduction_positive)
+        or claim_type == "transduction_safety" and transduction_positive
+        or claim_type == "amr_virulence" and (amr_positive or virulence_positive)
+    )
+    if not relevant_conflict:
+        return None, None
+    conditional = any(phrase_in_text(term, evidence) for term in (
+        "transient", "conditional", "under starvation", "under glucose starvation",
+        "under specific conditions", "under certain conditions",
+    ))
+    verdict = "weakens_reported_claim" if conditional else "contradicts_reported_claim"
+    return verdict, (
+        "Deterministic material-claim polarity guard: the DELFI claim asserts absence of a hazard, "
+        "while the exact evidence passage explicitly reports that hazard."
+    )
 
 
 def merge_llm_judge_result(item: dict, llm_result: dict, model: str) -> dict:
@@ -3940,6 +4058,18 @@ def merge_llm_judge_result(item: dict, llm_result: dict, model: str) -> dict:
     evidence_verdict = llm_result.get("evidence_verdict") or llm_evidence_verdict_from_route(
         llm_result.get("paper_json_route"), llm_result.get("claim_support_quality")
     )
+    raw_llm_evidence_verdict = evidence_verdict
+    deterministic_override, deterministic_override_reason = deterministic_material_conflict_verdict(item)
+    if deterministic_override and evidence_verdict not in {"wrong_candidate", "wrong_domain"}:
+        evidence_verdict = deterministic_override
+        quality, route = llm_route_for_evidence_verdict(evidence_verdict)
+        llm_result = dict(llm_result)
+        llm_result.update({
+            "evidence_verdict": evidence_verdict,
+            "claim_support_quality": quality,
+            "paper_json_route": route,
+            "route_reason": deterministic_override_reason,
+        })
     identity_scope = llm_result.get("identity_scope") or "unknown"
     if identity_scope == "unknown" and item.get("evidence_quality") in {"direct_sample", "direct"}:
         identity_scope = "exact_candidate"
@@ -4015,6 +4145,7 @@ def merge_llm_judge_result(item: dict, llm_result: dict, model: str) -> dict:
         "llm_score_json_fact_used": llm_result.get("score_json_fact_used"),
         "llm_quoted_trigger": llm_result["quoted_trigger"],
         "llm_response_parsed": True,
+        "llm_raw_evidence_verdict": raw_llm_evidence_verdict,
         "llm_evidence_verdict": evidence_verdict,
         "llm_identity_scope": identity_scope,
         "llm_required_domain": reported_domain,
@@ -4029,6 +4160,8 @@ def merge_llm_judge_result(item: dict, llm_result: dict, model: str) -> dict:
         },
         "llm_more_fetching_needed": bool(llm_result.get("more_fetching_needed", False)),
         "llm_suggested_next_query": llm_result.get("suggested_next_query", ""),
+        "deterministic_material_conflict_guard_triggered": bool(deterministic_override),
+        "deterministic_material_conflict_verdict": deterministic_override,
     })
 
     LLM_JUDGE_COUNTERS["llm_judge_responses_parsed"] += 1
@@ -4201,10 +4334,14 @@ def apply_optional_llm_judge(item: dict, sample: str, claim_type: str, report_va
         record_llm_judge_event(item, sample, claim_type)
         return item
 
-    if llm_result.get("llm_status") in {"timeout", "cached_timeout", "error", "skipped_runtime_budget"}:
+    if llm_result.get("llm_status") in {
+        "timeout_retryable", "timeout_exhausted", "technical_error", "skipped_runtime_budget",
+    }:
         item["llm_judge_used"] = False
         item["llm_judge_model"] = model
         item["llm_status"] = llm_result.get("llm_status")
+        item["judgment_status"] = llm_result.get("judgment_status") or llm_result.get("llm_status")
+        item["llm_attempt_statuses"] = list(llm_result.get("attempt_statuses") or [])
         item["llm_judgement"] = llm_result.get("judgement", "not_validated")
         item["judgement"] = llm_result.get("judgement", "not_validated")
         item["llm_confidence"] = llm_result.get("confidence", "low")
@@ -4213,7 +4350,7 @@ def apply_optional_llm_judge(item: dict, sample: str, claim_type: str, report_va
         item["llm_judge_error"] = llm_result.get("llm_error") or llm_result.get("route_reason")
         item["llm_judge_skipped_reason"] = f"llm_judge_{llm_result.get('llm_status')}"
         item["llm_response_parsed"] = False
-        item["llm_evidence_verdict"] = "insufficient_text"
+        item["llm_evidence_verdict"] = None
         item["llm_evidence_spans"] = []
         item["llm_verdict_consumed"] = False
         item["llm_consumption_status"] = "unconsumed_no_parsed_verdict"
@@ -4221,9 +4358,11 @@ def apply_optional_llm_judge(item: dict, sample: str, claim_type: str, report_va
             "score_reliability": "unchanged",
             "ranking_reliability": "unresolved_fetch_or_manual_review",
         }
-        item["claim_support_quality"] = llm_result.get("claim_support_quality", "does_not_support_claim")
-        item["paper_json_route"] = llm_result.get("paper_json_route", "does_not_address_score_claim")
-        item["route_reason"] = llm_result.get("route_reason") or item.get("route_reason")
+        # Preserve the deterministic route.  Technical execution state is not
+        # a paper-vs-claim verdict and must never become does_not_address,
+        # support, weakening, or contradiction.
+        item["claim_support_quality"] = item.get("deterministic_claim_support_quality", item.get("claim_support_quality"))
+        item["paper_json_route"] = item.get("deterministic_paper_json_route", item.get("paper_json_route"))
         item["llm_cache_hit"] = bool(llm_result.get("llm_cache_hit"))
         record_llm_judge_event(item, sample, claim_type)
         return item

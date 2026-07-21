@@ -393,9 +393,30 @@ def evidence_processing_backlog(outputs_dir: Path, targeted_fetch_phase: dict):
                     "claim_id": record.get("triggered_by_claim_id"),
                     "state": "claim_judgment_pending",
                 })
+    for sample in sorted({str(item.get("sample")) for item in (targeted_fetch_phase or {}).get("completed") or [] if item.get("sample")}):
+        saved_manifest = load_json_file(manifest_path_for_sample(outputs_dir, sample)) or {}
+        for item in audit_backend_pending_work(outputs_dir, sample, saved_manifest):
+            pending.append({"sample": sample, **item})
+    priority = {
+        "unjudged_material_passage": 0,
+        "retryable_judgment_failure": 1,
+        "unresolved_manual_review": 2,
+        "fulltext_attempt_pending": 3,
+        "pending_fulltext_action": 3,
+        "citation_chain_pending": 4,
+        "database_action_pending": 5,
+        "accepted_unexecuted_replan": 6,
+    }
+    deduplicated = []
+    seen = set()
+    for item in sorted(pending, key=lambda row: (priority.get(row.get("state"), 99), str(row.get("sample")), str(row.get("claim_id")))):
+        key = json.dumps(item, sort_keys=True, default=str)
+        if key not in seen:
+            deduplicated.append(item)
+            seen.add(key)
     return {
-        "pending": pending,
-        "clear_for_replan": not pending,
+        "pending": deduplicated,
+        "clear_for_replan": not deduplicated,
         "policy": "process_exact_identity_records_then_fulltexts_then_passages_then_judgments_before_next_query_plan",
     }
 
@@ -509,6 +530,82 @@ def manifest_path_for_sample(outputs_dir: Path, sample: str):
     return outputs_dir / f"{evidence_audit.safe_filename(sample)}_run_manifest.json"
 
 
+MATERIAL_SCORE_CLAIM_TYPES = {
+    "amr_virulence", "amr_virulence_absence", "lifestyle_safety",
+    "temperate_lifestyle_risk", "temperate_lifestyle_risk_absence",
+    "transduction_safety", "transduction_safety_absence", "hard_safety",
+}
+
+
+def audit_backend_pending_work(outputs_dir: Path, sample: str, manifest: dict | None = None):
+    """Return work states that make a cached backend scientifically non-reusable."""
+    backend_path = Path(audit_output_paths(outputs_dir, sample)["backend_json"])
+    backend = load_json_file(backend_path) or {}
+    pending = []
+    for claim in backend.get("claim_audits") or []:
+        claim_type = str(claim.get("claim_type") or "")
+        if claim_type not in MATERIAL_SCORE_CLAIM_TYPES:
+            continue
+        for item in claim.get("paper_evidence_used") or []:
+            status = str(item.get("judgment_status") or item.get("llm_status") or "")
+            if status in {"timeout_retryable", "technical_error"}:
+                pending.append({"state": "retryable_judgment_failure", "claim_id": claim.get("claim_id")})
+            elif item.get("manual_review_required") and not item.get("llm_verdict_consumed"):
+                pending.append({"state": "unresolved_manual_review", "claim_id": claim.get("claim_id")})
+            elif (
+                item.get("claim_addressing_passage")
+                and not item.get("llm_judge_used")
+                and item.get("paper_json_route") in {"requires_full_text_for_score_claim", "supports_context_only"}
+            ):
+                pending.append({"state": "unjudged_material_passage", "claim_id": claim.get("claim_id")})
+    for request in (backend.get("iterative_evidence_requests") or {}).get("requests") or []:
+        if request.get("accepted_replan") and not request.get("executed"):
+            pending.append({"state": "accepted_unexecuted_replan", "claim_id": request.get("claim_id")})
+    metadata_path = Path((manifest or {}).get("auto_evidence_metadata_file") or "")
+    metadata = load_json_file(metadata_path) if str(metadata_path) else None
+    for record in (metadata or {}).get("records") or []:
+        screen = record.get("pre_pdf_screen") or {}
+        attempts = record.get("download_attempts") or record.get("fulltext_attempts") or record.get("html_fulltext_attempts") or []
+        obtained = record.get("full_text_downloaded") or record.get("local_fulltext_path") or record.get("local_pdf_path")
+        if screen.get("selected_for_expensive_fulltext") and not (attempts or obtained):
+            pending.append({"state": "pending_fulltext_action", "record_title": record.get("title")})
+    return pending
+
+
+def process_evidence_processing_backlog(args, gate: dict, targeted_fetch_phase: dict, score_file_by_path: dict):
+    """Drain retrieved evidence before any controller is allowed to search again."""
+    fulltext_results = []
+    for completed in (targeted_fetch_phase or {}).get("completed") or []:
+        metadata_path = Path(completed.get("archive_dir") or completed.get("auto_evidence_dir") or "") / "metadata.json"
+        if metadata_path.exists():
+            result = fetch_papers.process_pending_fulltext_actions(metadata_path)
+            if result.get("attempted"):
+                fulltext_results.append({"sample": completed.get("sample"), **result})
+    pending_samples = {str(item.get("sample")) for item in gate.get("pending") or [] if item.get("sample")}
+    score_files = [
+        score_file for score_file in score_file_by_path.values()
+        if sample_from_score(score_file) in pending_samples
+    ]
+    audit_phase = (
+        run_audit_phase(args, score_files, phase_name="backlog_judgment_audit", force=True, audit_mode="full")
+        if score_files else
+        {"skipped": True, "completed": [], "failures": [], "timing": []}
+    )
+    refreshed = evidence_processing_backlog(Path(args.outputs_dir), targeted_fetch_phase)
+    return {
+        "priority_order": [
+            "unjudged_relevant_passages", "retryable_judgment_failures", "manual_review_candidates",
+            "eligible_fulltext_retrieval", "citation_chaining", "authoritative_database_actions",
+            "new_searches", "optional_ranking_or_therapy_work",
+        ],
+        "fulltext_results": fulltext_results,
+        "audit_phase": audit_phase,
+        "pending_before": list(gate.get("pending") or []),
+        "pending_after": list(refreshed.get("pending") or []),
+        "clear_for_replan": bool(refreshed.get("clear_for_replan")),
+    }
+
+
 def audit_can_skip(outputs_dir: Path, sample: str, manifest: dict):
     manifest_path = manifest_path_for_sample(outputs_dir, sample)
     backend_path = Path(audit_output_paths(outputs_dir, sample)["backend_json"])
@@ -521,7 +618,7 @@ def audit_can_skip(outputs_dir: Path, sample: str, manifest: dict):
     comparable = dict(previous)
     comparable.pop("generated_at_utc", None)
     comparable.pop("audit_outputs", None)
-    return comparable == manifest
+    return comparable == manifest and not audit_backend_pending_work(outputs_dir, sample, manifest)
 
 
 def write_run_manifest(outputs_dir: Path, sample: str, manifest: dict):
@@ -900,14 +997,14 @@ def configure_effective_literature_iteration(args):
     args.adaptive_max_records_per_iteration = 20
     args.base_max_fulltexts_per_claim = 4
     args.adaptive_max_fulltexts_per_claim = 20
-    args.base_max_live_llm_per_claim = 3
-    args.adaptive_max_live_llm_per_claim = 12
+    args.base_max_live_llm_per_claim = 4
+    args.adaptive_max_live_llm_per_claim = 4
     # These are controller guards, not confidence inputs.  They ensure a
     # requested 0.90 validation attempt has enough capacity to execute the
     # registered strategies, retrieve decisive full text, and replan rather
     # than calling a small per-leaf cap scientific exhaustion.
     args.max_total_improvement_seconds = max(
-        1800, int(getattr(args, "max_total_improvement_seconds", 180) or 180)
+        2700, int(getattr(args, "max_total_improvement_seconds", 2700) or 2700)
     )
     args.max_backend_queries_total = max(
         600, int(getattr(args, "max_backend_queries_total", 0) or 0)
@@ -924,7 +1021,7 @@ def configure_effective_literature_iteration(args):
     if getattr(args, "max_fulltexts_per_claim", None) is None:
         args.max_fulltexts_per_claim = 4
     if getattr(args, "max_live_llm_per_claim", None) is None:
-        args.max_live_llm_per_claim = 3
+        args.max_live_llm_per_claim = 4
 
 
 def independent_sequence_screen_configuration(args):
@@ -2108,6 +2205,16 @@ def call_llm_query_replanner(args, request, sample, outcome, deterministic_queri
                 }
         except (OSError, json.JSONDecodeError):
             pass
+    if not evidence_audit.reserve_llm_live_call():
+        return {
+            "refined_query_variants": deterministic_queries[:max_queries],
+            "reason": "global live-LLM guard reached; deterministic refinement preserved",
+            "model": model,
+            "cache_hit": False,
+            "live_call_attempted": False,
+            "live_call_id": None,
+            "status": "skipped_runtime_budget",
+        }
     try:
         response = evidence_audit.requests.post(
             f"{evidence_audit.OLLAMA_URL}/api/generate",
@@ -3106,6 +3213,17 @@ def call_llm_borderline_triage(args, record):
                 }
         except (OSError, json.JSONDecodeError):
             pass
+    if not evidence_audit.reserve_llm_live_call():
+        return {
+            "decision": None,
+            "reason": "global live-LLM guard reached; deterministic route preserved",
+            "skip_reason": "max_live_llm_calls_total_exceeded",
+            "excerpt": excerpt,
+            "model": model,
+            "cache_hit": False,
+            "live_call_attempted": False,
+            "status": "skipped_runtime_budget",
+        }
     try:
         response = evidence_audit.requests.post(
             f"{evidence_audit.OLLAMA_URL}/api/generate",
@@ -6033,6 +6151,9 @@ def write_pipeline_execution_context(args, outputs_dir: Path):
         "schema_version": "2026-07-18.pipeline-execution-context-v2",
         "run_id": getattr(args, "current_run_id", None),
         "execution_policy": policy.to_dict(),
+        "resolved_research_resource_policy": dict(
+            getattr(args, "resolved_resource_policy", resolved_research_resource_policy(args))
+        ),
         "run_profile": policy.run_profile,
         "ranking_first": policy.ranking_first,
         "required_leaf_first": policy.required_leaf_first,
@@ -6860,6 +6981,12 @@ def write_run_completion(outputs_dir: Path, completion: dict):
 
 def run_pipeline(args):
     apply_pipeline_mode(args)
+    evidence_audit.configure_llm_judge_runtime_limits(
+        max_live_calls_total=getattr(args, "max_live_llm_calls_total", 60),
+        max_timeouts=getattr(args, "max_llm_timeouts_per_run", 3),
+        disable_after_timeout_rate=getattr(args, "disable_live_llm_after_timeout_rate", 0.75),
+    )
+    evidence_audit.reset_llm_run_resource_state()
     started = time.perf_counter()
     timing_rows = []
     reports_dir = Path(args.reports_dir)
@@ -6974,6 +7101,7 @@ def run_pipeline(args):
         "hard_global_budget_exhausted": False,
         "no_novel_strategy": False,
         "literature_not_resolvable": [],
+        "direct_candidate_found": False,
         "target_reached": False,
         "iterations_run": 0,
         "stop_reason": None,
@@ -7092,7 +7220,7 @@ def run_pipeline(args):
                 int(outcome.get("records_after_directness_filter") or 0) > 0
                 for outcome in current_iteration_outcomes.values()
             ):
-                iterative_state["target_reached"] = True
+                iterative_state["direct_candidate_found"] = True
 
         iterative_state["iterations_run"] = iteration
         if targeted_fetch_phase.get("skipped"):
@@ -7189,9 +7317,22 @@ def run_pipeline(args):
         # a passage-level claim judgment.  This is a control-flow invariant,
         # not a confidence or publication shortcut.
         if not processing_gate["clear_for_replan"]:
-            iterative_state["stop_reason"] = "evidence_processing_pending_before_replan"
-            iterative_state["pending_evidence_processing"] = processing_gate["pending"]
-            break
+            backlog_result = process_evidence_processing_backlog(
+                args, processing_gate, targeted_fetch_phase, score_file_by_path,
+            )
+            iterative_state.setdefault("backlog_processing", []).append({
+                "iteration": iteration,
+                **backlog_result,
+            })
+            timing_rows.extend((backlog_result.get("audit_phase") or {}).get("timing") or [])
+            if not backlog_result["clear_for_replan"]:
+                # New searching remains paused, but the pipeline continues to
+                # final validation/reporting with an explicit technical work
+                # state instead of mislabelling this scientific exhaustion.
+                iterative_state["stop_reason"] = "backlog_processing_incomplete"
+                iterative_state["pending_evidence_processing"] = backlog_result["pending_after"]
+                break
+            iterative_state["stop_reason"] = None
 
         if post_fetch_phase.get("skipped"):
             retryable_claims = [
@@ -7587,7 +7728,7 @@ def build_parser():
     parser.add_argument("--max-records-per-iteration", type=int, default=None, help="Precision-mode cap for records reviewed per iteration.")
     parser.add_argument("--max-fulltexts-per-claim", type=int, default=None, help="Precision-mode cap for full texts reviewed per claim.")
     parser.add_argument("--max-live-llm-per-claim", type=int, default=None, help="Precision-mode cap for live LLM finalist judgments per claim.")
-    parser.add_argument("--max-evidence-runtime-seconds", type=int, default=1800, help="Generous whole-run evidence runtime budget. Default: 1800.")
+    parser.add_argument("--max-evidence-runtime-seconds", type=int, default=2700, help="Hard whole-run evidence runtime guard. Default: 2700.")
     parser.add_argument("--max-backend-requests-total", type=int, default=600, help="Generous whole-run backend-request budget. Default: 600.")
     parser.add_argument("--max-iterations-per-leaf", type=int, default=None, help="Opt in to an adaptive evidence-iteration cap per required score leaf.")
     parser.add_argument("--max-fulltexts-per-leaf", type=int, default=None, help="Opt in to a full-text escalation cap per required score leaf.")
@@ -7619,19 +7760,19 @@ def build_parser():
     parser.add_argument("--max-records-per-claim", type=int, default=None, help="Alias/preferred name for maximum records to review per claim. Default: 5.")
     parser.add_argument("--max-records-per-pair", type=int, default=5, help="Maximum ranking-critical records to inspect per pair. Default: 5.")
     parser.add_argument("--max-records-per-candidate", type=int, default=None, help="Alias for claim-level record budget in ranking-first candidate audits.")
-    parser.add_argument("--max-llm-calls-per-claim", type=int, default=1, help="Maximum optional LLM calls per claim during evidence improvement. Default: 1.")
+    parser.add_argument("--max-llm-calls-per-claim", type=int, default=4, help="Soft LLM judgment allocation per unresolved claim. Default: 4.")
     parser.add_argument("--max-llm-judgments-per-claim", type=int, default=None, help="Alias/preferred name for maximum optional LLM judgments per claim. Default: 1.")
-    parser.add_argument("--max-llm-judgments-per-pair", type=int, default=1, help="Maximum optional LLM judgments per pair. Default: 1.")
-    parser.add_argument("--max-live-llm-calls-total", type=int, default=None, help="Total live LLM call ceiling for the whole run. Cached judge hits do not count.")
-    parser.add_argument("--max-seconds-per-claim", type=int, default=30, help="Wall-time budget per claim during bounded evidence improvement. Default: 30.")
+    parser.add_argument("--max-llm-judgments-per-pair", type=int, default=1, help="Soft optional LLM allocation per pair; it never clamps required score leaves. Default: 1.")
+    parser.add_argument("--max-live-llm-calls-total", type=int, default=60, help="Hard total live LLM call guard for the whole run. Cached judge hits do not count. Default: 60.")
+    parser.add_argument("--max-seconds-per-claim", type=int, default=2700, help="Soft claim scheduling allocation; only the global runtime is a hard guard. Default: 2700.")
     parser.add_argument("--max-seconds-per-pair", type=int, default=30, help="Wall-time budget per pair in ranking-first mode. Default: 30.")
     parser.add_argument("--max-seconds-per-candidate", type=int, default=None, help="Alias for claim-level runtime budget in ranking-first candidate audits.")
-    parser.add_argument("--max-total-improvement-seconds", type=int, default=180, help="Total bounded evidence-improvement wall-time budget. Default: 180.")
+    parser.add_argument("--max-total-improvement-seconds", type=int, default=2700, help="Hard total evidence-improvement runtime guard. Default: 2700.")
     parser.add_argument("--max-total-runtime-seconds", type=int, default=None, help="Preferred alias for total bounded runtime budget. Default: 180 via --max-total-improvement-seconds.")
     parser.add_argument("--min-expected-confidence-gain", type=float, default=0.05, help="Skip evidence routes whose expected ranking-confidence gain is below this threshold. Default: 0.05.")
-    parser.add_argument("--max-llm-timeouts-per-run", type=int, default=2, help="Stop optional LLM judging after this many timeouts. Default: 2.")
+    parser.add_argument("--max-llm-timeouts-per-run", type=int, default=3, help="Pause after this many consecutive technical failures. Default: 3.")
     parser.add_argument("--max-llm-timeouts", type=int, default=None, help="Alias for --max-llm-timeouts-per-run.")
-    parser.add_argument("--disable-live-llm-after-timeout-rate", type=float, default=0.5, help="Disable further live LLM calls when timeout rate exceeds this value. Default: 0.5.")
+    parser.add_argument("--disable-live-llm-after-timeout-rate", type=float, default=0.75, help="Pause after a mature (at least four-attempt) timeout rate exceeds this value. Default: 0.75.")
     parser.add_argument("--literature-target-confidence", type=float, default=None, help="Literature confirmation target confidence. Alias for the customer-grade target; default: 0.90.")
     parser.add_argument("--max-literature-escalation-queries-per-claim", type=int, default=None, help="Tighten the per-claim literature escalation query cap.")
     parser.add_argument("--max-literature-escalation-records-per-claim", type=int, default=None, help="Tighten the per-claim literature escalation record cap.")
@@ -7661,19 +7802,19 @@ def build_parser():
     parser.add_argument("--use-llm-judge", action="store_true", help="Enable optional local Ollama paper-vs-JSON judge.")
     parser.add_argument("--llm-rejudge-ranking-finalists", action="store_true", help="Use the optional LLM judge only on ranking-critical finalist evidence, contradictions, possible direct separators, and ambiguous domain cases.")
     parser.add_argument("--llm-judge-model", default=evidence_audit.LLM_JUDGE_MODEL, help=f"Local Ollama model for --use-llm-judge. Default: {evidence_audit.LLM_JUDGE_MODEL}.")
-    parser.add_argument("--llm-timeout", type=float, default=evidence_audit.LLM_JUDGE_TIMEOUT_SECONDS, help=f"Seconds before an optional LLM judge call times out. Default: {evidence_audit.LLM_JUDGE_TIMEOUT_SECONDS}.")
+    parser.add_argument("--llm-timeout", type=float, default=120.0, help="Initial judgment timeout after model warm-up. Default: 120 seconds; cold-model allowance is 180 and focused retry is 240.")
     parser.add_argument("--llm-judge-max-candidates", type=int, default=evidence_audit.LLM_JUDGE_MAX_CANDIDATES, help=f"Maximum evidence items per claim to send to the optional LLM judge. Default: {evidence_audit.LLM_JUDGE_MAX_CANDIDATES}.")
-    parser.add_argument("--llm-judge-max-candidates-safety", type=int, default=None, help="Maximum LLM candidates for safety claims. Default: 0.")
-    parser.add_argument("--llm-judge-max-candidates-pipeline", type=int, default=None, help="Maximum LLM candidates for raw pipeline claims. Default: 0.")
+    parser.add_argument("--llm-judge-max-candidates-safety", type=int, default=None, help="Maximum LLM candidates for safety claims. Default: inherit global (4).")
+    parser.add_argument("--llm-judge-max-candidates-pipeline", type=int, default=None, help="Maximum LLM candidates for raw pipeline claims. Default: inherit global (4).")
     parser.add_argument("--llm-judge-max-candidates-host", type=int, default=None, help="Maximum LLM candidates for host-evidence claims. Default: 2.")
     parser.add_argument("--llm-judge-max-candidates-therapy", type=int, default=None, help="Maximum LLM candidates for therapeutic-readiness claims. Default: 3.")
     parser.add_argument("--llm-judge-max-candidates-ranking", type=int, default=None, help="Maximum LLM candidates for ranking tie-break claims. Default: 2.")
-    parser.add_argument("--llm-judge-max-candidates-contradiction", type=int, default=None, help="Maximum LLM candidates for contradiction candidates. Default: 3.")
+    parser.add_argument("--llm-judge-max-candidates-contradiction", type=int, default=None, help="Maximum LLM candidates for contradiction candidates. Default: inherit global (4).")
     parser.add_argument("--enable-llm-borderline-triage", action="store_true", help="Enable budgeted LLM routing of borderline directness candidates; enabled automatically when a local LLM judge is requested.")
     parser.add_argument("--disable-llm-borderline-triage", action="store_true", help="Explicitly disable borderline LLM triage and preserve deterministic routing.")
     parser.add_argument("--max-llm-triage-calls-per-claim", type=int, default=1, help="Maximum borderline LLM triage calls per claim. Default: 1.")
     parser.add_argument("--max-llm-triage-calls-total", type=int, default=6, help="Maximum borderline LLM triage calls for the whole run. Default: 6.")
-    parser.add_argument("--max-llm-query-replans-per-claim", type=int, default=1, help="Maximum poor-recall LLM query replans per claim. Default: 1.")
+    parser.add_argument("--max-llm-query-replans-per-claim", type=int, default=3, help="Soft poor-recall LLM query-replan allocation per unresolved claim. Default: 3.")
     parser.add_argument("--max-llm-query-replans-total", type=int, default=12, help="Maximum poor-recall LLM query replans for the whole run. Default: 12, reserved for unresolved score-critical leaves before optional claims.")
     parser.add_argument("--refresh-llm-judge-cache", action="store_true", help="Refresh exact-match LLM judge cache entries.")
     parser.add_argument("--no-llm-judge-cache", action="store_true", help="Disable exact-match LLM judge cache.")
@@ -7692,6 +7833,38 @@ def build_parser():
     )
 
     return parser
+
+
+def resolved_research_resource_policy(args):
+    """Return the post-override resource contract used by every controller."""
+    return {
+        "global_hard_guards": {
+            "runtime_seconds": int(getattr(args, "max_total_improvement_seconds", 2700) or 2700),
+            "backend_requests": int(getattr(args, "max_backend_queries_total", 600) or 600),
+            "live_llm_calls": int(getattr(args, "max_live_llm_calls_total", 60) or 60),
+        },
+        "soft_allocations_per_unresolved_claim": {
+            "judgment_attempts": int(getattr(args, "max_llm_calls_per_claim", 4) or 0),
+            "query_replans": int(getattr(args, "max_llm_query_replans_per_claim", 3) or 0),
+            "logical_queries_per_iteration": int(getattr(args, "max_queries_per_claim", 2) or 0),
+            "records": int(getattr(args, "max_records_per_claim", 5) or 0),
+            "fulltexts": int(getattr(args, "max_fulltext_per_claim", getattr(args, "max_fulltexts_per_claim", 4)) or 0),
+        },
+        "llm_candidate_limits": {
+            "global": int(getattr(args, "llm_judge_max_candidates", 4) or 0),
+            "safety": getattr(args, "llm_judge_max_candidates_safety", None),
+            "pipeline": getattr(args, "llm_judge_max_candidates_pipeline", None),
+            "contradiction": getattr(args, "llm_judge_max_candidates_contradiction", None),
+            "unprovided_category_policy": "inherit_global",
+        },
+        "timeouts_seconds": {
+            "model_warmup": 180.0,
+            "initial_judgment": float(getattr(args, "llm_timeout", 120.0) or 120.0),
+            "focused_retry": 240.0,
+            "retry_count": 1,
+        },
+        "pairwise_limits_clamp_required_score_leaves": False,
+    }
 
 
 def apply_pipeline_mode(args):
@@ -7733,7 +7906,7 @@ def apply_pipeline_mode(args):
     # full-clean remains the authoritative execution mode and forces the
     # broader rebuild/refresh settings below.
     if getattr(args, "max_total_runtime_seconds", None) is not None:
-        args.max_total_improvement_seconds = int(getattr(args, "max_total_runtime_seconds") or 180)
+        args.max_total_improvement_seconds = int(getattr(args, "max_total_runtime_seconds") or 2700)
     # Explicit evidence-controller aliases intentionally *raise* the legacy
     # conservative caps.  They are not tightening aliases, unlike the older
     # max-literature-escalation flags below.
@@ -7898,20 +8071,15 @@ def apply_pipeline_mode(args):
     elif mode == "evidence-improve":
         args.fetch_first = False
         args.iterative = False
-        args.max_queries_per_claim = min(int(getattr(args, "max_queries_per_claim", 2) or 2), 2)
-        args.max_sources_per_claim = min(int(getattr(args, "max_sources_per_claim", 5) or 5), 5)
-        args.max_records_per_claim = args.max_sources_per_claim
-        args.max_llm_calls_per_claim = min(int(getattr(args, "max_llm_calls_per_claim", 1) or 1), 1)
-        args.max_llm_judgments_per_claim = args.max_llm_calls_per_claim
-        args.max_seconds_per_claim = min(int(getattr(args, "max_seconds_per_claim", 30) or 30), 30)
-        args.max_total_improvement_seconds = min(int(getattr(args, "max_total_improvement_seconds", 180) or 180), 180)
+        args.max_records_per_claim = int(getattr(args, "max_records_per_claim", None) or getattr(args, "max_sources_per_claim", 5) or 5)
+        args.max_llm_judgments_per_claim = int(getattr(args, "max_llm_judgments_per_claim", None) or getattr(args, "max_llm_calls_per_claim", 4) or 4)
     elif mode == "deep-research":
         args.max_results = max(int(getattr(args, "max_results", 8) or 8), 20)
         args.max_queries_per_claim = max(int(getattr(args, "max_queries_per_claim", 5) or 5), 10)
     if getattr(args, "enable_iterative_fetch", False):
         args.iterative = True
         if getattr(args, "max_fetch_iterations_per_claim", None) is not None:
-            args.max_targeted_iterations = min(
+            args.max_targeted_iterations = max(
                 int(getattr(args, "max_targeted_iterations", 2) or 2),
                 max(1, int(getattr(args, "max_fetch_iterations_per_claim") or 1)),
             )
@@ -7930,26 +8098,15 @@ def apply_pipeline_mode(args):
         args.fetch_ranking_critical_only = True
         args.skip_non_ranking_critical_claims = True
         args.fetch_first = False
-        args.max_queries_per_claim = min(
-            int(getattr(args, "max_queries_per_claim", 2) or 2),
-            int(getattr(args, "max_queries_per_pair", 2) or 2),
-        )
-        args.max_sources_per_claim = min(
-            int(getattr(args, "max_sources_per_claim", 5) or 5),
-            int(getattr(args, "max_records_per_pair", 5) or 5),
-        )
+        # Pairwise allocations belong only to ranking relations.  Required
+        # score-leaf research retains its independently resolved claim budget.
+        args.max_queries_per_claim = int(getattr(args, "max_queries_per_claim", 2) or 2)
+        args.max_sources_per_claim = int(getattr(args, "max_sources_per_claim", 5) or 5)
         args.max_records_per_claim = args.max_sources_per_claim
-        llm_claim_budget = getattr(args, "max_llm_calls_per_claim", 1)
-        llm_pair_budget = getattr(args, "max_llm_judgments_per_pair", 1)
-        args.max_llm_calls_per_claim = min(
-            int(1 if llm_claim_budget is None else llm_claim_budget),
-            int(1 if llm_pair_budget is None else llm_pair_budget),
-        )
+        llm_claim_budget = getattr(args, "max_llm_calls_per_claim", 4)
+        args.max_llm_calls_per_claim = int(4 if llm_claim_budget is None else llm_claim_budget)
         args.max_llm_judgments_per_claim = args.max_llm_calls_per_claim
-        args.max_seconds_per_claim = min(
-            int(getattr(args, "max_seconds_per_claim", 30) or 30),
-            int(getattr(args, "max_seconds_per_pair", 30) or 30),
-        )
+        args.max_seconds_per_claim = int(getattr(args, "max_seconds_per_claim", 2700) or 2700)
         args.deterministic_prefilter = True
         args.judge_finalists_only = True
 
@@ -7975,6 +8132,8 @@ def apply_pipeline_mode(args):
     args.max_llm_query_replans_per_claim = max(0, int(getattr(args, "max_llm_query_replans_per_claim", 1) or 0))
     args.max_llm_query_replans_total = max(0, int(getattr(args, "max_llm_query_replans_total", 12) or 0))
     args.execution_policy = build_execution_policy(args)
+    args.resolved_resource_policy = resolved_research_resource_policy(args)
+    print("Final effective research limits: " + json.dumps(args.resolved_resource_policy, sort_keys=True))
 
 
 def main(argv=None):
