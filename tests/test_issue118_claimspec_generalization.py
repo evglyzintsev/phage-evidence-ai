@@ -29,7 +29,10 @@ class Issue118ClaimSpecGeneralizationTests(unittest.TestCase):
             "semantic_domain", "claim_direction", "score_materiality", "reported_score_effect",
             "ranking_materiality", "required_evidence_source_types", "resolving_evidence_source_types",
             "synonyms", "deterministic_rules", "llm_judge_allowed", "parent_claim_id",
-            "schema_adapter_version",
+            "score_parent_family", "score_component_key", "material_to_score_parent",
+            "required_for_positive_validation", "optional_context", "diagnostic_only",
+            "claim_scope", "comparison_policy", "identity_scope_required",
+            "aggregate_parent_claim_ids", "schema_adapter_version",
         }
         self.assertEqual(set(contract["material_claim_specs"][0]), required)
 

@@ -3007,7 +3007,7 @@ def score_leaf_claim_type(leaf_claim_id):
         return "hard_safety"
     if "AMR_VIRULENCE" in leaf:
         return "amr_virulence"
-    if "LYSOGENY_MARKERS" in leaf:
+    if "LYSOGENY_MARKERS" in leaf or "LIFECYCLE_BEHAVIOUR" in leaf:
         return "temperate_lifestyle_risk"
     if "TRANSDUCTION_SAFETY" in leaf:
         return "transduction_safety"
@@ -3019,7 +3019,7 @@ def canonical_leaf_registry_key(leaf_claim_id, claim_type=None):
     leaf = str(leaf_claim_id or "").upper()
     if "AMR_VIRULENCE" in leaf or claim_type in {"amr_virulence", "amr_virulence_absence"}:
         return "amr_virulence"
-    if "LYSOGENY_MARKERS" in leaf or claim_type in {
+    if "LYSOGENY_MARKERS" in leaf or "LIFECYCLE_BEHAVIOUR" in leaf or claim_type in {
         "temperate_lifestyle_risk", "temperate_lifestyle_risk_absence", "lifestyle_safety",
     }:
         return "lysogeny_lifestyle"
@@ -3418,15 +3418,25 @@ def reported_score_claims_from_phage(phage):
             "reported_by": spec.get("schema_adapter_version"),
             "ranking_implication": implication,
             "score_basis": spec.get("claim_text"),
-            "requires_external_validation": True,
-            "external_validation_required": True,
+            "requires_external_validation": bool(spec.get("required_for_positive_validation")),
+            "external_validation_required": bool(spec.get("required_for_positive_validation")),
             "aggregation_role": "independent_material_claim",
-            "completion_blocking": domain == "unmapped_material",
+            # Completion relevance is derived from the schema-owned parent map;
+            # it is not a second, independently maintained materiality flag.
+            "completion_blocking": bool(
+                spec.get("material_to_score_parent")
+                and spec.get("required_for_positive_validation")
+                and not spec.get("optional_context")
+                and not spec.get("diagnostic_only")
+            ),
         })
 
     leaf_ids = [claim["leaf_claim_id"] for claim in claims]
-    parent = contract.get("parent_claim_spec") or {}
-    if parent:
+    for parent in contract.get("score_parent_claim_specs") or ([contract.get("parent_claim_spec")] if contract.get("parent_claim_spec") else []):
+        parent_leaf_ids = [
+            claim["leaf_claim_id"] for claim in claims
+            if claim.get("parent_claim_id") == parent.get("claim_id")
+        ]
         claims.append({
             **parent,
             "leaf_claim_id": None,
@@ -3436,9 +3446,9 @@ def reported_score_claims_from_phage(phage):
             "score_basis": parent.get("claim_text"),
             "requires_external_validation": True,
             "external_validation_required": True,
-            "required_leaf_claim_ids": sorted(leaf_ids),
+            "required_leaf_claim_ids": sorted(parent_leaf_ids),
             "aggregation_role": "compound_parent",
-            "completion_blocking": bool(contract.get("completion_blocked")),
+            "completion_blocking": bool(parent.get("positive_validation_blocked")),
         })
 
     for separator in ranking_separators(phage):
@@ -3455,7 +3465,10 @@ def reported_score_claims_from_phage(phage):
             "ranking_implication": separator.get("direction") or "context",
             "score_basis": separator.get("evidence_basis"),
             "external_validation_required": True,
-            "required_leaf_claim_ids": sorted(leaf_ids) if separator.get("separator_type") == "hard_safety" else [],
+            "required_leaf_claim_ids": (
+                sorted((contract.get("hard_safety_parent_claim_spec") or {}).get("required_leaf_claim_ids") or [])
+                if separator.get("separator_type") == "hard_safety" else []
+            ),
             "aggregation_role": "compound_parent" if separator.get("separator_type") == "hard_safety" else "independent_claim",
             "score_materiality": "material_parent" if separator.get("separator_type") == "hard_safety" else "ranking_context",
             "schema_adapter_version": contract.get("schema_adapter_version"),
@@ -14886,6 +14899,12 @@ def section_required_domain_text(section_kind):
 
 
 def claim_type_from_proof(row):
+    explicit_claim_type = row.get("claim_type")
+    if explicit_claim_type in EVIDENCE_DOMAIN_ALLOWLIST:
+        # Typed evidence produced by the ClaimSpec/query route owns its claim
+        # type.  Re-inferring from a newly separated leaf ID (for example
+        # LIFECYCLE_BEHAVIOUR) would collapse it into the legacy fallback.
+        return explicit_claim_type
     claim_id = normalize_source_text(row.get("claim_id"))
     if "host" in claim_id:
         return "host_evidence"
@@ -16972,46 +16991,81 @@ def authoritative_annotation_evidence_rows(candidate, leaf_claim_id, query_linea
             if not accession:
                 continue
             hits = list((annotation.get("annotation_term_hits") or {}).get(hit_field) or []) if hit_field else []
+            technical_comparison_diagnostic = False
+            technical_comparison_applicable = True
+            comparison_policy = {}
+            identity_requirement_satisfied = True
+            exact_input_proven = bool(
+                action.get("exact_delfi_input_identity_proven")
+                or query.get("exact_delfi_input_identity_proven")
+                or spec.get("exact_delfi_input_identity_proven")
+            )
             if semantic_domain in {"genome_quality", "annotation"}:
                 reported = spec.get("reported_value") or {}
                 reported_inputs = reported.get("reported_inputs") or {}
                 if semantic_domain == "genome_quality":
                     observed_value = annotation.get("genome_length")
                     reported_value = reported_inputs.get("genome_length")
+                    metric_key = "genome_length"
                     metric_name = "genome length"
                     complete_label = bool(annotation.get("complete_genome_declared"))
                     if observed_value is None or reported_value is None:
                         continue
-                    agrees = int(observed_value) == int(reported_value)
-                    comparison = (
-                        f"{metric_name} {observed_value} nt matches the DELFI-reported {reported_value} nt"
-                        if agrees else
-                        f"{metric_name} {observed_value} nt differs from the DELFI-reported {reported_value} nt"
-                    )
+                    unit = " nt"
                     extra = "; the authoritative record declares a complete genome" if complete_label else ""
                 else:
                     observed_value = annotation.get("cds_count")
                     reported_value = reported_inputs.get("cds_count")
+                    metric_key = "cds_count"
                     metric_name = "CDS count"
                     if observed_value is None or reported_value is None:
                         continue
-                    agrees = int(observed_value) == int(reported_value)
-                    comparison = (
-                        f"{metric_name} {observed_value} matches the DELFI-reported {reported_value}"
-                        if agrees else
-                        f"{metric_name} {observed_value} differs from the DELFI-reported {reported_value}"
-                    )
+                    unit = ""
                     extra = ""
-                verdict = "supports" if agrees else "weakens"
-                route = "supports_score_claim" if agrees else "weakens_score_claim"
+                comparison_policy = dict((spec.get("comparison_policy") or {}).get(metric_key) or {})
+                identity_requirement = comparison_policy.get("identity_scope_required")
+                identity_requirement_satisfied = bool(
+                    identity_requirement in {None, "canonical_reference_entity"}
+                    or (
+                        identity_requirement in {
+                            "exact_delfi_input", "exact_delfi_input_for_score_effect",
+                            "exact_delfi_input_or_proven_equivalent",
+                        }
+                        and exact_input_proven
+                    )
+                )
+                technical_comparison_applicable = bool(
+                    comparison_policy.get("score_effect_allowed") is True
+                    and identity_requirement_satisfied
+                    and comparison_policy.get("tolerance") is not None
+                )
+                tolerance = float(comparison_policy.get("tolerance") or 0.0)
+                agrees = abs(float(observed_value) - float(reported_value)) <= tolerance
+                comparison = (
+                    f"{metric_name} {observed_value}{unit} matches the DELFI-reported {reported_value}{unit}"
+                    if agrees else
+                    f"{metric_name} {observed_value}{unit} differs from the DELFI-reported {reported_value}{unit}"
+                )
+                if technical_comparison_applicable:
+                    verdict = "supports" if agrees else "weakens"
+                    route = "supports_score_claim" if agrees else "weakens_score_claim"
+                    relevance = "direct" if agrees else "weakens"
+                else:
+                    verdict = "does_not_address"
+                    route = "diagnostic_reference_comparison"
+                    relevance = "context_only"
+                    technical_comparison_diagnostic = True
                 finding = (
                     f"NCBI GenBank record {accession} reports {comparison}{extra}. "
-                    "This comparison audits the named canonical phage and does not prove byte identity with the DELFI input."
+                    + (
+                        "The schema comparison policy and identity requirement permit this metric to affect the score."
+                        if technical_comparison_applicable else
+                        "This is a diagnostic canonical-reference comparison; it does not validate or weaken the DELFI input-derived score."
+                    )
                 )
                 evidence_id = "annotation-record-" + hashlib.sha256(
                     f"{leaf_claim_id}|{accession}|{semantic_domain}|{observed_value}|{reported_value}".encode("utf-8")
                 ).hexdigest()[:20]
-                relevance = "direct" if agrees else "weakens"
             else:
                 if not hits:
                     continue
@@ -17042,12 +17096,17 @@ def authoritative_annotation_evidence_rows(candidate, leaf_claim_id, query_linea
                 "verdict": (
                     "contradicted" if verdict == "contradicts" else
                     "weakened" if verdict == "weakens" else
+                    "context_only" if verdict == "does_not_address" else
                     "directly_supported"
                 ),
-                "effect_direction": verdict,
+                "effect_direction": "neutral" if verdict == "does_not_address" else verdict,
                 "paper_json_route": route,
                 "deterministic_paper_json_route": route,
-                "deterministic_route_reason": "direct deterministic comparison with authoritative exact-reference annotation",
+                "deterministic_route_reason": (
+                    "diagnostic canonical-reference comparison without applicable schema/identity policy"
+                    if technical_comparison_diagnostic else
+                    "direct deterministic comparison permitted by the claim applicability contract"
+                ),
                 "identity_tier": "canonical_reference_entity",
                 "identity_match": "canonical_reference_entity",
                 "candidate_identity_tier": "exact_natural_candidate",
@@ -17056,18 +17115,73 @@ def authoritative_annotation_evidence_rows(candidate, leaf_claim_id, query_linea
                 "identity_basis": "canonical_reference_accession",
                 "evidence_scope": "canonical_reference_entity",
                 "canonical_reference_accession": accession,
-                "exact_delfi_input_identity_proven": False,
+                "exact_delfi_input_identity_proven": exact_input_proven,
                 "exact_delfi_input_hash": None,
                 "accession": accession,
-                "strict_evidence_validated": True,
-                "proof_strength": "strong",
+                "strict_evidence_validated": not technical_comparison_diagnostic,
+                "proof_strength": "diagnostic" if technical_comparison_diagnostic else "strong",
                 "source_quality_tier": "primary_exact_database_accession",
                 "snippet_source_type": "database_record",
+                "diagnostic_only": technical_comparison_diagnostic,
+                "technical_comparison_applicable": technical_comparison_applicable,
+                "technical_comparison_policy": comparison_policy,
+                "comparison_identity_requirement_satisfied": identity_requirement_satisfied,
             })
     return rows
 
 
-def score_evidence_claim_links(candidate, leaf_claim_id, evidence_rows, terminal_state):
+def evidence_applicability_for_claim_spec(claim_spec_row, row, source_type=None):
+    """Return whether an external record may affect this exact schema claim."""
+    spec = claim_spec_row or {}
+    if not spec:
+        return True, "legacy_claim_without_applicability_contract"
+    if spec.get("diagnostic_only") is True or spec.get("optional_context") is True:
+        return False, "claim_is_diagnostic_or_optional_context"
+    if row.get("diagnostic_only") is True or row.get("technical_comparison_applicable") is False:
+        return False, "diagnostic_reference_comparison"
+    source_type = source_type or source_type_for_evidence_row(
+        row, spec.get("semantic_domain")
+    )
+    claim_scope = spec.get("claim_scope")
+    if claim_scope == "technical_input_derived_score":
+        return (
+            bool(row.get("technical_comparison_applicable") is True),
+            "applicable_technical_metric_comparison"
+            if row.get("technical_comparison_applicable") is True else
+            "technical_score_requires_explicit_metric_identity_tolerance_policy",
+        )
+    if claim_scope == "genomic_marker_screen":
+        if source_type == "exact_natural_lifecycle_literature":
+            return False, "lifecycle_behaviour_does_not_validate_marker_screen"
+        return True, "marker_claim_compatible_external_evidence"
+    if claim_scope == "observed_lifecycle_behavior":
+        compatible = source_type in {
+            "exact_natural_lifecycle_literature",
+            "exact_phage_experimental_characterization",
+            "peer_reviewed_full_text",
+            "peer_reviewed_literature",
+            "external_assay",
+        }
+        return compatible, (
+            "observed_lifecycle_evidence" if compatible else
+            "annotation_marker_record_does_not_establish_observed_lifecycle"
+        )
+    if claim_scope == "observed_transduction_or_gene_transfer":
+        compatible = source_type in {
+            "exact_transduction_safety_literature",
+            "exact_phage_experimental_characterization",
+            "peer_reviewed_full_text",
+            "external_assay",
+            "independent_sequence_screen",
+        }
+        return compatible, (
+            "transduction_scope_compatible" if compatible else
+            "evidence_does_not_establish_transduction_scope"
+        )
+    return True, "claim_scope_compatible"
+
+
+def score_evidence_claim_links(candidate, leaf_claim_id, evidence_rows, terminal_state, claim_spec_row=None):
     """Create the only records that may count as consumed score evidence."""
     links = []
     for row in evidence_rows or []:
@@ -17112,6 +17226,11 @@ def score_evidence_claim_links(candidate, leaf_claim_id, evidence_rows, terminal
             # Unclassified/context evidence remains auditable, but cannot be
             # consumed as a canonical score-leaf validation link.
             continue
+        applicable, applicability_reason = evidence_applicability_for_claim_spec(
+            claim_spec_row, row, source_type
+        )
+        if not applicable:
+            continue
         link_key = {
             "evidence_id": evidence_id,
             "source_query_leaf_id": source_leaf,
@@ -17132,7 +17251,7 @@ def score_evidence_claim_links(candidate, leaf_claim_id, evidence_rows, terminal
             "target_leaf_claim_id": leaf_claim_id,
             "source_type": source_type,
             "compatibility_result": "compatible",
-            "compatibility_reason": subject_reason,
+            "compatibility_reason": f"{subject_reason}; {applicability_reason}",
             "exact_claim_domain_match": True,
             # "candidate_identity_exact" is exactness of the named phage
             # entity used by the scientific evidence, not a claim that the
@@ -17460,9 +17579,17 @@ def score_leaf_route(candidate, leaf_claim_id, evidence_rows, query_lineage, led
             "disallowed_support_source_types": [],
         }
     registry_key = source_contract["leaf_registry_key"]
+    applicable_evidence_rows = [
+        row for row in evidence_rows
+        if evidence_applicability_for_claim_spec(
+            claim_spec_row,
+            row,
+            source_type_for_evidence_row(row, registry_key),
+        )[0]
+    ]
     source_types_attempted = sorted(set(
         source_type
-        for row in evidence_rows
+        for row in applicable_evidence_rows
         for source_type in [source_type_for_evidence_row(row, registry_key)]
         if source_type in CANONICAL_LEAF_SOURCE_TYPES
     ) | set(
@@ -17481,7 +17608,7 @@ def score_leaf_route(candidate, leaf_claim_id, evidence_rows, query_lineage, led
             claim_relevance_from_proof(row) in {"direct", "partial", "contradicts", "weakens"}
             or row.get("verdict") in {"contradicted", "weakened"}
         )
-        for row in evidence_rows
+        for row in applicable_evidence_rows
     )
     next_required_source_type = next(
         (
@@ -17539,17 +17666,17 @@ def score_leaf_route(candidate, leaf_claim_id, evidence_rows, query_lineage, led
         canonical_provisional_verdict is not None or confidence is not None
     )
     contradicting = [
-        row for row in evidence_rows
+        row for row in applicable_evidence_rows
         if row.get("verdict") == "contradicted" or claim_relevance_from_proof(row) == "contradicts"
     ]
     weakened = [
-        row for row in evidence_rows
+        row for row in applicable_evidence_rows
         if row.get("verdict") == "weakened"
         or claim_relevance_from_proof(row) == "weakens"
         or row.get("manual_review_triggered") is True
     ]
     supporting = [
-        row for row in evidence_rows
+        row for row in applicable_evidence_rows
         if item_can_contribute_positive_support(row, customer_grade=False)
         and source_type_satisfies_contract(
             source_type_for_evidence_row(row, registry_key),
@@ -17696,7 +17823,8 @@ def score_leaf_route(candidate, leaf_claim_id, evidence_rows, query_lineage, led
         }
     supporting_items = customer_supporting or supporting
     evidence_links = score_evidence_claim_links(
-        candidate, leaf_claim_id, evidence_rows, terminal_state
+        candidate, leaf_claim_id, applicable_evidence_rows, terminal_state,
+        claim_spec_row=claim_spec_row,
     )
     evidence_link_ids = [link["evidence_link_id"] for link in evidence_links]
     evidence_ids = sorted({link["evidence_id"] for link in evidence_links})

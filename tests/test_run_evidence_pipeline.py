@@ -156,7 +156,8 @@ class RunEvidencePipelineTests(unittest.TestCase):
                     "score_file": str(score_file),
                     "requests": [
                         {"claim_id": f"{sample}_AMR_VIRULENCE", "status": "satisfied"},
-                        {"claim_id": f"{sample}_LYSOGENY_MARKERS", "status": "satisfied"},
+                        {"claim_id": f"{sample}_GENOMIC_LYSOGENY_MARKERS", "status": "satisfied"},
+                        {"claim_id": f"{sample}_LIFECYCLE_BEHAVIOUR", "status": "satisfied"},
                     ],
                 }),
                 encoding="utf-8",
@@ -534,10 +535,10 @@ class RunEvidencePipelineTests(unittest.TestCase):
 
         sample_plan = plan["samples"][0]
         self.assertEqual(plan["targeted_fetch_required_count"], 1)
-        self.assertEqual(sample_plan["request_type_counts"]["fetchable_literature_gap"], 3)
+        self.assertEqual(sample_plan["request_type_counts"]["fetchable_literature_gap"], 4)
         self.assertEqual(sample_plan["request_type_counts"]["pipeline_provenance_gap"], 1)
         self.assertEqual(sample_plan["request_type_counts"]["manual_review_gap"], 1)
-        self.assertEqual(sample_plan["high_priority_fetchable_request_count"], 3)
+        self.assertEqual(sample_plan["high_priority_fetchable_request_count"], 4)
         self.assertEqual(len(sample_plan["non_fetchable_requests"]), 2)
         fetchable = sample_plan["requests"][0]
         self.assertTrue(fetchable["ranking_critical"])
@@ -654,7 +655,10 @@ class RunEvidencePipelineTests(unittest.TestCase):
                     "claim_id": "T7_AMR_VIRULENCE",
                     "status": "satisfied",
                 }, {
-                    "claim_id": "T7_LYSOGENY_MARKERS",
+                    "claim_id": "T7_GENOMIC_LYSOGENY_MARKERS",
+                    "status": "satisfied",
+                }, {
+                    "claim_id": "T7_LIFECYCLE_BEHAVIOUR",
                     "status": "satisfied",
                 }],
             }
@@ -1828,20 +1832,20 @@ class RunEvidencePipelineTests(unittest.TestCase):
                         "suggested_queries": [{"query": "T7 AMR virulence genome"}],
                     },
                     {
-                        "claim_id": "T7_LYSOGENY_MARKERS",
-                        "leaf_claim_id": "T7_LYSOGENY_MARKERS",
+                        "claim_id": "T7_GENOMIC_LYSOGENY_MARKERS",
+                        "leaf_claim_id": "T7_GENOMIC_LYSOGENY_MARKERS",
                         "claim_type": "lysogeny_lifestyle",
                         "priority": "high",
                         "status": "open",
                         "suggested_queries": [{"query": "T7 lysogeny genome"}],
                     },
                     {
-                        "claim_id": "T7_TRANSDUCTION_SAFETY",
-                        "leaf_claim_id": "T7_TRANSDUCTION_SAFETY",
-                        "claim_type": "transduction_safety",
+                        "claim_id": "T7_LIFECYCLE_BEHAVIOUR",
+                        "leaf_claim_id": "T7_LIFECYCLE_BEHAVIOUR",
+                        "claim_type": "lysogeny_lifestyle",
                         "priority": "high",
                         "status": "open",
-                        "suggested_queries": [{"query": "T7 transduction genome"}],
+                        "suggested_queries": [{"query": "T7 natural lifecycle"}],
                     },
                 ],
             }), encoding="utf-8")
@@ -1857,8 +1861,8 @@ class RunEvidencePipelineTests(unittest.TestCase):
         }
         self.assertEqual(database_leaf_ids, {
             "T7_AMR_VIRULENCE",
-            "T7_LYSOGENY_MARKERS",
-            "T7_TRANSDUCTION_SAFETY",
+            "T7_GENOMIC_LYSOGENY_MARKERS",
+            "T7_LIFECYCLE_BEHAVIOUR",
         })
         literature_leaf_ids = {
             request["leaf_claim_id"]

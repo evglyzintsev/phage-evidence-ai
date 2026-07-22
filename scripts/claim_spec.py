@@ -13,7 +13,35 @@ import re
 from typing import Any
 
 
-CLAIM_SPEC_SCHEMA_VERSION = "2026-07-21.claim-spec-v1"
+CLAIM_SPEC_SCHEMA_VERSION = "2026-07-22.claim-spec-score-parent-v2"
+
+SCORE_FAMILY_FIELDS = {
+    "genomic_safety": "genomic_safety_score",
+    "genome_quality": "genome_quality_score",
+    "annotation_confidence": "annotation_confidence_score",
+    "phage_quality": "phage_quality_score",
+}
+SCORE_FAMILY_SUFFIXES = {
+    "genomic_safety": "GENOMIC_SAFETY_SCORE",
+    "genome_quality": "GENOME_QUALITY_SCORE",
+    "annotation_confidence": "ANNOTATION_CONFIDENCE_SCORE",
+    "phage_quality": "PHAGE_QUALITY_SCORE",
+}
+SCORE_FAMILY_ALIASES = {
+    "genomic_safety": "genomic_safety",
+    "genomic_safety_score": "genomic_safety",
+    "hard_safety": "genomic_safety",
+    "genome_quality": "genome_quality",
+    "genome_quality_score": "genome_quality",
+    "annotation": "annotation_confidence",
+    "annotation_confidence": "annotation_confidence",
+    "annotation_confidence_score": "annotation_confidence",
+    "overall": "phage_quality",
+    "overall_quality": "phage_quality",
+    "phage_quality": "phage_quality",
+    "phage_quality_score": "phage_quality",
+    "reported_score": "phage_quality",
+}
 
 
 def _slug(value: Any) -> str:
@@ -55,6 +83,16 @@ class ClaimSpec:
     deterministic_rules: list[str]
     llm_judge_allowed: bool
     parent_claim_id: str | None
+    score_parent_family: str | None
+    score_component_key: str
+    material_to_score_parent: bool
+    required_for_positive_validation: bool
+    optional_context: bool
+    diagnostic_only: bool
+    claim_scope: str
+    comparison_policy: dict[str, Any]
+    identity_scope_required: str
+    aggregate_parent_claim_ids: list[str]
     schema_adapter_version: str
 
     def to_dict(self) -> dict:
@@ -123,7 +161,81 @@ class DelfiReportedFieldsV1Adapter:
     known_nonmaterial_raw_fields = {
         "cds_count", "hypothetical_pct", "genome_length", "gc_percent", "n_contigs",
         "completeness", "contamination", "checkv_quality", "anti_crispr", "defense",
+        "transduction", "horizontal_gene_transfer",
     }
+    # These are schema declarations, not inferences from whichever fields happen
+    # to be present in a payload. Transduction is intentionally opt-in through
+    # material_fields/field_metadata for this adapter version.
+    material_raw_fields = {
+        "amr", "virulence", "toxin", "integrase", "lysogeny", "recombinase", "transposase",
+    }
+    marker_lifestyle_fields = ("integrase", "recombinase", "transposase")
+    lifecycle_behavior_fields = ("lysogeny",)
+    hard_safety_domains = {"amr_virulence", "lysogeny_lifestyle", "transduction_safety"}
+
+    @staticmethod
+    def score_parent_id(candidate: str, family: str) -> str:
+        return f"{candidate}_{SCORE_FAMILY_SUFFIXES[family]}"
+
+    @staticmethod
+    def hard_safety_parent_id(candidate: str) -> str:
+        return f"{candidate}_HARD_SAFETY"
+
+    @staticmethod
+    def normalize_score_family(value: Any) -> str | None:
+        return SCORE_FAMILY_ALIASES.get(str(value or "").strip().lower())
+
+    def declared_field_roles(self, payload: dict) -> tuple[set[str], set[str], dict]:
+        field_metadata = payload.get("field_metadata") or {}
+        field_metadata = field_metadata if isinstance(field_metadata, dict) else {}
+        declared_material = {
+            str(value).rsplit("/", 1)[-1]
+            for value in _as_list(payload.get("material_fields"))
+        }
+        declared_material.update(
+            str(name).rsplit("/", 1)[-1]
+            for name, metadata in field_metadata.items()
+            if isinstance(metadata, dict) and metadata.get("score_materiality") in {True, "material"}
+        )
+        declared_nonmaterial = {
+            str(value).rsplit("/", 1)[-1]
+            for value in _as_list(payload.get("nonmaterial_fields"))
+        }
+        declared_nonmaterial.update(
+            str(name).rsplit("/", 1)[-1]
+            for name, metadata in field_metadata.items()
+            if isinstance(metadata, dict) and metadata.get("score_materiality") in {False, "nonmaterial"}
+        )
+        return declared_material, declared_nonmaterial, field_metadata
+
+    def technical_comparison_policy(self, payload: dict, metric: str, score_family: str) -> dict:
+        """Return an explicit score-effect policy or a diagnostic-only default."""
+        _material, _nonmaterial, field_metadata = self.declared_field_roles(payload)
+        metadata = field_metadata.get(metric) or field_metadata.get(f"/raw_fields/{metric}") or {}
+        metadata = metadata if isinstance(metadata, dict) else {}
+        declared_family = self.normalize_score_family(
+            metadata.get("score_parent") or metadata.get("score_parent_family") or metadata.get("affects_score")
+        )
+        raw_policy = metadata.get("comparison_policy")
+        identity_scope = metadata.get("identity_scope_required")
+        tolerance_supplied = "comparison_tolerance" in metadata or "tolerance" in metadata
+        tolerance = metadata.get("comparison_tolerance", metadata.get("tolerance"))
+        enabled = bool(
+            metadata.get("score_materiality") in {True, "material"}
+            and declared_family == score_family
+            and raw_policy
+            and identity_scope
+            and tolerance_supplied
+        )
+        return {
+            "metric": metric,
+            "mode": raw_policy if enabled else "diagnostic_reference_only",
+            "score_effect_allowed": enabled,
+            "score_parent_family": score_family,
+            "identity_scope_required": identity_scope if enabled else "exact_delfi_input_for_score_effect",
+            "tolerance": tolerance if enabled else None,
+            "policy_source": "field_metadata" if enabled else "adapter_diagnostic_default",
+        }
 
     def normalized_raw_fields(self, payload: dict) -> tuple[dict, dict]:
         raw = payload.get("raw_fields") or payload.get("raw_marker_fields") or {}
@@ -146,8 +258,15 @@ class DelfiReportedFieldsV1Adapter:
         domain: str,
         direction: str,
         score_effect: str,
-        parent_claim_id: str,
+        score_parent_family: str,
         *,
+        component_key: str | None = None,
+        claim_scope: str = "external_scientific_consistency",
+        comparison_policy: dict[str, Any] | None = None,
+        identity_scope_required: str = "canonical_reference_entity",
+        hard_safety_relevant: bool = False,
+        required_for_positive_validation: bool = True,
+        diagnostic_only: bool = False,
         ranking_materiality: bool = True,
         llm_judge_allowed: bool = True,
         extra_synonyms: list[str] | None = None,
@@ -170,14 +289,126 @@ class DelfiReportedFieldsV1Adapter:
             synonyms=list(dict.fromkeys([*policy["synonyms"], *(extra_synonyms or [])])),
             deterministic_rules=list(dict.fromkeys([*policy["rules"], *(extra_rules or [])])),
             llm_judge_allowed=llm_judge_allowed,
-            parent_claim_id=parent_claim_id,
+            parent_claim_id=self.score_parent_id(candidate, score_parent_family),
+            score_parent_family=score_parent_family,
+            score_component_key=component_key or _slug(suffix).lower(),
+            material_to_score_parent=True,
+            required_for_positive_validation=required_for_positive_validation,
+            optional_context=False,
+            diagnostic_only=diagnostic_only,
+            claim_scope=claim_scope,
+            comparison_policy=dict(comparison_policy or {}),
+            identity_scope_required=identity_scope_required,
+            aggregate_parent_claim_ids=(
+                [self.hard_safety_parent_id(candidate)] if hard_safety_relevant else []
+            ),
             schema_adapter_version=self.version,
         )
 
+    def _unmapped_spec(
+        self,
+        candidate: str,
+        field: str,
+        value: Any,
+        *,
+        parent_family: str | None = None,
+        reason: str = "schema_adapter_has_no_score_parent_mapping",
+    ) -> ClaimSpec:
+        policy = DOMAIN_EVIDENCE_POLICY["unmapped_material"]
+        return ClaimSpec(
+            claim_id=f"{candidate}_UNMAPPED_MATERIAL_{_slug(field)}",
+            candidate_id=candidate,
+            source_json_path=field if str(field).startswith("/") else f"/raw_fields/{field}",
+            reported_value=value,
+            claim_text=f"Unmapped material DELFI field {field}={value!r} for {candidate}.",
+            semantic_domain="unmapped_material",
+            claim_direction="unmapped",
+            score_materiality="material",
+            reported_score_effect="unknown_material_effect",
+            ranking_materiality=True,
+            required_evidence_source_types=list(policy["required"]),
+            resolving_evidence_source_types=list(policy["resolving"]),
+            synonyms=[str(field).replace("_", " ")],
+            deterministic_rules=list(dict.fromkeys([*policy["rules"], reason])),
+            llm_judge_allowed=False,
+            parent_claim_id=(self.score_parent_id(candidate, parent_family) if parent_family else None),
+            score_parent_family=parent_family,
+            score_component_key=str(field).rsplit("/", 1)[-1],
+            material_to_score_parent=True,
+            required_for_positive_validation=True,
+            optional_context=False,
+            diagnostic_only=False,
+            claim_scope="unmapped_material_component",
+            comparison_policy={},
+            identity_scope_required="schema_mapping_required",
+            aggregate_parent_claim_ids=[],
+            schema_adapter_version=self.version,
+        )
+
+    def _score_parent_spec(
+        self,
+        candidate: str,
+        family: str,
+        payload: dict,
+        required_leaf_ids: list[str],
+        expected_components: list[str],
+        extracted_components: list[str],
+        unmapped_components: list[str],
+        child_score_parent_ids: list[str] | None = None,
+    ) -> dict:
+        source_field = SCORE_FAMILY_FIELDS[family]
+        parent = ClaimSpec(
+            claim_id=self.score_parent_id(candidate, family),
+            candidate_id=candidate,
+            source_json_path=f"/{source_field}",
+            reported_value=_score_value(payload.get(source_field)),
+            claim_text=f"The reported {family.replace('_', ' ')} score for {candidate} is consistent with its declared material components.",
+            semantic_domain=f"{family}_score_parent",
+            claim_direction="aggregate",
+            score_materiality="material_parent",
+            reported_score_effect="aggregate_of_declared_material_children",
+            ranking_materiality=True,
+            required_evidence_source_types=[],
+            resolving_evidence_source_types=[],
+            synonyms=[family.replace("_", " ") + " score"],
+            deterministic_rules=["aggregate_only_from_declared_material_children"],
+            llm_judge_allowed=False,
+            parent_claim_id=None,
+            score_parent_family=family,
+            score_component_key=family,
+            material_to_score_parent=False,
+            required_for_positive_validation=False,
+            optional_context=False,
+            diagnostic_only=False,
+            claim_scope="score_parent_aggregate",
+            comparison_policy={},
+            identity_scope_required="derived_from_child_claims",
+            aggregate_parent_claim_ids=[],
+            schema_adapter_version=self.version,
+        ).to_dict()
+        expected = list(dict.fromkeys(expected_components))
+        extracted = list(dict.fromkeys(extracted_components))
+        unmapped = list(dict.fromkeys(unmapped_components))
+        missing = sorted(set(expected) - set(extracted) - set(unmapped))
+        parent.update({
+            "score_family": family,
+            "required_leaf_claim_ids": sorted(required_leaf_ids),
+            "child_score_parent_ids": sorted(set(child_score_parent_ids or [])),
+            "expected_material_components": expected,
+            "extracted_material_components": extracted,
+            "explicitly_unmapped_material_components": unmapped,
+            "missing_material_components": missing,
+            "claim_set_complete": not missing and not unmapped,
+            "positive_validation_blocked": bool(missing or unmapped),
+        })
+        return parent
+
     def extract(self, payload: dict) -> dict:
         candidate = str(payload.get("sample") or payload.get("phage_id") or "unknown_candidate")
-        parent_id = f"{candidate}_REPORTED_SCORE"
         raw, raw_paths = self.normalized_raw_fields(payload)
+        declared_material, declared_nonmaterial, field_metadata = self.declared_field_roles(payload)
+        declared_material = {self.raw_field_aliases.get(name, name) for name in declared_material}
+        declared_nonmaterial = {self.raw_field_aliases.get(name, name) for name in declared_nonmaterial}
         leaves: list[ClaimSpec] = []
 
         amr_values = {name: raw[name] for name in ("amr", "virulence", "toxin") if name in raw}
@@ -191,31 +422,57 @@ class DelfiReportedFieldsV1Adapter:
                     f"{candidate} has no reported antimicrobial-resistance, virulence, or toxin markers."
                 ),
                 "amr_virulence", "presence" if present else "absence",
-                "lowers_reported_score" if present else "supports_reported_score", parent_id,
+                "lowers_reported_score" if present else "supports_reported_score", "genomic_safety",
+                component_key="amr_virulence",
+                claim_scope="genomic_marker_screen",
+                identity_scope_required="canonical_reference_for_presence_exact_input_or_independent_screen_for_absence",
+                hard_safety_relevant=True,
             ))
 
-        lifestyle_values = {
-            name: raw[name]
-            for name in ("integrase", "lysogeny", "recombinase", "transposase")
-            if name in raw
+        marker_values = {
+            name: raw[name] for name in self.marker_lifestyle_fields if name in raw
         }
-        if lifestyle_values:
-            present = any(value is True for value in lifestyle_values.values())
+        if marker_values:
+            present = any(value is True for value in marker_values.values())
             leaves.append(self._make_spec(
-                candidate, "LYSOGENY_MARKERS", [raw_paths[name] for name in lifestyle_values], lifestyle_values,
+                candidate, "GENOMIC_LYSOGENY_MARKERS", [raw_paths[name] for name in marker_values], marker_values,
                 (
-                    f"{candidate} has reported temperate-lifestyle or mobile-element markers."
+                    f"{candidate} has reported genomic lysogeny or mobile-element markers."
                     if present else
-                    f"{candidate} has no reported temperate-lifestyle or mobile-element markers."
+                    f"{candidate} has no reported genomic lysogeny or mobile-element markers."
                 ),
                 "lysogeny_lifestyle", "presence" if present else "absence",
-                "lowers_reported_score" if present else "supports_reported_score", parent_id,
+                "lowers_reported_score" if present else "supports_reported_score", "genomic_safety",
+                component_key="genomic_lysogeny_markers",
+                claim_scope="genomic_marker_screen",
+                identity_scope_required="canonical_reference_for_presence_exact_input_or_independent_screen_for_absence",
+                hard_safety_relevant=True,
+            ))
+
+        lifecycle_values = {
+            name: raw[name] for name in self.lifecycle_behavior_fields if name in raw
+        }
+        if lifecycle_values:
+            present = any(value is True for value in lifecycle_values.values())
+            leaves.append(self._make_spec(
+                candidate, "LIFECYCLE_BEHAVIOUR", [raw_paths[name] for name in lifecycle_values], lifecycle_values,
+                (
+                    f"{candidate} has a reported temperate or lysogenic lifecycle interpretation."
+                    if present else
+                    f"{candidate} has a reported lytic/non-lysogenic lifecycle interpretation."
+                ),
+                "lysogeny_lifestyle", "presence" if present else "absence",
+                "lowers_reported_score" if present else "supports_reported_score", "genomic_safety",
+                component_key="lifecycle_behaviour",
+                claim_scope="observed_lifecycle_behavior",
+                identity_scope_required="canonical_reference_entity",
+                hard_safety_relevant=True,
             ))
 
         transduction_values = {
             name: raw[name]
             for name in ("transduction", "horizontal_gene_transfer")
-            if name in raw
+            if name in raw and name in declared_material
         }
         if transduction_values:
             present = any(value is True for value in transduction_values.values())
@@ -227,7 +484,11 @@ class DelfiReportedFieldsV1Adapter:
                     f"{candidate} has no reported transduction or horizontal-gene-transfer risk."
                 ),
                 "transduction_safety", "presence" if present else "absence",
-                "lowers_reported_score" if present else "supports_reported_score", parent_id,
+                "lowers_reported_score" if present else "supports_reported_score", "genomic_safety",
+                component_key="transduction_safety",
+                claim_scope="observed_transduction_or_gene_transfer",
+                identity_scope_required="canonical_reference_entity",
+                hard_safety_relevant=True,
             ))
 
         if "genome_quality_score" in payload:
@@ -240,7 +501,13 @@ class DelfiReportedFieldsV1Adapter:
                 candidate, "GENOME_QUALITY", "/genome_quality_score",
                 {"score": _score_value(payload.get("genome_quality_score")), "reported_inputs": supporting},
                 f"{candidate} has the reported genome-quality score {_score_value(payload.get('genome_quality_score'))!r}.",
-                "genome_quality", "measured_component", "contributes_to_reported_score", parent_id,
+                "genome_quality", "measured_component", "defines_score_parent", "genome_quality",
+                component_key="genome_quality_score",
+                claim_scope="technical_input_derived_score",
+                comparison_policy={
+                    "genome_length": self.technical_comparison_policy(payload, "genome_length", "genome_quality"),
+                },
+                identity_scope_required="exact_delfi_input_for_score_effect",
             ))
 
         if "annotation_confidence_score" in payload:
@@ -253,7 +520,14 @@ class DelfiReportedFieldsV1Adapter:
                 candidate, "ANNOTATION_CONFIDENCE", "/annotation_confidence_score",
                 {"score": _score_value(payload.get("annotation_confidence_score")), "reported_inputs": supporting},
                 f"{candidate} has the reported annotation-confidence score {_score_value(payload.get('annotation_confidence_score'))!r}.",
-                "annotation", "measured_component", "contributes_to_reported_score", parent_id,
+                "annotation", "measured_component", "defines_score_parent", "annotation_confidence",
+                component_key="annotation_confidence_score",
+                claim_scope="technical_input_derived_score",
+                comparison_policy={
+                    "cds_count": self.technical_comparison_policy(payload, "cds_count", "annotation_confidence"),
+                    "annotation_version": self.technical_comparison_policy(payload, "annotation_version", "annotation_confidence"),
+                },
+                identity_scope_required="exact_delfi_input_for_score_effect",
             ))
 
         explicit_components = payload.get("score_components") or {}
@@ -265,7 +539,10 @@ class DelfiReportedFieldsV1Adapter:
                 leaves.append(self._make_spec(
                     candidate, f"SCORE_COMPONENT_{name}", f"/score_components/{name}", value,
                     f"{candidate} has reported material score component {name}={value!r}.",
-                    "score_component", "measured_component", "contributes_to_reported_score", parent_id,
+                    "score_component", "measured_component", "contributes_to_reported_score", "phage_quality",
+                    component_key=str(name),
+                    claim_scope="schema_declared_score_component",
+                    identity_scope_required="claim_specific_external_evidence",
                     extra_synonyms=[str(name).replace("_", " ")],
                 ))
 
@@ -297,121 +574,226 @@ class DelfiReportedFieldsV1Adapter:
             leaves.append(self._make_spec(
                 candidate, f"SCORE_REASON_{digest}", path, value,
                 f"DELFI reports this material score reason for {candidate}: {text}",
-                domain, "penalty_or_explanation", "reported_score_reason", parent_id,
+                domain, "penalty_or_explanation", "reported_score_reason",
+                "genomic_safety" if domain in self.hard_safety_domains else "phage_quality",
+                component_key=f"score_reason_{digest}",
+                claim_scope=(
+                    "observed_lifecycle_behavior" if domain == "lysogeny_lifestyle" else
+                    "observed_transduction_or_gene_transfer" if domain == "transduction_safety" else
+                    "external_scientific_consistency"
+                ),
+                hard_safety_relevant=domain in self.hard_safety_domains,
                 extra_synonyms=[text],
             ))
 
-        declared_material = set(_as_list(payload.get("material_fields")))
-        field_metadata = payload.get("field_metadata") or {}
-        if isinstance(field_metadata, dict):
-            declared_material.update(
-                name for name, metadata in field_metadata.items()
-                if isinstance(metadata, dict) and metadata.get("score_materiality") in {True, "material"}
-            )
-        declared_nonmaterial = set(_as_list(payload.get("nonmaterial_fields")))
-        if isinstance(field_metadata, dict):
-            declared_nonmaterial.update(
-                name for name, metadata in field_metadata.items()
-                if isinstance(metadata, dict) and metadata.get("score_materiality") in {False, "nonmaterial"}
-            )
-        known_raw_names = set(self.raw_field_aliases)
         raw_payload = payload.get("raw_fields") or payload.get("raw_marker_fields") or {}
+        raw_payload = raw_payload if isinstance(raw_payload, dict) else {}
         unmapped = []
+        consumed_component_keys = {
+            spec.score_component_key for spec in leaves
+        }
+        technical_policy_metrics = {
+            metric
+            for spec in leaves
+            for metric, policy in (spec.comparison_policy or {}).items()
+            if isinstance(policy, dict) and policy.get("score_effect_allowed")
+        }
         for field in sorted(declared_material):
             short_name = str(field).rsplit("/", 1)[-1]
-            if short_name in known_raw_names or short_name in explicit_components:
+            canonical_name = self.raw_field_aliases.get(short_name, short_name)
+            if (
+                canonical_name in consumed_component_keys
+                or canonical_name in technical_policy_metrics
+                or canonical_name in explicit_components
+                or canonical_name in self.material_raw_fields
+                or canonical_name in {"transduction", "horizontal_gene_transfer"}
+            ):
                 continue
-            value = raw_payload.get(short_name) if isinstance(raw_payload, dict) else None
-            policy = DOMAIN_EVIDENCE_POLICY["unmapped_material"]
-            spec = ClaimSpec(
-                claim_id=f"{candidate}_UNMAPPED_MATERIAL_{_slug(short_name)}",
-                candidate_id=candidate,
-                source_json_path=field if str(field).startswith("/") else f"/raw_fields/{field}",
-                reported_value=value,
-                claim_text=f"Unmapped material DELFI field {field}={value!r} for {candidate}.",
-                semantic_domain="unmapped_material",
-                claim_direction="unmapped",
-                score_materiality="material",
-                reported_score_effect="unknown_material_effect",
-                ranking_materiality=True,
-                required_evidence_source_types=list(policy["required"]),
-                resolving_evidence_source_types=list(policy["resolving"]),
-                synonyms=[str(field).replace("_", " ")],
-                deterministic_rules=list(policy["rules"]),
-                llm_judge_allowed=False,
-                parent_claim_id=parent_id,
-                schema_adapter_version=self.version,
+            metadata = field_metadata.get(short_name) or field_metadata.get(field) or {}
+            metadata = metadata if isinstance(metadata, dict) else {}
+            parent_family = self.normalize_score_family(
+                metadata.get("score_parent") or metadata.get("score_parent_family") or metadata.get("affects_score")
             )
-            leaves.append(spec)
-            unmapped.append(spec)
-
-        if not leaves and (
-            "genomic_safety_score" in payload or "phage_quality_score" in payload
-        ):
-            policy = DOMAIN_EVIDENCE_POLICY["unmapped_material"]
-            spec = ClaimSpec(
-                claim_id=f"{candidate}_UNMAPPED_MATERIAL_SCORE_BASIS",
-                candidate_id=candidate,
-                source_json_path="/genomic_safety_score" if "genomic_safety_score" in payload else "/phage_quality_score",
-                reported_value=_score_value(payload.get("genomic_safety_score", payload.get("phage_quality_score"))),
-                claim_text=f"The material basis of the reported DELFI score for {candidate} is not mapped.",
-                semantic_domain="unmapped_material",
-                claim_direction="unmapped",
-                score_materiality="material",
-                reported_score_effect="unknown_material_effect",
-                ranking_materiality=True,
-                required_evidence_source_types=list(policy["required"]),
-                resolving_evidence_source_types=list(policy["resolving"]),
-                synonyms=["reported score basis"],
-                deterministic_rules=list(policy["rules"]),
-                llm_judge_allowed=False,
-                parent_claim_id=parent_id,
-                schema_adapter_version=self.version,
-            )
-            leaves.append(spec)
-            unmapped.append(spec)
+            value = raw_payload.get(short_name, payload.get(short_name))
+            if parent_family:
+                leaves.append(self._make_spec(
+                    candidate,
+                    f"SCORE_COMPONENT_{short_name}",
+                    field if str(field).startswith("/") else f"/raw_fields/{field}",
+                    value,
+                    f"{candidate} has schema-declared material component {short_name}={value!r}.",
+                    "score_component",
+                    "measured_component",
+                    "contributes_to_reported_score",
+                    parent_family,
+                    component_key=short_name,
+                    claim_scope="schema_declared_score_component",
+                    identity_scope_required=str(
+                        metadata.get("identity_scope_required") or "claim_specific_external_evidence"
+                    ),
+                    comparison_policy=(
+                        metadata.get("comparison_policy")
+                        if isinstance(metadata.get("comparison_policy"), dict)
+                        else {"mode": metadata.get("comparison_policy")}
+                        if metadata.get("comparison_policy") else {}
+                    ),
+                    extra_synonyms=[short_name.replace("_", " ")],
+                ))
+            else:
+                spec = self._unmapped_spec(candidate, field, value)
+                leaves.append(spec)
+                unmapped.append(spec)
 
         # Stable de-duplication matters when a score reason restates a
         # structured component. Claim identity, not list position, owns it.
         unique = {spec.claim_id: spec for spec in leaves}
         leaves = list(unique.values())
-        parent_value = _score_value(payload.get("genomic_safety_score"))
-        if parent_value is None:
-            parent_value = _score_value(payload.get("phage_quality_score"))
-        parent = ClaimSpec(
-            claim_id=parent_id,
-            candidate_id=candidate,
-            source_json_path="/genomic_safety_score" if "genomic_safety_score" in payload else "/phage_quality_score",
-            reported_value=parent_value,
-            claim_text=f"The reported DELFI score for {candidate} is consistent with its material component claims.",
-            semantic_domain="reported_score_consistency",
-            claim_direction="aggregate",
-            score_materiality="material_parent",
-            reported_score_effect="aggregate_of_material_children",
-            ranking_materiality=True,
-            required_evidence_source_types=[],
-            resolving_evidence_source_types=[],
-            synonyms=["reported DELFI score", "score consistency"],
-            deterministic_rules=["aggregate_only_from_material_child_verdicts"],
-            llm_judge_allowed=False,
-            parent_claim_id=None,
-            schema_adapter_version=self.version,
+        unmapped = [spec for spec in leaves if spec.semantic_domain == "unmapped_material"]
+
+        families = {
+            spec.score_parent_family for spec in leaves if spec.score_parent_family
+        } | {
+            family for family, source_field in SCORE_FAMILY_FIELDS.items() if source_field in payload
+        }
+        if explicit_components:
+            families.add("phage_quality")
+        score_parent_specs = []
+        for family in SCORE_FAMILY_FIELDS:
+            if family not in families:
+                continue
+            family_leaves = [spec for spec in leaves if spec.score_parent_family == family]
+            child_parent_ids = []
+            expected_parent_components = []
+            if family == "phage_quality":
+                child_families = [
+                    child_family for child_family in (
+                        "genomic_safety", "genome_quality", "annotation_confidence"
+                    )
+                    if SCORE_FAMILY_FIELDS[child_family] in payload
+                ]
+                child_parent_ids = [self.score_parent_id(candidate, child) for child in child_families]
+                expected_parent_components = [f"score_parent:{child}" for child in child_families]
+            extracted_components = [spec.score_component_key for spec in family_leaves]
+            expected_components = [*expected_parent_components, *extracted_components]
+            unmapped_components = [
+                spec.score_component_key for spec in family_leaves
+                if spec.semantic_domain == "unmapped_material"
+            ]
+            score_parent_specs.append(self._score_parent_spec(
+                candidate,
+                family,
+                payload,
+                [spec.claim_id for spec in family_leaves],
+                expected_components,
+                expected_components,
+                unmapped_components,
+                child_score_parent_ids=child_parent_ids,
+            ))
+
+        # A reported parent with neither schema-declared child parents nor
+        # material leaves has an unknown material basis and cannot silently
+        # become positively validated.
+        for parent in score_parent_specs:
+            if parent["expected_material_components"]:
+                continue
+            family = parent["score_family"]
+            if SCORE_FAMILY_FIELDS[family] not in payload:
+                continue
+            missing_key = f"{family}_score_basis"
+            spec = self._unmapped_spec(
+                candidate,
+                missing_key,
+                parent.get("reported_value"),
+                parent_family=family,
+                reason="reported_score_parent_has_no_declared_material_basis",
+            )
+            leaves.append(spec)
+            unmapped.append(spec)
+            parent["required_leaf_claim_ids"] = [spec.claim_id]
+            parent["expected_material_components"] = [missing_key]
+            parent["extracted_material_components"] = []
+            parent["explicitly_unmapped_material_components"] = [missing_key]
+            parent["claim_set_complete"] = False
+            parent["positive_validation_blocked"] = True
+
+        hard_safety_child_ids = sorted({
+            spec.claim_id for spec in leaves
+            if self.hard_safety_parent_id(candidate) in spec.aggregate_parent_claim_ids
+        })
+        hard_safety_parent = {
+            "claim_id": self.hard_safety_parent_id(candidate),
+            "candidate_id": candidate,
+            "semantic_domain": "hard_safety_parent",
+            "aggregation_role": "hard_safety_parent",
+            "required_leaf_claim_ids": hard_safety_child_ids,
+            "child_score_parent_ids": [self.score_parent_id(candidate, "genomic_safety")]
+            if "genomic_safety" in families else [],
+            "schema_adapter_version": self.version,
+        }
+
+        primary_parent = next(
+            (
+                parent for family in ("phage_quality", "genomic_safety", "genome_quality", "annotation_confidence")
+                for parent in score_parent_specs if parent.get("score_family") == family
+            ),
+            {},
         )
+        known_raw_names = set(self.raw_field_aliases.values()) | set(self.known_nonmaterial_raw_fields)
         ignored_nonmaterial = sorted(
             set(declared_nonmaterial)
-            | ({str(name) for name in raw_payload} - known_raw_names - declared_material)
-        ) if isinstance(raw_payload, dict) else sorted(declared_nonmaterial)
+            | ({self.raw_field_aliases.get(str(name), str(name)) for name in raw_payload} - known_raw_names - declared_material)
+            | ({"transduction", "horizontal_gene_transfer"} & set(raw) - declared_material)
+        )
+        expected_all = sorted({
+            component
+            for parent in score_parent_specs
+            for component in parent.get("expected_material_components") or []
+        })
+        extracted_all = sorted({
+            component
+            for parent in score_parent_specs
+            for component in parent.get("extracted_material_components") or []
+        })
+        unmapped_all = sorted({spec.score_component_key for spec in unmapped})
+        expected_all = sorted(set(expected_all) | set(unmapped_all))
         return {
             "claim_spec_schema_version": CLAIM_SPEC_SCHEMA_VERSION,
             "schema_adapter_version": self.version,
             "candidate_id": candidate,
-            "parent_claim_spec": parent.to_dict(),
+            # Backward-compatible pointer only; consumers must use the full map.
+            "parent_claim_spec": primary_parent,
+            "score_parent_claim_specs": score_parent_specs,
+            "score_parent_map": {
+                parent["claim_id"]: {
+                    "score_family": parent["score_family"],
+                    "required_leaf_claim_ids": parent["required_leaf_claim_ids"],
+                    "child_score_parent_ids": parent["child_score_parent_ids"],
+                    "expected_material_components": parent["expected_material_components"],
+                    "extracted_material_components": parent["extracted_material_components"],
+                    "explicitly_unmapped_material_components": parent["explicitly_unmapped_material_components"],
+                    "claim_set_complete": parent["claim_set_complete"],
+                    "positive_validation_blocked": parent["positive_validation_blocked"],
+                }
+                for parent in score_parent_specs
+            },
+            "hard_safety_parent_claim_spec": hard_safety_parent,
             "material_claim_specs": [spec.to_dict() for spec in leaves],
             "unmapped_material_claims": [spec.to_dict() for spec in unmapped],
             "ignored_nonmaterial_fields": ignored_nonmaterial,
             "material_claim_count": len(leaves),
-            "completion_blocked": bool(unmapped),
-            "completion_block_reasons": ["unmapped_material_claim"] if unmapped else [],
+            "expected_material_components": expected_all,
+            "extracted_material_components": extracted_all,
+            "explicitly_unmapped_material_components": unmapped_all,
+            "claim_set_reconciles": set(expected_all) == set(extracted_all) | set(unmapped_all),
+            "completion_blocked": bool(unmapped) or any(
+                parent.get("positive_validation_blocked") for parent in score_parent_specs
+            ),
+            "completion_block_reasons": (
+                ["unmapped_material_claim"] if unmapped else []
+            ) + (
+                ["score_parent_claim_set_incomplete"]
+                if any(parent.get("positive_validation_blocked") for parent in score_parent_specs) else []
+            ),
         }
 
 

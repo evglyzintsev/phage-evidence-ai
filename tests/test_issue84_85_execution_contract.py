@@ -420,7 +420,7 @@ class Issue85RequiredLeafTests(unittest.TestCase):
         by_leaf = {row["leaf_claim_id"]: row for row in requests}
 
         self.assertEqual(set(by_leaf), {
-            "T7_AMR_VIRULENCE", "T7_LYSOGENY_MARKERS", "T7_TRANSDUCTION_SAFETY",
+            "T7_AMR_VIRULENCE", "T7_GENOMIC_LYSOGENY_MARKERS", "T7_LIFECYCLE_BEHAVIOUR",
         })
         for leaf in by_leaf.values():
             self.assertEqual(leaf["request_type"], "fetchable_literature_gap")

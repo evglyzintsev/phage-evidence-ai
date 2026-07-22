@@ -335,7 +335,7 @@ ORIGIN
         self.assertEqual(parsed["cds_count"], 2)
         self.assertTrue(parsed["complete_genome_declared"])
 
-    def test_authoritative_metric_match_creates_consumable_support_row(self):
+    def test_authoritative_metric_match_without_input_policy_is_diagnostic(self):
         rows = compare_scores.authoritative_annotation_evidence_rows(
             "T7",
             "T7_GENOME_QUALITY",
@@ -349,13 +349,12 @@ ORIGIN
                 "reported_value": {"reported_inputs": {"genome_length": 39937}},
             },
         )
-        self.assertEqual(rows[0]["paper_json_route"], "supports_score_claim")
-        self.assertEqual(rows[0]["claim_relevance"], "direct")
+        self.assertEqual(rows[0]["paper_json_route"], "diagnostic_reference_comparison")
+        self.assertEqual(rows[0]["claim_relevance"], "context_only")
         self.assertEqual(rows[0]["source_quality_tier"], "primary_exact_database_accession")
-        self.assertEqual(compare_scores.evidence_direction_confidence(
-            rows[0], judgment_method="deterministic", passage=rows[0]["evidence_text"],
-        ), 0.90)
-        self.assertIn("does not prove byte identity", rows[0]["evidence_text"])
+        self.assertFalse(rows[0]["technical_comparison_applicable"])
+        self.assertTrue(rows[0]["diagnostic_only"])
+        self.assertIn("diagnostic canonical-reference comparison", rows[0]["evidence_text"])
 
     def test_lifestyle_query_targets_direct_primary_characterization(self):
         queries = evidence_audit.schema_claim_queries("T7", {

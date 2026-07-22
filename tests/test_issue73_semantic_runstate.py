@@ -28,8 +28,12 @@ class Issue73SemanticRunStateTests(unittest.TestCase):
                 in set(compare_scores.canonical_score_leaf_types())
             },
         )
-        parent = next(claim for claim in claims if claim.get("aggregation_role") == "compound_parent")
-        self.assertEqual(parent["claim_id"], "T7_REPORTED_SCORE")
+        parent = next(
+            claim for claim in claims
+            if claim.get("aggregation_role") == "compound_parent"
+            and claim.get("score_parent_family") == "genomic_safety"
+        )
+        self.assertEqual(parent["claim_id"], "T7_GENOMIC_SAFETY_SCORE")
         self.assertEqual(parent["required_leaf_claim_ids"], sorted(compare_scores.canonical_score_leaf_ids("T7", claims)))
 
     def test_pending_score_parent_is_provisional_and_legacy_field_is_absent(self):

@@ -2204,7 +2204,12 @@ P22 infects Salmonella Typhimurium in transduction experiments.
 
         claim_ids = {claim["claim_id"] for claim in claims}
         claim_types = {claim["claim_type"] for claim in claims}
-        self.assertNotIn("T7_GENOMIC_SAFETY_SCORE", claim_ids)
+        self.assertIn("T7_GENOMIC_SAFETY_SCORE", claim_ids)
+        score_parent = next(
+            claim for claim in claims if claim["claim_id"] == "T7_GENOMIC_SAFETY_SCORE"
+        )
+        self.assertEqual(score_parent["aggregation_role"], "compound_parent")
+        self.assertIsNone(score_parent["leaf_claim_id"])
         self.assertNotIn("host_evidence", claim_types)
         self.assertIn("amr_virulence_absence", claim_types)
         self.assertIn("temperate_lifestyle_risk_absence", claim_types)
