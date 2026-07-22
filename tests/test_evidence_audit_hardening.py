@@ -906,8 +906,10 @@ P22 infects Salmonella Typhimurium in transduction experiments.
         score_reliability = compare_scores.score_reliability_external(contradicted)
 
         self.assertEqual(score_reliability["external_literature_validation"], "contradicted")
-        self.assertEqual(comparison["ranking_relation_validation"]["status"], "contradicted")
-        self.assertEqual(comparison["ranking_reliability"]["external_literature_validation"], "contradicted")
+        self.assertEqual(comparison["ranking_relation_validation"]["status"], "not_validated")
+        self.assertTrue(comparison["ranking_relation_validation"]["candidate_score_contradiction_present"])
+        self.assertFalse(comparison["ranking_relation_validation"]["pairwise_relation_impact_proven"])
+        self.assertEqual(comparison["ranking_reliability"]["external_literature_validation"], "not_validated")
 
     def test_same_tier_context_only_literature_keeps_soft_tie_external_status(self):
         base = {

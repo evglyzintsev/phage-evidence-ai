@@ -22,6 +22,24 @@ class Issue83CompletionContractTests(unittest.TestCase):
             f"T7_{suffix}": {"leaf_audits_terminal": terminal}
             for suffix in ("AMR_VIRULENCE", "LYSOGENY_MARKERS", "TRANSDUCTION_SAFETY")
         }
+        states = [
+            {
+                "candidate_id": "T7",
+                "leaf_claim_id": leaf_id,
+                "state": "resolved_support" if terminal else "pending_work",
+            }
+            for leaf_id in leaf_routes
+        ]
+        counts = {
+            "total": 3,
+            "resolved_support": 3 if terminal else 0,
+            "resolved_weakening": 0,
+            "resolved_contradiction": 0,
+            "terminal_unresolved": 0,
+            "pending_work": 0 if terminal else 3,
+            "technical_blocker": 0,
+            "reconciles": True,
+        }
         report = {
             "audit_complete": audit_complete,
             "client_publishable": client_publishable,
@@ -31,6 +49,12 @@ class Issue83CompletionContractTests(unittest.TestCase):
             }],
             "score_leaf_publication_gate": {
                 "evidence_validation_invariants_satisfied": audit_complete,
+                "scientific_validation_complete": audit_complete,
+                "execution_complete": terminal,
+                "external_validation_achieved": audit_complete,
+                "score_invalidation_achieved": False,
+                "canonical_material_leaf_ledger": states,
+                "required_leaf_counts": counts,
                 "publication_blockers": [] if audit_complete else [{
                     "leaf_claim_id": "T7_AMR_VIRULENCE",
                     "reason": "leaf_audits_not_terminal",
@@ -62,7 +86,9 @@ class Issue83CompletionContractTests(unittest.TestCase):
                 path = run_evidence_pipeline.write_run_completion(outputs, completion)
 
             self.assertEqual(completion["exit_status"], 2)
-            self.assertEqual(completion["required_score_leaves"], {"terminal": 0, "total": 3})
+            self.assertEqual(completion["required_score_leaves"], {
+                "terminal": 0, "scientifically_resolved": 0, "total": 3,
+            })
             self.assertIn({
                 "leaf_claim_id": "T7_AMR_VIRULENCE",
                 "reason": "leaf_audits_not_terminal",
@@ -87,7 +113,9 @@ class Issue83CompletionContractTests(unittest.TestCase):
 
             self.assertTrue(completion["audit_complete"])
             self.assertTrue(completion["client_publishable"])
-            self.assertEqual(completion["required_score_leaves"], {"terminal": 3, "total": 3})
+            self.assertEqual(completion["required_score_leaves"], {
+                "terminal": 3, "scientifically_resolved": 3, "total": 3,
+            })
             self.assertEqual(completion["exit_status"], 0)
 
     def test_main_returns_completion_exit_status(self):

@@ -19,28 +19,51 @@ class Issue97ScoreConsistencyTests(unittest.TestCase):
 
     @staticmethod
     def leaf(leaf_id, verdict, *, confidence=0.95):
-        return {
+        link = {
+            "evidence_link_id": f"{leaf_id}-link",
+            "evidence_id": f"{leaf_id}-paper",
+            "canonical_evidence_id": f"{leaf_id}-paper",
+            "candidate_id": "T7",
+            "claim_id": leaf_id,
+            "source_type": "exact_candidate_literature",
+            "evidence_link_verdict": verdict,
+            "consumed": True,
+            "evidence_effect_applied": True,
+            "passage_ids": [f"{leaf_id}-passage"],
+            "judgment_method": "deterministic",
+            "judgment_event_id": f"{leaf_id}-judgment",
+            "reason": "explicit exact-phage passage",
+            "verdict_confidence": confidence,
+            "fulltext_checked": True,
+        }
+        route = {
             "confidence": confidence,
             "external_validation_achieved": True,
-            "evidence_claim_links": [{
-                "evidence_link_id": f"{leaf_id}-link",
-                "evidence_id": f"{leaf_id}-paper",
-                "canonical_evidence_id": f"{leaf_id}-paper",
-                "candidate_id": "T7",
-                "claim_id": leaf_id,
-                "source_type": "exact_candidate_literature",
-                "evidence_link_verdict": verdict,
-                "consumed": True,
-                "passage_ids": [f"{leaf_id}-passage"],
-                "judgment_method": "deterministic",
-                "judgment_event_id": f"{leaf_id}-judgment",
-                "reason": "explicit exact-phage passage",
-                "verdict_confidence": confidence,
-                "fulltext_checked": True,
-            }],
+            "evidence_claim_links": [link],
             "logical_queries_executed": 2,
             "iteration_traces": [{"query_diff_reason": "exact identity"}],
+            "terminal_state": "externally_resolved",
+            "leaf_audits_terminal": True,
+            "more_fetching_can_help": False,
         }
+        if verdict == "contradicts":
+            route.update({
+                "parent_claim_id": "T7 score reliability",
+                "material_to_score_parent": True,
+                "reported_score_effect": "invalidates_score",
+                "claim_scope": "biological_score_component",
+            })
+            link.update({
+                "parent_claim_id": "T7 score reliability",
+                "material_to_score_parent": True,
+                "reported_score_effect": "invalidates_score",
+                "claim_scope": "biological_score_component",
+                "candidate_identity_exact": True,
+                "exact_claim_domain_match": True,
+                "source_target_leaf_identity_exact": True,
+                "compatibility_result": "compatible",
+            })
+        return route
 
     def test_all_material_score_claims_supported_yields_one_consistent_verdict(self):
         verdict = compare_scores.score_vs_literature_verdict(
@@ -92,7 +115,9 @@ class Issue97ScoreConsistencyTests(unittest.TestCase):
             "conflicts_with_external_evidence",
         )
         self.assertEqual(verdict["contradicted_claim_ids"], [self.LEAVES[0]])
-        self.assertEqual(verdict["score_impact"], "direct_external_contradiction_requires_score_review")
+        self.assertEqual(verdict["score_impact"], "direct_material_contradiction_invalidates_reported_score")
+        self.assertTrue(verdict["score_invalidation_achieved"])
+        self.assertFalse(verdict["external_validation_achieved"])
 
     def test_projection_includes_reported_score_and_consumed_evidence_counts(self):
         verdict = {

@@ -6668,22 +6668,8 @@ def build_run_completion(
     ranked_phages = report.get("ranked_phages") or []
     proof_rows = report.get("literature_database_proof_rows") or []
     llm_events = (report.get("llm_event_ledger") or {}).get("events") or []
-    required_leaves = []
-    for phage in ranked_phages:
-        candidate_id = phage.get("phage_id") or "unknown_candidate"
-        leaf_routes = ((phage.get("external_evidence_route") or {}).get("leaf_routes") or {})
-        for leaf_claim_id, leaf_route in leaf_routes.items():
-            required_leaves.append({
-                "candidate_id": candidate_id,
-                "leaf_claim_id": leaf_claim_id,
-                "terminal": bool(leaf_route.get("leaf_audits_terminal") is True),
-                "status": leaf_route.get("status"),
-                "confidence": float(leaf_route.get("confidence") or 0.0),
-                "terminal_state": leaf_route.get("terminal_state"),
-                "externally_resolved": bool(leaf_route.get("external_validation_achieved") is True),
-            })
-
     publication_gate = report.get("score_leaf_publication_gate") or {}
+    required_leaves = list(publication_gate.get("canonical_material_leaf_ledger") or [])
     evidence_invariants_satisfied = (
         publication_gate.get("evidence_validation_invariants_satisfied") is True
     )
@@ -6720,6 +6706,15 @@ def build_run_completion(
             llm_counts[count_key] += 1
 
     audit_complete = report.get("audit_complete") is True and evidence_invariants_satisfied
+    scientific_validation_complete = (
+        publication_gate.get("scientific_validation_complete") is True
+        and evidence_invariants_satisfied
+    )
+    execution_complete = publication_gate.get("execution_complete") is True
+    score_invalidation_achieved = (
+        publication_gate.get("score_invalidation_achieved") is True
+        and evidence_invariants_satisfied
+    )
     client_publishable = report.get("client_publishable") is True and evidence_invariants_satisfied
     external_validation_achieved = (
         report.get("external_validation_achieved") is True and evidence_invariants_satisfied
@@ -6727,15 +6722,7 @@ def build_run_completion(
     target_confidence_achieved = (
         report.get("target_confidence_achieved") is True and evidence_invariants_satisfied
     )
-    leaf_counts = {
-        "externally_resolved": sum(leaf["externally_resolved"] for leaf in required_leaves),
-        "supported": sum(leaf["status"] == "externally_supported" for leaf in required_leaves),
-        "weakened": sum(leaf["status"] == "weakened" for leaf in required_leaves),
-        "contradicted": sum(leaf["status"] == "contradicted" for leaf in required_leaves),
-        "terminal_unresolved": sum(leaf["terminal_state"] == "terminal_unresolved" for leaf in required_leaves),
-        "blocked": sum(bool(str(leaf["terminal_state"] or "").startswith("blocked_")) for leaf in required_leaves),
-        "confidence_at_or_above_090": sum(leaf["confidence"] >= 0.90 for leaf in required_leaves),
-    }
+    leaf_counts = dict(publication_gate.get("required_leaf_counts") or {})
     candidate_score_validation = []
     consistency_by_candidate = {
         str(row.get("candidate_id")): row
@@ -6807,6 +6794,19 @@ def build_run_completion(
                 if consistency.get("whole_score_validation_confidence") is not None
                 else verdict.get("whole_score_validation_confidence") or 0.0
             ),
+            "partial_external_assessment": bool(consistency.get("partial_external_assessment")),
+            "partial_external_assessment_confidence": float(
+                consistency.get("partial_external_assessment_confidence") or 0.0
+            ),
+            "positive_external_validation_achieved": bool(
+                consistency.get("positive_external_validation_achieved")
+            ),
+            "score_invalidation_achieved": bool(consistency.get("score_invalidation_achieved")),
+            "score_invalidation_confidence": float(
+                consistency.get("score_invalidation_confidence") or 0.0
+            ),
+            "scientific_validation_complete": bool(consistency.get("scientific_validation_complete")),
+            "execution_complete": bool(consistency.get("execution_complete")),
             "ranking_reliability_confidence": float(consistency.get("ranking_reliability_confidence") or 0.0),
             "material_claims_addressed": list(consistency.get(
                 "material_claims_addressed",
@@ -6917,12 +6917,11 @@ def build_run_completion(
     candidate_score_consistency_counts = {
         "total": len(candidate_score_validation),
         "externally_validated": sum(
-            row.get("score_consistency_verdict") in {
-                "consistent_with_external_evidence",
-                "potentially_inconsistent_with_external_evidence",
-                "conflicts_with_external_evidence",
-            }
-            and row.get("external_validation_confidence", 0.0) >= row.get("classification_target", 0.90)
+            row.get("positive_external_validation_achieved") is True
+            for row in candidate_score_validation
+        ),
+        "scores_invalidated": sum(
+            row.get("score_invalidation_achieved") is True
             for row in candidate_score_validation
         ),
         "not_enough_external_evidence": sum(
@@ -6952,16 +6951,28 @@ def build_run_completion(
         ),
     }
     return {
-        "schema_version": "2026-07-21.pipeline-completion-v3",
+        "schema_version": "2026-07-22.pipeline-completion-v4",
         "run_id": run_id,
         "integrity_valid": bool(integrity_valid),
         "audit_complete": audit_complete,
+        "scientific_validation_complete": scientific_validation_complete,
+        "execution_complete": execution_complete,
         "external_validation_achieved": external_validation_achieved,
+        "score_invalidation_achieved": score_invalidation_achieved,
         "target_confidence_achieved": target_confidence_achieved,
         "exact_ranking_validated": exact_ranking_validated,
         "client_publishable": client_publishable,
         "required_score_leaves": {
-            "terminal": sum(1 for leaf in required_leaves if leaf["terminal"]),
+            "terminal": sum(
+                1 for leaf in required_leaves
+                if leaf.get("state") != "pending_work"
+            ),
+            "scientifically_resolved": sum(
+                1 for leaf in required_leaves
+                if leaf.get("state") in {
+                    "resolved_support", "resolved_weakening", "resolved_contradiction",
+                }
+            ),
             "total": len(required_leaves),
         },
         "required_leaf_counts": leaf_counts,
@@ -7017,16 +7028,26 @@ def write_run_completion(outputs_dir: Path, completion: dict):
     print("\n=== EVIDENCE PIPELINE COMPLETE ===")
     print(f"Run ID: {completion['run_id']}")
     print(f"Integrity verification: {'PASS' if completion['integrity_valid'] else 'FAIL'}")
-    print(f"Required score leaves: {leaves['terminal']}/{leaves['total']}")
+    print(
+        "Required material leaves resolved: "
+        f"{leaves.get('scientifically_resolved', 0)}/{leaves['total']}"
+    )
     counts = completion.get("required_leaf_counts") or {}
-    print(f"Externally resolved leaves: {counts.get('externally_resolved', 0)}/{leaves['total']}")
-    print(f"Supported: {counts.get('supported', 0)}")
-    print(f"Weakened: {counts.get('weakened', 0)}")
-    print(f"Contradicted: {counts.get('contradicted', 0)}")
-    print(f"Terminal unresolved: {counts.get('terminal_unresolved', 0)}")
-    print(f"Confidence >= 0.90: {counts.get('confidence_at_or_above_090', 0)}/{leaves['total']}")
+    print(f"Pending required leaves: {counts.get('pending_work', 0)}")
+    print(f"Terminally unresolved leaves: {counts.get('terminal_unresolved', 0)}")
+    print(f"Technical blockers: {counts.get('technical_blocker', 0)}")
+    print(
+        "Supported / weakened / contradicted: "
+        f"{counts.get('resolved_support', 0)} / "
+        f"{counts.get('resolved_weakening', 0)} / "
+        f"{counts.get('resolved_contradiction', 0)}"
+    )
+    print(f"Leaf states reconcile: {'YES' if counts.get('reconciles') else 'NO'}")
     print(f"Audit complete: {'YES' if completion['audit_complete'] else 'NO'}")
+    print(f"Scientific validation complete: {'YES' if completion.get('scientific_validation_complete') else 'NO'}")
+    print(f"Execution complete: {'YES' if completion.get('execution_complete') else 'NO'}")
     print(f"External score validation achieved: {'YES' if completion.get('external_validation_achieved') else 'NO'}")
+    print(f"Score invalidation achieved: {'YES' if completion.get('score_invalidation_achieved') else 'NO'}")
     print(f"Exact ranking validated: {'YES' if completion.get('exact_ranking_validated') else 'NO'}")
     print(f"Client publishable: {'YES' if completion['client_publishable'] else 'NO'}")
     candidate_rows = completion.get("candidate_score_validation") or []
@@ -7108,6 +7129,7 @@ def write_run_completion(outputs_dir: Path, completion: dict):
             f"ranking_reliability={row.get('ranking_reliability_confidence', 0.0):.2f}"
         )
     print(f"Externally validated candidates: {consistency_counts.get('externally_validated', 0)}/{consistency_counts.get('total', len(candidate_rows))}")
+    print(f"Scores invalidated: {consistency_counts.get('scores_invalidated', 0)}")
     print(f"Not enough external evidence: {consistency_counts.get('not_enough_external_evidence', 0)}")
     print(f"Potentially inconsistent: {consistency_counts.get('potentially_inconsistent', 0)}")
     print(f"Full texts examined: {consistency_counts.get('fulltexts_examined', 0)}")

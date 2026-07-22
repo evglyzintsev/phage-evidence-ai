@@ -1219,6 +1219,10 @@ def consumed_resolving_evidence_link(link):
         and link.get("judgment_event_id")
         and list(link.get("passage_ids") or [])
         and float(link.get("verdict_confidence") or 0.0) > 0.0
+        and not (
+            link.get("claim_scope") == "technical_input_derived_score"
+            and link.get("technical_comparison_applicable") is not True
+        )
     )
 
 
@@ -4293,13 +4297,42 @@ def build_ranking_claim_chain(higher, lower, comp):
     return claims
 
 
+def explicit_pairwise_relation_contradiction(higher, lower, comp):
+    """Return relation-specific score-impact proof, never a candidate-only conflict."""
+    relation = str(
+        comp.get("reported_relation")
+        or f"{higher.get('phage_id')}_above_{lower.get('phage_id')}"
+    )
+    rows = list(comp.get("pairwise_relation_impacts") or [])
+    for phage in (higher, lower):
+        rows.extend(phage.get("pairwise_relation_impacts") or [])
+    for row in rows:
+        if str(row.get("reported_relation") or row.get("relation") or "") != relation:
+            continue
+        if row.get("status") not in {
+            "contradicted", "reversed", "relation_contradicted", "contradicted_order",
+        }:
+            continue
+        if row.get("score_impact_explicit") is not True:
+            continue
+        if not (row.get("evidence_link_ids") or row.get("evidence_ids")):
+            continue
+        return row
+    return None
+
+
 def build_ranking_relation_validation(higher, lower, comp):
     higher_external = external_validation_for_phage(higher)
     lower_external = external_validation_for_phage(lower)
-    if higher_external["status"] == "contradicted" or lower_external["status"] == "contradicted":
+    pairwise_contradiction = explicit_pairwise_relation_contradiction(
+        higher, lower, comp,
+    )
+    if pairwise_contradiction:
         status = "contradicted"
-        confidence = 0.9
-        reason = "External literature contradicts at least one score/ranking claim used by this relation."
+        confidence = clamp_confidence(
+            pairwise_contradiction.get("confidence") or 0.9
+        )
+        reason = "Consumed external evidence explicitly disproves the reported pairwise relation."
     elif is_operational_soft_tie(comp.get("validated_relation")):
         status = OPERATIONAL_SOFT_TIE
         confidence = 0.60
@@ -4366,6 +4399,12 @@ def build_ranking_relation_validation(higher, lower, comp):
         "soft_tie_validation": soft_tie_validation,
         "exact_order_validation": exact_order_validation,
         "literature_separator_validation": literature_separator_validation,
+        "candidate_score_contradiction_present": bool(
+            higher_external["status"] == "contradicted"
+            or lower_external["status"] == "contradicted"
+        ),
+        "pairwise_relation_impact_proven": bool(pairwise_contradiction),
+        "pairwise_relation_impact": pairwise_contradiction,
     }
 
 
@@ -4696,13 +4735,7 @@ def compare_pair(higher, lower):
             "explained by current safety/evidence fields."
         )
 
-    if higher.get("literature_consistency") in {"contradicted", "contradicts"} or lower.get("literature_consistency") in {"contradicted", "contradicts"}:
-        ranking_reliability = {
-            "ranking_status": "contradicted",
-            "main_reason": "Loaded literature contradicts at least one pipeline assumption.",
-            "limits": ["Manual paper review is required before relying on the ordering."]
-        }
-    elif higher_tier > lower_tier:
+    if higher_tier > lower_tier:
         ranking_reliability = {
             "ranking_status": "strongly_supported",
             "main_reason": "Different hard safety tiers.",
@@ -4895,14 +4928,6 @@ def overall_ranking_reliability(sorted_phages, pairwise):
             "ranking_status": "weak",
             "main_reason": "No phages were available for ranking.",
             "limits": ["Generate evidence audits before interpreting ranking reliability."]
-        }
-
-    if any(p.get("literature_consistency") in {"contradicted", "contradicts"} for p in sorted_phages):
-        return {
-            "ranking_status": "contradicted",
-            "main_reason": "Loaded literature contradicts at least one pipeline assumption.",
-            "external_validation_status": "contradicted",
-            "limits": ["Manual review is required before relying on the ranking."]
         }
 
     external_relation_statuses = [
@@ -9039,7 +9064,7 @@ def build_candidate_score_consistency(phages, candidate_evidence_flow=None, pair
         rows.append({
             "candidate_id": candidate,
             "validation_mode": "external_scientific_consistency",
-            "confidence_contract_version": "2026-07-21.separated-confidence-v1",
+            "confidence_contract_version": "2026-07-22.scientific-completion-v2",
             "candidate_identity_confidence": float(identity.get("candidate_identity_confidence") or 0.0),
             "canonical_reference_accessions": list(identity.get("canonical_reference_accessions") or []),
             "exact_delfi_input_identity_proven": bool(identity.get("exact_delfi_input_identity_proven")),
@@ -9052,6 +9077,25 @@ def build_candidate_score_consistency(phages, candidate_evidence_flow=None, pair
                 "score_consistency_verdict", "not_externally_verified"
             ),
             "external_validation_achieved": bool(verdict.get("external_validation_achieved")),
+            "positive_external_validation_achieved": bool(
+                verdict.get("positive_external_validation_achieved")
+            ),
+            "partial_external_assessment": bool(verdict.get("partial_external_assessment")),
+            "partial_external_assessment_confidence": float(
+                verdict.get("partial_external_assessment_confidence") or 0.0
+            ),
+            "score_invalidation_achieved": bool(verdict.get("score_invalidation_achieved")),
+            "score_invalidation_confidence": float(
+                verdict.get("score_invalidation_confidence") or 0.0
+            ),
+            "score_invalidation_evidence_link_ids": list(
+                verdict.get("score_invalidation_evidence_link_ids") or []
+            ),
+            "score_impact_trace": list(verdict.get("score_impact_trace") or []),
+            "scientific_validation_complete": bool(
+                verdict.get("scientific_validation_complete")
+            ),
+            "execution_complete": bool(verdict.get("execution_complete")),
             "classification_target_achieved": bool(verdict.get("classification_target_achieved")),
             "material_json_score_claims": list(verdict.get("material_json_score_claims") or []),
             "material_claims_addressed": list(verdict.get("material_score_claims_addressed") or []),
@@ -9084,6 +9128,12 @@ def build_candidate_score_consistency(phages, candidate_evidence_flow=None, pair
             "evidence_link_strength": dict(verdict.get("evidence_link_strength") or {}),
             "leaf_direction_confidence": dict(verdict.get("leaf_direction_confidence") or {}),
             "material_claim_coverage": dict(verdict.get("material_claim_coverage") or {}),
+            "canonical_material_leaf_ledger": list(
+                verdict.get("canonical_material_leaf_ledger") or []
+            ),
+            "canonical_material_leaf_state_counts": dict(
+                verdict.get("canonical_material_leaf_state_counts") or {}
+            ),
             "ranking_reliability_confidence": round(ranking_reliability_confidence, 6),
             "confidence_semantics": dict(verdict.get("confidence_semantics") or {}),
             "search_coverage_confidence": float(
@@ -17247,6 +17297,17 @@ def score_evidence_claim_links(candidate, leaf_claim_id, evidence_rows, terminal
             "canonical_evidence_id": evidence_id,
             "candidate_id": candidate,
             "claim_id": leaf_claim_id,
+            "parent_claim_id": (claim_spec_row or {}).get("parent_claim_id"),
+            "score_parent_family": (claim_spec_row or {}).get("score_parent_family"),
+            "material_to_score_parent": bool(
+                (claim_spec_row or {}).get("material_to_score_parent")
+            ),
+            "reported_score_effect": (claim_spec_row or {}).get("reported_score_effect"),
+            "claim_scope": (claim_spec_row or {}).get("claim_scope"),
+            "technical_comparison_applicable": bool(
+                row.get("technical_comparison_applicable") is True
+                or (claim_spec_row or {}).get("technical_comparison_applicable") is True
+            ),
             "source_query_leaf_id": source_leaf,
             "target_leaf_claim_id": leaf_claim_id,
             "source_type": source_type,
@@ -17941,6 +18002,17 @@ def score_leaf_route(candidate, leaf_claim_id, evidence_rows, query_lineage, led
         route_state = "not_attempted"
     return {
         "leaf_claim_id": leaf_claim_id,
+        "parent_claim_id": (claim_spec_row or {}).get("parent_claim_id"),
+        "score_parent_family": (claim_spec_row or {}).get("score_parent_family"),
+        "material_to_score_parent": bool(
+            (claim_spec_row or {}).get("material_to_score_parent")
+        ),
+        "reported_score_effect": (claim_spec_row or {}).get("reported_score_effect"),
+        "claim_scope": (claim_spec_row or {}).get("claim_scope"),
+        "technical_comparison_applicable": bool(
+            (claim_spec_row or {}).get("technical_comparison_applicable") is True
+        ),
+        "diagnostic_only": bool((claim_spec_row or {}).get("diagnostic_only")),
         "leaf_claim_type": leaf_type,
         "claim_domain": claim_domain_for_type(leaf_type),
         "leaf_registry_key": registry_key,
@@ -18107,6 +18179,151 @@ def score_leaf_route(candidate, leaf_claim_id, evidence_rows, query_lineage, led
             row.get("leaf_claim_id") == leaf_claim_id for row in evidence_rows if row.get("leaf_claim_id")
         ),
     }
+
+
+CANONICAL_MATERIAL_LEAF_STATES = (
+    "resolved_support",
+    "resolved_weakening",
+    "resolved_contradiction",
+    "terminal_unresolved",
+    "pending_work",
+    "technical_blocker",
+)
+
+
+def decisive_score_contradiction_link(route, link, target_confidence):
+    """Whether one consumed link may invalidate its reported score parent."""
+    target = float(target_confidence or CUSTOMER_GRADE_THRESHOLD)
+    claim_scope = link.get("claim_scope") or route.get("claim_scope")
+    technical_applicable = link.get("technical_comparison_applicable")
+    return bool(
+        consumed_resolving_evidence_link(link)
+        and link.get("evidence_link_verdict") == "contradicts"
+        and link.get("candidate_identity_exact") is True
+        and link.get("exact_claim_domain_match") is True
+        and link.get("source_target_leaf_identity_exact") is True
+        and link.get("compatibility_result") == "compatible"
+        and (link.get("material_to_score_parent") is True or route.get("material_to_score_parent") is True)
+        and bool(link.get("parent_claim_id") or route.get("parent_claim_id"))
+        and bool(link.get("reported_score_effect") or route.get("reported_score_effect"))
+        and link.get("evidence_effect_applied") is True
+        and (
+            claim_scope != "technical_input_derived_score"
+            or technical_applicable is True
+        )
+        and float(link.get("verdict_confidence") or 0.0) >= target
+    )
+
+
+def canonical_material_leaf_state(leaf_claim_id, route, target_confidence):
+    """Classify one required leaf into exactly one scientific/execution state."""
+    route = route or {}
+    links = [
+        link for link in route.get("evidence_claim_links") or []
+        if consumed_resolving_evidence_link(link)
+        and link.get("evidence_link_verdict") in {"supports", "weakens", "contradicts"}
+    ]
+    by_direction = {
+        direction: [
+            link for link in links if link.get("evidence_link_verdict") == direction
+        ]
+        for direction in ("supports", "weakens", "contradicts")
+    }
+    decisive_links = [
+        link for link in by_direction["contradicts"]
+        if decisive_score_contradiction_link(route, link, target_confidence)
+    ]
+    planned = set(route.get("planned_slot_ids") or [])
+    completed_slots = (
+        set(route.get("executed_slot_ids") or [])
+        | set(route.get("terminal_slot_ids") or [])
+        | set(route.get("suppressed_slot_ids") or [])
+    )
+    outstanding_slots = sorted(planned - completed_slots)
+    terminal_state = str(route.get("terminal_state") or "pending_replan")
+    technical_blocker = bool(
+        route.get("execution_blocked_reason")
+        or terminal_state.startswith("blocked_")
+        or terminal_state in {
+            "hard_global_budget_reached",
+            "hard_global_budget_exhausted",
+            "persistent_source_failure",
+        }
+        or route.get("literature_source_failures")
+    )
+    pending = bool(
+        outstanding_slots
+        or route.get("leaf_audits_terminal") is not True
+        or route.get("more_fetching_can_help") is True
+        or terminal_state in {
+            "pending_replan", "judgment_pending", "manual_review",
+            "manual_review_required", "not_attempted",
+        }
+    )
+    if decisive_links:
+        state = "resolved_contradiction"
+    elif technical_blocker:
+        state = "technical_blocker"
+    elif pending:
+        state = "pending_work"
+    elif by_direction["contradicts"]:
+        state = "resolved_contradiction"
+    elif by_direction["weakens"]:
+        state = "resolved_weakening"
+    elif by_direction["supports"]:
+        state = "resolved_support"
+    else:
+        state = "terminal_unresolved"
+    return {
+        "candidate_id": route.get("candidate_id"),
+        "leaf_claim_id": leaf_claim_id,
+        "state": state,
+        "terminal_state": terminal_state,
+        "outstanding_slot_ids": outstanding_slots,
+        "directional_evidence": {
+            direction: sorted({
+                str(link.get("evidence_id") or link.get("evidence_link_id"))
+                for link in direction_links
+                if link.get("evidence_id") or link.get("evidence_link_id")
+            })
+            for direction, direction_links in by_direction.items()
+        },
+        "directional_confidence": {
+            direction: round(max([
+                float(link.get("verdict_confidence") or 0.0)
+                for link in direction_links
+            ] or [0.0]), 6)
+            for direction, direction_links in by_direction.items()
+        },
+        "decisive_contradiction_evidence_link_ids": sorted({
+            str(link.get("evidence_link_id") or link.get("evidence_id"))
+            for link in decisive_links
+            if link.get("evidence_link_id") or link.get("evidence_id")
+        }),
+        "execution_terminal": state != "pending_work",
+        "scientifically_resolved": state in {
+            "resolved_support", "resolved_weakening", "resolved_contradiction",
+        },
+    }
+
+
+def reconcile_material_leaf_ledger(candidate, leaf_routes, target_confidence):
+    rows = []
+    for leaf_id in sorted(leaf_routes):
+        row = canonical_material_leaf_state(
+            leaf_id, leaf_routes.get(leaf_id) or {}, target_confidence,
+        )
+        row["candidate_id"] = candidate
+        rows.append(row)
+    counts = {
+        state: sum(row["state"] == state for row in rows)
+        for state in CANONICAL_MATERIAL_LEAF_STATES
+    }
+    counts["total"] = len(rows)
+    counts["reconciles"] = len(rows) == sum(
+        counts[state] for state in CANONICAL_MATERIAL_LEAF_STATES
+    )
+    return {"rows": rows, "counts": counts}
 
 
 def score_vs_literature_verdict(candidate, leaf_routes, target_confidence):
@@ -18329,26 +18546,25 @@ def score_vs_literature_verdict(candidate, leaf_routes, target_confidence):
         len(material_claims_addressed) / len(material_claim_ids)
         if material_claim_ids else 0.0
     )
+    material_leaf_ledger = reconcile_material_leaf_ledger(
+        candidate, leaf_routes, target_confidence,
+    )
+    leaf_state_by_id = {
+        row["leaf_claim_id"]: row for row in material_leaf_ledger["rows"]
+    }
     if contradicting_evidence_ids:
         verdict = "conflicts_with_literature"
-        evidence_confidence = max(contradiction_direction_confidences or weakening_direction_confidences or [0.0])
     elif weakening_evidence_ids:
         verdict = "potentially_inconsistent_with_literature"
-        evidence_confidence = max(weakening_direction_confidences or [0.0])
     elif all_material_claims_addressed:
         verdict = "matches_literature"
-        evidence_confidence = min(leaf_direction_confidences.values() or [0.0])
     elif supporting_evidence_ids:
         verdict = "partially_matches_literature"
-        # Link and leaf-direction strengths remain available above, but an
-        # incompletely covered score has no whole-score validation confidence.
-        evidence_confidence = 0.0
     else:
         verdict = "literature_insufficient"
         # A high-confidence insufficiency verdict is valid only after a
         # comprehensive, non-failed search.  It measures coverage only:
         # silence is never evidence that validates the reported score.
-        evidence_confidence = 0.0
         search_coverage_confidence = target_confidence if comprehensive_coverage else min(
             target_confidence - 0.01,
             min(
@@ -18390,25 +18606,59 @@ def score_vs_literature_verdict(candidate, leaf_routes, target_confidence):
     material_claim_coverage_sufficient = bool(
         material_claim_ids and all_material_claims_addressed
     )
-    externally_validated = bool(
-        verdict in {
-            "matches_literature", "potentially_inconsistent_with_literature",
-            "conflicts_with_literature",
-        }
+    partial_external_assessment_confidence = round(max(
+        support_direction_confidences
+        + weakening_direction_confidences
+        + contradiction_direction_confidences
+        + [0.0]
+    ), 6)
+    all_required_leaves_support = bool(material_claim_ids) and all(
+        (leaf_state_by_id.get(leaf_id) or {}).get("state") == "resolved_support"
+        for leaf_id in material_claim_ids
+    )
+    whole_score_validation_confidence = round(
+        min([
+            (leaf_state_by_id.get(leaf_id) or {}).get("directional_confidence", {}).get("supports", 0.0)
+            for leaf_id in material_claim_ids
+        ] or [0.0])
+        if all_required_leaves_support else 0.0,
+        6,
+    )
+    decisive_contradiction_rows = [
+        row for row in material_leaf_ledger["rows"]
+        if row.get("decisive_contradiction_evidence_link_ids")
+    ]
+    score_invalidation_confidence = round(max([
+        float((row.get("directional_confidence") or {}).get("contradicts") or 0.0)
+        for row in decisive_contradiction_rows
+    ] or [0.0]), 6)
+    positive_external_validation_achieved = bool(
+        all_required_leaves_support
+        and material_claim_coverage_sufficient
         and evidence_inputs_satisfied
-        and (
-            verdict in {"potentially_inconsistent_with_literature", "conflicts_with_literature"}
-            or material_claim_coverage_sufficient
-        )
-        and evidence_confidence >= target_confidence
+        and whole_score_validation_confidence >= target_confidence
     )
-    # Preserve the measured strength of consumed external evidence even when
-    # it does not clear the publication threshold.  Achievement remains a
-    # separate, stricter boolean; a query count or controller state cannot
-    # fill the gap to that threshold.
+    score_invalidation_achieved = bool(
+        decisive_contradiction_rows
+        and score_invalidation_confidence >= target_confidence
+    )
+    scientific_validation_complete = bool(
+        positive_external_validation_achieved or score_invalidation_achieved
+    )
+    execution_complete = bool(material_leaf_ledger["rows"]) and all(
+        row.get("execution_terminal") is True for row in material_leaf_ledger["rows"]
+    )
+    partial_external_assessment = bool(
+        has_consumed_resolving_evidence and not scientific_validation_complete
+    )
     external_validation_confidence = round(
-        clamp_confidence(evidence_confidence if has_consumed_resolving_evidence else 0.0), 6
+        clamp_confidence(whole_score_validation_confidence), 6
     )
+    evidence_confidence = (
+        score_invalidation_confidence
+        if score_invalidation_achieved else external_validation_confidence
+    )
+    externally_validated = positive_external_validation_achieved
     search_coverage_confidence = round(clamp_confidence(search_coverage_confidence), 6)
     calculation_trace = [
         "Canonical verdict is calculated at candidate level, not by terminal leaf state.",
@@ -18417,6 +18667,10 @@ def score_vs_literature_verdict(candidate, leaf_routes, target_confidence):
         f"comprehensive_coverage={comprehensive_coverage}",
         f"resolving_links={len(resolving_evidence_link_ids)} fulltext_reviews={len(fulltext_reviewed_evidence_ids)} llm_judgments_consumed={len(llm_judgment_consumed_evidence_ids)} independent_screens={len(independently_screened_evidence_ids)}",
         f"target_confidence={target_confidence:.2f} external_validation_confidence={external_validation_confidence:.2f} search_coverage_confidence={search_coverage_confidence:.2f}",
+        f"partial_external_assessment_confidence={partial_external_assessment_confidence:.2f} score_invalidation_confidence={score_invalidation_confidence:.2f}",
+        "canonical_material_leaf_states=" + json.dumps(
+            material_leaf_ledger["counts"], sort_keys=True,
+        ),
         "direction_confidence_inputs=" + json.dumps({
             "per_material_claim": leaf_direction_confidences,
             "supports": support_direction_confidences,
@@ -18431,10 +18685,14 @@ def score_vs_literature_verdict(candidate, leaf_routes, target_confidence):
         score_impact = "not_assessable_without_consumed_resolving_evidence"
     elif contradicted_claim_ids:
         score_consistency_verdict = "conflicts_with_external_evidence"
-        score_impact = "direct_external_contradiction_requires_score_review"
+        score_impact = (
+            "direct_material_contradiction_invalidates_reported_score"
+            if score_invalidation_achieved else
+            "contradiction_signal_below_score_invalidation_contract"
+        )
     elif weakened_claim_ids:
         score_consistency_verdict = "potentially_inconsistent_with_external_evidence"
-        score_impact = "external_evidence_indicates_a_material_score_weakening_factor"
+        score_impact = "material_component_weakened_without_whole_score_invalidation"
     elif all_material_claims_addressed and not weakened_claim_ids:
         score_consistency_verdict = "consistent_with_external_evidence"
         score_impact = "no_material_score_lowering_factor_detected"
@@ -18455,9 +18713,18 @@ def score_vs_literature_verdict(candidate, leaf_routes, target_confidence):
         "verdict": verdict,
         # `verdict_confidence` deliberately aliases only evidence-derived
         # confidence for backward-compatible readers.  Coverage is separate.
-        "verdict_confidence": external_validation_confidence,
+        "verdict_confidence": round(clamp_confidence(evidence_confidence), 6),
         "external_validation_confidence": external_validation_confidence,
-        "whole_score_validation_confidence": external_validation_confidence,
+        "whole_score_validation_confidence": whole_score_validation_confidence,
+        "partial_external_assessment": partial_external_assessment,
+        "partial_external_assessment_confidence": partial_external_assessment_confidence,
+        "positive_external_validation_achieved": positive_external_validation_achieved,
+        "score_invalidation_achieved": score_invalidation_achieved,
+        "score_invalidation_confidence": score_invalidation_confidence,
+        "scientific_validation_complete": scientific_validation_complete,
+        "execution_complete": execution_complete,
+        "canonical_material_leaf_ledger": material_leaf_ledger["rows"],
+        "canonical_material_leaf_state_counts": material_leaf_ledger["counts"],
         "evidence_link_strength": evidence_link_strength,
         "leaf_direction_confidence": leaf_direction_confidence,
         "material_claim_coverage": {
@@ -18468,11 +18735,13 @@ def score_vs_literature_verdict(candidate, leaf_routes, target_confidence):
         "confidence_semantics": {
             "evidence_link_strength": "heuristic strength of a consumed evidence-to-claim link; not an empirical probability that DELFI is correct",
             "leaf_direction_confidence": "strongest consumed external evidence strength per scientific direction and material claim",
-            "whole_score_validation_confidence": "evidence-derived strength of the candidate-level consistency verdict, reduced by incomplete material-claim coverage for partial support",
+            "whole_score_validation_confidence": "minimum support confidence across every required material claim; zero unless every required claim is resolved by support",
+            "partial_external_assessment_confidence": "strongest consumed directional signal retained for partial assessment; never whole-score validation",
+            "score_invalidation_confidence": "strength of a qualifying exact-candidate material contradiction with explicit score impact",
         },
         "search_coverage_confidence": search_coverage_confidence,
         "classification_target": target_confidence,
-        "classification_target_achieved": externally_validated,
+        "classification_target_achieved": scientific_validation_complete,
         "external_validation_achieved": externally_validated,
         # This is the one public candidate-level verdict.  The legacy
         # `verdict` above remains solely as a compatibility/audit trace.
@@ -18489,6 +18758,20 @@ def score_vs_literature_verdict(candidate, leaf_routes, target_confidence):
         "supporting_evidence_ids": sorted(supporting_evidence_ids),
         "weakening_evidence_ids": sorted(item for item in weakening_evidence_ids if item),
         "contradicting_evidence_ids": sorted(contradicting_evidence_ids),
+        "score_invalidation_evidence_link_ids": sorted({
+            link_id
+            for row in decisive_contradiction_rows
+            for link_id in row.get("decisive_contradiction_evidence_link_ids") or []
+        }),
+        "score_impact_trace": [
+            {
+                "leaf_claim_id": row["leaf_claim_id"],
+                "score_parent_materiality": True,
+                "effect": "invalidates_reported_score",
+                "evidence_link_ids": row["decisive_contradiction_evidence_link_ids"],
+            }
+            for row in decisive_contradiction_rows
+        ],
         "score_impact": score_impact,
         "database_evidence_ids": sorted(database_evidence_ids),
         "consumed_resolving_evidence_link_ids": sorted(resolving_evidence_link_ids),
@@ -18658,20 +18941,24 @@ def build_external_score_validation_route(phage, ledger_row, proof_rows):
         "exact_delfi_input_hash": identity_contract.get("exact_delfi_input_hash"),
     })
     candidate_classification_final = bool(
-        score_vs_literature.get("classification_target_achieved") is True
-        and score_vs_literature.get("external_validation_achieved") is True
+        score_vs_literature.get("scientific_validation_complete") is True
+        and (
+            score_vs_literature.get("positive_external_validation_achieved") is True
+            or score_vs_literature.get("score_invalidation_achieved") is True
+        )
     )
     status = provisional_status if all_leaf_audits_terminal else "unresolved"
     confidence = provisional_confidence
     if candidate_classification_final:
         consistency_verdict = score_vs_literature.get("score_consistency_verdict")
-        if consistency_verdict == "consistent_with_external_evidence":
-            status = "externally_supported"
-        elif consistency_verdict == "conflicts_with_external_evidence":
+        if score_vs_literature.get("score_invalidation_achieved") is True:
             status = "contradicted"
-        elif consistency_verdict == "potentially_inconsistent_with_external_evidence":
-            status = "weakened"
-        confidence = score_vs_literature.get("external_validation_confidence", confidence)
+        elif consistency_verdict == "consistent_with_external_evidence":
+            status = "externally_supported"
+        confidence = max(
+            float(score_vs_literature.get("external_validation_confidence") or 0.0),
+            float(score_vs_literature.get("score_invalidation_confidence") or 0.0),
+        )
     controller_pending_leaf_ids = [] if candidate_classification_final else pending_leaf_ids
     executed_queries = [
         query for query in queries
@@ -18871,9 +19158,11 @@ def build_external_score_validation_route(phage, ledger_row, proof_rows):
             for link in leaf_route.get("evidence_claim_links") or []
             if link.get("evidence_link_id")
         }),
-        "verdict_consumed": bool(score_vs_literature["classification_target_achieved"]),
-        "external_validation_achieved": bool(score_vs_literature["classification_target_achieved"]),
-        "target_confidence_achieved": bool(score_vs_literature["classification_target_achieved"]),
+        "verdict_consumed": candidate_classification_final,
+        "external_validation_achieved": bool(score_vs_literature["external_validation_achieved"]),
+        "score_invalidation_achieved": bool(score_vs_literature["score_invalidation_achieved"]),
+        "scientific_validation_complete": candidate_classification_final,
+        "target_confidence_achieved": candidate_classification_final,
         "provisional_verdict": provisional_status,
         "provisional_confidence": provisional_confidence,
         "aggregation_state": (
@@ -18944,9 +19233,11 @@ def build_external_score_validation_route(phage, ledger_row, proof_rows):
         "external_evidence_route": external_route,
         "provisional_verdict": provisional_status,
         "provisional_confidence": provisional_confidence,
-        "verdict_consumed": bool(score_vs_literature["classification_target_achieved"]),
-        "external_validation_achieved": bool(score_vs_literature["classification_target_achieved"]),
-        "target_confidence_achieved": bool(score_vs_literature["classification_target_achieved"]),
+        "verdict_consumed": candidate_classification_final,
+        "external_validation_achieved": bool(score_vs_literature["external_validation_achieved"]),
+        "score_invalidation_achieved": bool(score_vs_literature["score_invalidation_achieved"]),
+        "scientific_validation_complete": candidate_classification_final,
+        "target_confidence_achieved": candidate_classification_final,
     }
 
 
@@ -19080,41 +19371,50 @@ def build_score_leaf_publication_gate(phages):
         fulltext_ids = list(candidate_verdict.get("fulltext_reviewed_evidence_ids") or [])
         llm_judgment_ids = list(candidate_verdict.get("llm_judgment_consumed_evidence_ids") or [])
         resolved_leaf_ids = list(candidate_verdict.get("externally_resolved_leaf_claim_ids") or [])
-        external_validation_confidence = float(
-            candidate_verdict.get("external_validation_confidence")
-            if candidate_verdict.get("external_validation_confidence") is not None
-            else candidate_verdict.get("verdict_confidence") or 0.0
+        target_confidence = float(
+            candidate_verdict.get("classification_target") or CUSTOMER_GRADE_THRESHOLD
         )
+        material_leaf_ledger = reconcile_material_leaf_ledger(
+            str(phage.get("phage_id") or "unknown_candidate"),
+            leaf_routes,
+            target_confidence,
+        )
+        leaf_state_rows = material_leaf_ledger["rows"]
+        all_support = bool(leaf_state_rows) and all(
+            row["state"] == "resolved_support" for row in leaf_state_rows
+        )
+        reconstructed_whole_score_confidence = round(
+            min([
+                float((row.get("directional_confidence") or {}).get("supports") or 0.0)
+                for row in leaf_state_rows
+            ] or [0.0]) if all_support else 0.0,
+            6,
+        )
+        decisive_contradictions = [
+            row for row in leaf_state_rows
+            if row.get("decisive_contradiction_evidence_link_ids")
+        ]
+        reconstructed_invalidation_confidence = round(max([
+            float((row.get("directional_confidence") or {}).get("contradicts") or 0.0)
+            for row in decisive_contradictions
+        ] or [0.0]), 6)
+        positive_validation_achieved = bool(
+            all_support
+            and reconstructed_whole_score_confidence >= target_confidence
+        )
+        score_invalidation_achieved = bool(
+            decisive_contradictions
+            and reconstructed_invalidation_confidence >= target_confidence
+        )
+        candidate_is_classified_at_target = bool(
+            positive_validation_achieved or score_invalidation_achieved
+        )
+        external_validation_confidence = reconstructed_whole_score_confidence
         evidence_validation_inputs_satisfied = bool(
             candidate_verdict.get("evidence_validation_inputs_satisfied") is True
             and material_claims_addressed
             and resolving_link_ids
             and resolved_leaf_ids
-        )
-        material_nonagreement = candidate_verdict.get("score_consistency_verdict") in {
-            "potentially_inconsistent_with_external_evidence",
-            "conflicts_with_external_evidence",
-        }
-        candidate_is_classified_at_target = bool(
-            candidate_verdict.get("verdict") in {
-                "matches_literature", "potentially_inconsistent_with_literature",
-                "conflicts_with_literature",
-            }
-            and candidate_verdict.get("score_consistency_verdict") in {
-                "consistent_with_external_evidence", "potentially_inconsistent_with_external_evidence",
-                "conflicts_with_external_evidence",
-                # Compatibility for a report written before the candidate
-                # score-consistency vocabulary was introduced.
-                "matches_literature", "conflicts_with_literature",
-            }
-            and candidate_verdict.get("classification_target_achieved") is True
-            and candidate_verdict.get("external_validation_achieved") is True
-            and evidence_validation_inputs_satisfied
-            and (
-                material_nonagreement
-                or candidate_verdict.get("material_claim_coverage_sufficient", True) is True
-            )
-            and external_validation_confidence >= float(candidate_verdict.get("classification_target") or CUSTOMER_GRADE_THRESHOLD)
         )
         candidate_row = {
             "candidate_id": phage.get("phage_id"),
@@ -19123,10 +19423,20 @@ def build_score_leaf_publication_gate(phages):
             "verdict_confidence": external_validation_confidence,
             "external_validation_confidence": external_validation_confidence,
             "search_coverage_confidence": float(candidate_verdict.get("search_coverage_confidence") or 0.0),
-            "classification_target": float(candidate_verdict.get("classification_target") or CUSTOMER_GRADE_THRESHOLD),
+            "classification_target": target_confidence,
             "classification_target_achieved": candidate_is_classified_at_target,
             "reported_classification_target_achieved": candidate_verdict.get("classification_target_achieved") is True,
             "evidence_validation_inputs_satisfied": evidence_validation_inputs_satisfied,
+            "positive_external_validation_achieved": positive_validation_achieved,
+            "score_invalidation_achieved": score_invalidation_achieved,
+            "score_invalidation_confidence": reconstructed_invalidation_confidence,
+            "scientific_validation_complete": candidate_is_classified_at_target,
+            "execution_complete": bool(leaf_state_rows) and all(
+                row.get("execution_terminal") is True for row in leaf_state_rows
+            ),
+            "partial_external_assessment": bool(
+                resolving_link_ids and not candidate_is_classified_at_target
+            ),
             "material_claims_addressed": material_claims_addressed,
             "material_score_claim_ids": list(candidate_verdict.get("material_score_claim_ids") or []),
             "material_score_claims_not_addressed": list(candidate_verdict.get("material_score_claims_not_addressed") or []),
@@ -19143,11 +19453,13 @@ def build_score_leaf_publication_gate(phages):
             "evidence_link_strength": dict(candidate_verdict.get("evidence_link_strength") or {}),
             "leaf_direction_confidence": dict(candidate_verdict.get("leaf_direction_confidence") or {}),
             "material_claim_coverage": dict(candidate_verdict.get("material_claim_coverage") or {}),
-            "whole_score_validation_confidence": float(
-                candidate_verdict.get("whole_score_validation_confidence")
-                if candidate_verdict.get("whole_score_validation_confidence") is not None
-                else external_validation_confidence
-            ),
+            "whole_score_validation_confidence": reconstructed_whole_score_confidence,
+            "partial_external_assessment_confidence": max([
+                max((row.get("directional_confidence") or {}).values() or [0.0])
+                for row in leaf_state_rows
+            ] or [0.0]),
+            "canonical_material_leaf_ledger": leaf_state_rows,
+            "canonical_material_leaf_state_counts": material_leaf_ledger["counts"],
             "calculation_trace": list(candidate_verdict.get("calculation_trace") or []),
             "consumed_resolving_evidence_link_ids": resolving_link_ids,
             "fulltext_reviewed_evidence_ids": fulltext_ids,
@@ -19183,7 +19495,10 @@ def build_score_leaf_publication_gate(phages):
                 "llm_judgments_consumed": len(llm_judgment_ids),
                 "externally_resolved_leaves": len(resolved_leaf_ids),
             })
-        if not candidate_row["material_claim_coverage_sufficient"] and not material_nonagreement:
+        if (
+            not candidate_row["material_claim_coverage_sufficient"]
+            and not score_invalidation_achieved
+        ):
             blockers.append({
                 "candidate_id": phage.get("phage_id"),
                 "reason": "candidate_material_score_claim_coverage_incomplete",
@@ -19193,6 +19508,10 @@ def build_score_leaf_publication_gate(phages):
             required_leaf_rows.append({
                 "candidate_id": phage.get("phage_id"),
                 "leaf_claim_id": leaf_id,
+                "canonical_state": next(
+                    row["state"] for row in leaf_state_rows
+                    if row["leaf_claim_id"] == leaf_id
+                ),
                 "status": leaf.get("status"),
                 "confidence": float(leaf.get("confidence") or 0.0),
                 "terminal_state": leaf.get("terminal_state"),
@@ -19205,50 +19524,62 @@ def build_score_leaf_publication_gate(phages):
             terminal_ids = set(leaf.get("terminal_slot_ids") or [])
             suppressed_ids = set(leaf.get("suppressed_slot_ids") or [])
             outstanding_ids = planned_ids - executed_ids - terminal_ids - suppressed_ids
-            # The candidate-level verdict owns publication completeness.  A
-            # fully covered, high-confidence literature-insufficient verdict
-            # remains valid even though an individual leaf is intentionally
-            # still eligible for future optional searching.  Outstanding
-            # slots, however, are always an execution blocker.
-            if outstanding_ids:
+            canonical_state = next(
+                row["state"] for row in leaf_state_rows
+                if row["leaf_claim_id"] == leaf_id
+            )
+            if outstanding_ids and not score_invalidation_achieved:
                 blockers.append({
                     "candidate_id": phage.get("phage_id"),
                     "leaf_claim_id": leaf_id,
                     "reason": "current_run_external_slots_pending",
                     "planned_slot_ids": sorted(outstanding_ids),
                 })
-            if not candidate_is_classified_at_target and leaf.get("leaf_audits_terminal") is not True:
+            if (
+                not score_invalidation_achieved
+                and canonical_state in {"pending_work", "technical_blocker", "terminal_unresolved"}
+            ):
                 blockers.append({
                     "candidate_id": phage.get("phage_id"),
                     "leaf_claim_id": leaf_id,
-                    "reason": "leaf_audits_not_terminal",
+                    "reason": f"required_leaf_{canonical_state}",
                     "terminal_state": leaf.get("terminal_state"),
                 })
-            elif not candidate_is_classified_at_target and leaf.get("terminal_state") == "pending_replan":
-                blockers.append({
-                    "candidate_id": phage.get("phage_id"),
-                    "leaf_claim_id": leaf_id,
-                    "reason": "pending_replan",
-                    "terminal_state": leaf.get("terminal_state"),
-                })
-    audit_complete = bool(candidate_rows) and all(
-        row["classification_target_achieved"] for row in candidate_rows
+    scientific_validation_complete = bool(candidate_rows) and all(
+        row["scientific_validation_complete"] for row in candidate_rows
     )
-    external_validation_achieved = audit_complete
-    target_confidence_achieved = audit_complete
+    audit_complete = scientific_validation_complete
+    external_validation_achieved = bool(candidate_rows) and all(
+        row["positive_external_validation_achieved"] for row in candidate_rows
+    )
+    score_invalidation_achieved = any(
+        row["score_invalidation_achieved"] for row in candidate_rows
+    )
+    target_confidence_achieved = scientific_validation_complete
+    execution_complete = bool(candidate_rows) and all(
+        row["execution_complete"] for row in candidate_rows
+    )
     client_publishable = bool(
-        audit_complete and external_validation_achieved and not blockers
+        scientific_validation_complete and not blockers
     )
     counts = {
         "total": len(required_leaf_rows),
-        "externally_resolved": sum(row["externally_resolved"] for row in required_leaf_rows),
-        "supported": sum(row["status"] == "externally_supported" for row in required_leaf_rows),
-        "weakened": sum(row["status"] == "weakened" for row in required_leaf_rows),
-        "contradicted": sum(row["status"] == "contradicted" for row in required_leaf_rows),
-        "terminal_unresolved": sum(row["terminal_state"] == "terminal_unresolved" for row in required_leaf_rows),
-        "blocked": sum(bool(str(row["terminal_state"] or "").startswith("blocked_")) for row in required_leaf_rows),
+        "externally_resolved": sum(row["canonical_state"].startswith("resolved_") for row in required_leaf_rows),
+        "resolved_support": sum(row["canonical_state"] == "resolved_support" for row in required_leaf_rows),
+        "resolved_weakening": sum(row["canonical_state"] == "resolved_weakening" for row in required_leaf_rows),
+        "resolved_contradiction": sum(row["canonical_state"] == "resolved_contradiction" for row in required_leaf_rows),
+        "terminal_unresolved": sum(row["canonical_state"] == "terminal_unresolved" for row in required_leaf_rows),
+        "pending_work": sum(row["canonical_state"] == "pending_work" for row in required_leaf_rows),
+        "technical_blocker": sum(row["canonical_state"] == "technical_blocker" for row in required_leaf_rows),
         "confidence_at_or_above_target": sum(row["target_confidence_achieved"] for row in required_leaf_rows),
     }
+    counts["supported"] = counts["resolved_support"]
+    counts["weakened"] = counts["resolved_weakening"]
+    counts["contradicted"] = counts["resolved_contradiction"]
+    counts["blocked"] = counts["technical_blocker"]
+    counts["reconciles"] = counts["total"] == sum(
+        counts[state] for state in CANONICAL_MATERIAL_LEAF_STATES
+    )
     candidate_counts = {
         "total": len(candidate_rows),
         "classified": sum(
@@ -19266,15 +19597,23 @@ def build_score_leaf_publication_gate(phages):
     }
     return {
         "audit_complete": audit_complete,
+        "scientific_validation_complete": scientific_validation_complete,
+        "execution_complete": execution_complete,
         "external_validation_achieved": external_validation_achieved,
+        "score_invalidation_achieved": score_invalidation_achieved,
         "target_confidence_achieved": target_confidence_achieved,
         "client_publishable": client_publishable,
         "evidence_validation_invariants_satisfied": bool(candidate_rows) and all(
-            row["evidence_validation_inputs_satisfied"] and row["classification_target_achieved"]
+            row["evidence_validation_inputs_satisfied"] and row["scientific_validation_complete"]
             for row in candidate_rows
         ),
         "publication_classification": "customer_ready" if client_publishable else "diagnostic_inconclusive",
         "required_leaf_counts": counts,
+        "canonical_material_leaf_ledger": [
+            ledger_row
+            for candidate_row in candidate_rows
+            for ledger_row in candidate_row["canonical_material_leaf_ledger"]
+        ],
         "candidate_score_vs_literature_rows": candidate_rows,
         "candidate_score_vs_literature_counts": candidate_counts,
         "publication_blockers": blockers,
@@ -23461,7 +23800,10 @@ def generate_report(
     score_leaf_publication_gate = build_score_leaf_publication_gate(all_phages_for_dashboard)
     final["score_leaf_publication_gate"] = score_leaf_publication_gate
     final["audit_complete"] = score_leaf_publication_gate["audit_complete"]
+    final["scientific_validation_complete"] = score_leaf_publication_gate["scientific_validation_complete"]
+    final["execution_complete"] = score_leaf_publication_gate["execution_complete"]
     final["external_validation_achieved"] = score_leaf_publication_gate["external_validation_achieved"]
+    final["score_invalidation_achieved"] = score_leaf_publication_gate["score_invalidation_achieved"]
     final["target_confidence_achieved"] = score_leaf_publication_gate["target_confidence_achieved"]
     final["client_publishable"] = score_leaf_publication_gate["client_publishable"]
     final["report_audience"] = (
@@ -23514,6 +23856,23 @@ def generate_report(
     final["final_short_descriptions"] = write_final_short_descriptions(final, outputs_dir)
     final["user_test_summary"] = build_user_test_summary(final)
     final["why_not_customer_grade"] = build_why_not_customer_grade(final)
+    if (
+        final["why_not_customer_grade"].get("status") == "not_customer_grade"
+        or final["why_not_customer_grade"].get("reasons")
+    ):
+        blocker = {
+            "reason": "report_level_not_customer_grade",
+            "customer_grade_reasons": [
+                row.get("reason_code")
+                for row in final["why_not_customer_grade"].get("reasons") or []
+                if row.get("reason_code")
+            ],
+        }
+        score_leaf_publication_gate["publication_blockers"].append(blocker)
+        score_leaf_publication_gate["client_publishable"] = False
+        score_leaf_publication_gate["publication_classification"] = "diagnostic_inconclusive"
+        final["client_publishable"] = False
+        final["report_audience"] = "developer"
     final["machine_readable_source_of_truth"] = {
         "json_report": str(outputs_dir / "ranking_validation_report.json"),
         "artifacts_dir": str(outputs_dir / "audit_integrity_artifacts"),

@@ -30,6 +30,7 @@ class Issue120ScientificAggregationTests(unittest.TestCase):
                 "source_type": "exact_candidate_literature",
                 "evidence_link_verdict": verdict,
                 "consumed": True,
+                "evidence_effect_applied": True,
                 "passage_ids": [f"{evidence_id}-passage"],
                 "judgment_method": "deterministic",
                 "judgment_event_id": f"{evidence_id}-judgment",
@@ -43,6 +44,8 @@ class Issue120ScientificAggregationTests(unittest.TestCase):
                 {"query_diff_reason": "domain synonym"},
             ],
             "terminal_state": "externally_resolved",
+            "leaf_audits_terminal": True,
+            "more_fetching_can_help": False,
             "comprehensive_literature_search_completed": True,
         }
 
@@ -57,8 +60,9 @@ class Issue120ScientificAggregationTests(unittest.TestCase):
         self.assertEqual(verdict["supporting_evidence_ids"], ["support-paper"])
         self.assertEqual(verdict["weakening_evidence_ids"], ["weakening-paper"])
         self.assertEqual(verdict["contradicting_evidence_ids"], [])
-        self.assertEqual(verdict["whole_score_validation_confidence"], 0.93)
-        self.assertTrue(verdict["external_validation_achieved"])
+        self.assertEqual(verdict["whole_score_validation_confidence"], 0.0)
+        self.assertEqual(verdict["partial_external_assessment_confidence"], 0.93)
+        self.assertFalse(verdict["external_validation_achieved"])
 
     def test_material_contradiction_controls_candidate_verdict(self):
         routes = {
@@ -68,7 +72,8 @@ class Issue120ScientificAggregationTests(unittest.TestCase):
         verdict = compare_scores.score_vs_literature_verdict("T7", routes, 0.90)
         self.assertEqual(verdict["score_consistency_verdict"], "conflicts_with_external_evidence")
         self.assertEqual(verdict["contradicting_evidence_ids"], ["contradiction-paper"])
-        self.assertTrue(verdict["external_validation_achieved"])
+        self.assertFalse(verdict["external_validation_achieved"])
+        self.assertFalse(verdict["score_invalidation_achieved"])
 
     def test_no_resolving_evidence_is_not_externally_verified(self):
         verdict = compare_scores.score_vs_literature_verdict(
@@ -433,7 +438,8 @@ ORIGIN
                 self.assertEqual(verdict["material_claim_coverage"]["total"], leaf_count)
                 self.assertTrue(any("FUTURE_SCHEMA_TRAIT" in claim for claim in verdict["material_score_claim_ids"]))
                 self.assertEqual(verdict["score_consistency_verdict"], "potentially_inconsistent_with_external_evidence")
-                self.assertTrue(verdict["classification_target_achieved"])
+                self.assertFalse(verdict["classification_target_achieved"])
+                self.assertTrue(verdict["partial_external_assessment"])
             self.assertEqual(len(results), len(candidates))
 
 

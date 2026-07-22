@@ -1009,6 +1009,188 @@ def verify_consumed_evidence_judgments(report, errors):
                 add_error(errors, f"{candidate}: LLM-judgment count is not derived from consumed links")
 
 
+VERIFIER_MATERIAL_LEAF_STATES = (
+    "resolved_support",
+    "resolved_weakening",
+    "resolved_contradiction",
+    "terminal_unresolved",
+    "pending_work",
+    "technical_blocker",
+)
+
+
+def verifier_consumed_resolving_link(link):
+    return bool(
+        link.get("consumed") is True
+        and link.get("evidence_effect_applied") is True
+        and link.get("evidence_link_verdict") in {"supports", "weakens", "contradicts"}
+        and link.get("judgment_method") in {"deterministic", "llm"}
+        and link.get("judgment_event_id")
+        and link.get("passage_ids")
+        and not (
+            link.get("claim_scope") == "technical_input_derived_score"
+            and link.get("technical_comparison_applicable") is not True
+        )
+    )
+
+
+def verifier_decisive_score_contradiction(route, link, target):
+    claim_scope = link.get("claim_scope") or route.get("claim_scope")
+    return bool(
+        verifier_consumed_resolving_link(link)
+        and link.get("evidence_link_verdict") == "contradicts"
+        and link.get("candidate_identity_exact") is True
+        and link.get("exact_claim_domain_match") is True
+        and link.get("source_target_leaf_identity_exact") is True
+        and link.get("compatibility_result") == "compatible"
+        and (link.get("material_to_score_parent") is True or route.get("material_to_score_parent") is True)
+        and bool(link.get("parent_claim_id") or route.get("parent_claim_id"))
+        and bool(link.get("reported_score_effect") or route.get("reported_score_effect"))
+        and (
+            claim_scope != "technical_input_derived_score"
+            or link.get("technical_comparison_applicable") is True
+        )
+        and float(link.get("verdict_confidence") or 0.0) >= float(target)
+    )
+
+
+def reconstruct_leaf_state_for_verification(candidate, leaf_id, route, target):
+    route = route or {}
+    links = [
+        link for link in route.get("evidence_claim_links") or []
+        if verifier_consumed_resolving_link(link)
+    ]
+    directions = {
+        direction: [
+            link for link in links if link.get("evidence_link_verdict") == direction
+        ]
+        for direction in ("supports", "weakens", "contradicts")
+    }
+    decisive = [
+        link for link in directions["contradicts"]
+        if verifier_decisive_score_contradiction(route, link, target)
+    ]
+    planned = set(route.get("planned_slot_ids") or [])
+    completed = (
+        set(route.get("executed_slot_ids") or [])
+        | set(route.get("terminal_slot_ids") or [])
+        | set(route.get("suppressed_slot_ids") or [])
+    )
+    outstanding = sorted(planned - completed)
+    terminal_state = str(route.get("terminal_state") or "pending_replan")
+    technical = bool(
+        route.get("execution_blocked_reason")
+        or terminal_state.startswith("blocked_")
+        or terminal_state in {
+            "hard_global_budget_reached", "hard_global_budget_exhausted",
+            "persistent_source_failure",
+        }
+        or route.get("literature_source_failures")
+    )
+    pending = bool(
+        outstanding
+        or route.get("leaf_audits_terminal") is not True
+        or route.get("more_fetching_can_help") is True
+        or terminal_state in {
+            "pending_replan", "judgment_pending", "manual_review",
+            "manual_review_required", "not_attempted",
+        }
+    )
+    if decisive:
+        state = "resolved_contradiction"
+    elif technical:
+        state = "technical_blocker"
+    elif pending:
+        state = "pending_work"
+    elif directions["contradicts"]:
+        state = "resolved_contradiction"
+    elif directions["weakens"]:
+        state = "resolved_weakening"
+    elif directions["supports"]:
+        state = "resolved_support"
+    else:
+        state = "terminal_unresolved"
+    return {
+        "candidate_id": candidate,
+        "leaf_claim_id": leaf_id,
+        "state": state,
+        "directional_confidence": {
+            direction: max([
+                float(link.get("verdict_confidence") or 0.0)
+                for link in rows
+            ] or [0.0])
+            for direction, rows in directions.items()
+        },
+        "decisive_contradiction_link_ids": [
+            link.get("evidence_link_id") for link in decisive
+            if link.get("evidence_link_id")
+        ],
+        "execution_terminal": state != "pending_work",
+    }
+
+
+def reconstruct_publication_from_raw_routes(report):
+    candidate_rows = []
+    ledger = []
+    for phage in report.get("ranked_phages") or []:
+        candidate = str(phage.get("phage_id") or "unknown_candidate")
+        external_route = phage.get("external_evidence_route") or {}
+        verdict = external_route.get("score_vs_literature_verdict") or {}
+        target = float(verdict.get("classification_target") or CUSTOMER_GRADE_THRESHOLD)
+        leaf_routes = external_route.get("leaf_routes") or {}
+        rows = [
+            reconstruct_leaf_state_for_verification(candidate, leaf_id, route, target)
+            for leaf_id, route in sorted(leaf_routes.items())
+        ]
+        ledger.extend(rows)
+        all_support = bool(rows) and all(row["state"] == "resolved_support" for row in rows)
+        whole_score_confidence = min([
+            row["directional_confidence"]["supports"] for row in rows
+        ] or [0.0]) if all_support else 0.0
+        decisive_rows = [row for row in rows if row["decisive_contradiction_link_ids"]]
+        invalidation_confidence = max([
+            row["directional_confidence"]["contradicts"] for row in decisive_rows
+        ] or [0.0])
+        positive = bool(all_support and whole_score_confidence >= target)
+        invalidated = bool(decisive_rows and invalidation_confidence >= target)
+        candidate_rows.append({
+            "candidate_id": candidate,
+            "positive_external_validation_achieved": positive,
+            "score_invalidation_achieved": invalidated,
+            "scientific_validation_complete": positive or invalidated,
+            "execution_complete": bool(rows) and all(row["execution_terminal"] for row in rows),
+            "whole_score_validation_confidence": round(whole_score_confidence, 6),
+            "score_invalidation_confidence": round(invalidation_confidence, 6),
+            "states": rows,
+        })
+    counts = {
+        state: sum(row["state"] == state for row in ledger)
+        for state in VERIFIER_MATERIAL_LEAF_STATES
+    }
+    counts["total"] = len(ledger)
+    counts["reconciles"] = len(ledger) == sum(
+        counts[state] for state in VERIFIER_MATERIAL_LEAF_STATES
+    )
+    scientific_complete = bool(candidate_rows) and all(
+        row["scientific_validation_complete"] for row in candidate_rows
+    )
+    return {
+        "candidate_rows": candidate_rows,
+        "ledger": ledger,
+        "counts": counts,
+        "scientific_validation_complete": scientific_complete,
+        "execution_complete": bool(candidate_rows) and all(
+            row["execution_complete"] for row in candidate_rows
+        ),
+        "external_validation_achieved": bool(candidate_rows) and all(
+            row["positive_external_validation_achieved"] for row in candidate_rows
+        ),
+        "score_invalidation_achieved": any(
+            row["score_invalidation_achieved"] for row in candidate_rows
+        ),
+    }
+
+
 def verify_candidate_score_consistency(report, errors):
     """Check the single public score-consistency verdict for every candidate."""
     rows = report.get("candidate_score_consistency") or []
@@ -1047,6 +1229,10 @@ def verify_candidate_score_consistency(report, errors):
     route_by_candidate = {
         str(phage.get("phage_id")): phage.get("external_evidence_route") or {}
         for phage in ranked if phage.get("phage_id")
+    }
+    reconstructed = reconstruct_publication_from_raw_routes(report)
+    reconstructed_by_candidate = {
+        row["candidate_id"]: row for row in reconstructed["candidate_rows"]
     }
     for row in rows:
         candidate = str(row.get("candidate_id") or "unknown_candidate")
@@ -1090,6 +1276,17 @@ def verify_candidate_score_consistency(report, errors):
                 add_error(errors, f"{candidate}: separated confidence contract missing {', '.join(absent)}")
             if float(row.get("whole_score_validation_confidence") or 0.0) != external_confidence:
                 add_error(errors, f"{candidate}: whole-score confidence disagrees with external-validation confidence alias")
+        if row.get("confidence_contract_version") == "2026-07-22.scientific-completion-v2":
+            completion_fields = (
+                "positive_external_validation_achieved", "partial_external_assessment",
+                "partial_external_assessment_confidence", "score_invalidation_achieved",
+                "score_invalidation_confidence", "score_invalidation_evidence_link_ids",
+                "score_impact_trace", "scientific_validation_complete", "execution_complete",
+                "canonical_material_leaf_ledger", "canonical_material_leaf_state_counts",
+            )
+            absent = [field for field in completion_fields if field not in row]
+            if absent:
+                add_error(errors, f"{candidate}: scientific completion contract missing {', '.join(absent)}")
         if verdict in {"not_enough_external_evidence", "not_externally_verified"} and external_confidence != 0.0:
             add_error(errors, f"{candidate}: insufficient-evidence verdict must retain zero external-validation confidence")
         if row.get("validation_mode") != "external_scientific_consistency":
@@ -1108,6 +1305,28 @@ def verify_candidate_score_consistency(report, errors):
             add_error(errors, f"{candidate}: candidate score consistency disagrees with the canonical score verdict")
         if external_confidence != float(route_verdict.get("external_validation_confidence") or 0.0):
             add_error(errors, f"{candidate}: candidate score consistency external-validation confidence disagrees with canonical verdict")
+        if row.get("confidence_contract_version") == "2026-07-22.scientific-completion-v2":
+            independent = reconstructed_by_candidate.get(candidate, {})
+            if bool(row.get("positive_external_validation_achieved")) is not bool(
+                independent.get("positive_external_validation_achieved")
+            ):
+                add_error(errors, f"{candidate}: positive external validation does not reconstruct from raw leaf routes")
+            if bool(row.get("score_invalidation_achieved")) is not bool(
+                independent.get("score_invalidation_achieved")
+            ):
+                add_error(errors, f"{candidate}: score invalidation does not reconstruct from a decisive material contradiction")
+            if bool(row.get("scientific_validation_complete")) is not bool(
+                independent.get("scientific_validation_complete")
+            ):
+                add_error(errors, f"{candidate}: scientific validation completion does not reconstruct from raw leaf states")
+            if round(float(row.get("whole_score_validation_confidence") or 0.0), 6) != round(
+                float(independent.get("whole_score_validation_confidence") or 0.0), 6
+            ):
+                add_error(errors, f"{candidate}: whole-score confidence does not match the independently aggregated material leaves")
+            if round(float(row.get("score_invalidation_confidence") or 0.0), 6) != round(
+                float(independent.get("score_invalidation_confidence") or 0.0), 6
+            ):
+                add_error(errors, f"{candidate}: score-invalidation confidence does not match decisive contradiction evidence")
     if report.get("client_publishable") is True and any(
         row.get("score_consistency_verdict") in {
             "not_enough_external_evidence", "not_externally_verified",
@@ -1127,23 +1346,44 @@ def verify_score_leaf_publication_gate(report, errors):
     client_publishable = report.get("client_publishable")
     external_validation_achieved = report.get("external_validation_achieved")
     target_confidence_achieved = report.get("target_confidence_achieved")
+    reconstructed = reconstruct_publication_from_raw_routes(report)
+    reconstructed_by_candidate = {
+        row["candidate_id"]: row for row in reconstructed["candidate_rows"]
+    }
+    if audit_complete is not reconstructed["scientific_validation_complete"]:
+        add_error(errors, "report audit_complete does not reconstruct from canonical material leaf states")
+    if external_validation_achieved is not reconstructed["external_validation_achieved"]:
+        add_error(errors, "report external_validation_achieved does not reconstruct from positive support across every material leaf")
+    if report.get("score_invalidation_achieved", False) is not reconstructed["score_invalidation_achieved"]:
+        add_error(errors, "report score_invalidation_achieved does not reconstruct from decisive material contradiction evidence")
     if audit_complete is not gate.get("audit_complete"):
         add_error(errors, "report audit_complete disagrees with score-leaf publication gate")
     if external_validation_achieved is not gate.get("external_validation_achieved"):
         add_error(errors, "report external_validation_achieved disagrees with score-leaf publication gate")
     if target_confidence_achieved is not gate.get("target_confidence_achieved"):
         add_error(errors, "report target_confidence_achieved disagrees with score-leaf publication gate")
+    if gate.get("scientific_validation_complete") is not reconstructed["scientific_validation_complete"]:
+        add_error(errors, "score-leaf publication gate scientific completion does not reconstruct from raw routes")
+    if gate.get("execution_complete") is not reconstructed["execution_complete"]:
+        add_error(errors, "score-leaf publication gate execution completion does not reconstruct from raw routes")
+    if gate.get("score_invalidation_achieved") is not reconstructed["score_invalidation_achieved"]:
+        add_error(errors, "score-leaf publication gate invalidation does not reconstruct from raw routes")
     if client_publishable is not gate.get("client_publishable"):
         add_error(errors, "report client_publishable disagrees with score-leaf publication gate")
     if client_publishable is True and (
         audit_complete is not True
-        or external_validation_achieved is not True
         or target_confidence_achieved is not True
         or blockers
     ):
-        add_error(errors, "client-publishable report lacks complete, externally resolved, target-confidence score leaves")
+        add_error(errors, "client-publishable report lacks complete target-confidence validation or decisive invalidation")
     if client_publishable is True and gate.get("evidence_validation_invariants_satisfied") is not True:
         add_error(errors, "client-publishable report lacks evidence-backed score-validation invariants")
+    why_not = report.get("why_not_customer_grade") or {}
+    if client_publishable is True and (
+        why_not.get("status") == "not_customer_grade"
+        or bool(why_not.get("reasons"))
+    ):
+        add_error(errors, "client-publishable report retains report-level customer-grade blockers")
     if client_publishable is False and report.get("report_audience") == "client":
         add_error(errors, "non-publishable report must be emitted as a diagnostic/developer artifact")
     candidate_rows = gate.get("candidate_score_vs_literature_rows") or []
@@ -1163,20 +1403,28 @@ def verify_score_leaf_publication_gate(report, errors):
     ranked_phages = report.get("ranked_phages") or []
     if ranked_phages and len(candidate_rows) != len(ranked_phages):
         add_error(errors, "score-leaf publication gate is missing candidate score-vs-literature classifications")
-    if gate.get("evidence_validation_invariants_satisfied") is not (
-        bool(candidate_rows) and all(
-            row.get("evidence_validation_inputs_satisfied") is True
-            and row.get("classification_target_achieved") is True
-            for row in candidate_rows
-        )
-    ):
+    if gate.get("evidence_validation_invariants_satisfied") is not reconstructed["scientific_validation_complete"]:
         add_error(errors, "score-leaf publication gate does not reconcile external-validation evidence invariants")
+    reported_counts = gate.get("required_leaf_counts") or {}
+    for state in VERIFIER_MATERIAL_LEAF_STATES:
+        if int(reported_counts.get(state) or 0) != reconstructed["counts"][state]:
+            add_error(errors, f"score-leaf publication gate {state} count does not reconstruct from raw routes")
+    if reported_counts and int(reported_counts.get("total") or 0) != reconstructed["counts"]["total"]:
+        add_error(errors, "score-leaf publication gate total required-leaf count does not reconstruct")
+    if reported_counts and reported_counts.get("reconciles") is not True:
+        add_error(errors, "score-leaf publication gate required-leaf states do not reconcile")
     for row in candidate_rows:
+        candidate = str(row.get("candidate_id") or "unknown_candidate")
+        independent = reconstructed_by_candidate.get(candidate, {})
         if row.get("verdict") not in canonical_verdicts:
             add_error(errors, f"{row.get('candidate_id')}: invalid canonical score-vs-literature verdict")
         if row.get("score_consistency_verdict") not in score_consistency_verdicts:
             add_error(errors, f"{row.get('candidate_id')}: invalid final candidate score-consistency verdict")
-        if row.get("classification_target_achieved") is True and float(row.get("verdict_confidence") or 0.0) < float(
+        completion_confidence = max(
+            float(row.get("external_validation_confidence") or 0.0),
+            float(row.get("score_invalidation_confidence") or 0.0),
+        )
+        if row.get("classification_target_achieved") is True and completion_confidence < float(
             row.get("classification_target") or 0.90
         ):
             add_error(errors, f"{row.get('candidate_id')}: candidate verdict marked target-achieved below target confidence")
@@ -1210,36 +1458,32 @@ def verify_score_leaf_publication_gate(report, errors):
             add_error(errors, f"{row.get('candidate_id')}: insufficient-evidence candidate is marked target-achieved")
         if (
             claims_validation
-            and row.get("score_consistency_verdict") not in {
-                "potentially_inconsistent_with_external_evidence",
-                "conflicts_with_external_evidence",
-            }
+            and independent.get("score_invalidation_achieved") is not True
             and row.get("material_claim_coverage_sufficient") is not True
         ):
             add_error(errors, f"{row.get('candidate_id')}: incomplete material score-claim coverage is marked target-achieved")
+        for field in (
+            "positive_external_validation_achieved",
+            "score_invalidation_achieved",
+            "scientific_validation_complete",
+            "execution_complete",
+        ):
+            if bool(row.get(field)) is not bool(independent.get(field)):
+                add_error(errors, f"{candidate}: publication-gate {field} does not reconstruct from raw leaf routes")
+        if round(float(row.get("whole_score_validation_confidence") or 0.0), 6) != round(
+            float(independent.get("whole_score_validation_confidence") or 0.0), 6
+        ):
+            add_error(errors, f"{candidate}: publication-gate whole-score confidence is not independently aggregated")
+        if round(float(row.get("score_invalidation_confidence") or 0.0), 6) != round(
+            float(independent.get("score_invalidation_confidence") or 0.0), 6
+        ):
+            add_error(errors, f"{candidate}: publication-gate score-invalidation confidence is not independently reconstructed")
         if client_publishable is True and row.get("score_consistency_verdict") in {
             "not_enough_external_evidence", "not_externally_verified",
             "partially_consistent_with_external_evidence",
         }:
             add_error(errors, f"{row.get('candidate_id')}: client publication requires a fully resolving candidate score-consistency verdict")
-    if audit_complete is True and not (
-        candidate_rows and all(
-            row.get("classification_target_achieved") is True
-            and (
-                row.get("material_claim_coverage_sufficient") is True
-                or row.get("score_consistency_verdict") in {
-                    "potentially_inconsistent_with_external_evidence",
-                    "conflicts_with_external_evidence",
-                }
-            )
-            and row.get("score_consistency_verdict") in {
-                "consistent_with_external_evidence",
-                "potentially_inconsistent_with_external_evidence",
-                "conflicts_with_external_evidence",
-            }
-            for row in candidate_rows
-        )
-    ):
+    if audit_complete is True and not reconstructed["scientific_validation_complete"]:
         add_error(errors, "audit_complete requires every candidate's target-confidence canonical score-vs-literature verdict")
     for phage in ranked_phages:
         route = phage.get("external_evidence_route") or {}
