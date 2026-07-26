@@ -247,10 +247,14 @@ class Issue75SourceContractTests(unittest.TestCase):
         }
         summary = compare_scores.reconcile_llm_usage_with_triage(final)
         self.assertEqual(summary["llm_calls"], 3)
-        self.assertEqual(summary["llm_live_calls_attempted"], 0)
+        self.assertEqual(summary["llm_live_calls_attempted"], 3)
+        self.assertEqual(summary["llm_final_judge_live_calls_attempted"], 0)
         self.assertEqual(summary["llm_query_replanner_live_calls_attempted"], 2)
-        self.assertEqual(summary["llm_triage_live_calls_attempted"], 1)
-        self.assertEqual(summary["llm_no_live_call_reason"], "final_judge_skipped_no_finalist_after_triage")
+        self.assertEqual(summary["llm_triage_live_calls_attempted"], 0)
+        self.assertEqual(
+            summary["llm_final_judge_no_live_call_reason"],
+            "final_judge_skipped_no_finalist_after_triage",
+        )
 
 
 if __name__ == "__main__":

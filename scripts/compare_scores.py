@@ -1046,15 +1046,18 @@ def evidence_direction_confidence(row, *, judgment_method, passage):
     Independent agreement is applied later only when multiple consumed links
     independently agree for the same material claim.
     """
+    identity_basis = identity_basis_for_evidence_item(row)
     identity = clamp_confidence(
         row.get("identity_confidence")
         or row.get("identity_confidence_cap")
+        or identity_confidence_for_basis(identity_basis)
         or (0.95 if identity_tier_from_proof(row) == "canonical_reference_entity" else 0.80),
         0.0,
     )
     relevance = str(row.get("claim_relevance") or "")
     directness = 1.0 if relevance in {"direct", "weakens", "contradicts"} else 0.75
-    snippet_type = str(row.get("snippet_source_type") or "")
+    snippet_type = snippet_source_type_for_evidence_item(row)
+    canonical_source_quality_tier = source_quality_tier_for_evidence_item(row)
     if row.get("independent_sequence_screen_completed") is True:
         # A completed, provenance-bearing external screen is a primary result,
         # not an abstract-only literature finding.  Its candidate identity is
@@ -1071,7 +1074,7 @@ def evidence_direction_confidence(row, *, judgment_method, passage):
         # evidence in its own right. This remains a heuristic link-strength
         # calibration, not a probability that DELFI is correct.
         traceable_primary = (
-            row.get("source_quality_tier") in {
+            canonical_source_quality_tier in {
                 "primary_exact_paper_with_pmid_or_doi",
                 "primary_exact_database_accession",
             }
@@ -3130,6 +3133,26 @@ def source_type_satisfies_contract(source_type, row, accepted_source_types):
         "exact_candidate_literature": {"peer_reviewed_literature"},
     }
     compatible = set(aliases.get(source_type, set()))
+    exact_reference_identity = bool(
+        row.get("identity_basis") in {
+            "exact_candidate_accession",
+            "exact_candidate_genome_hash",
+            "canonical_reference_accession",
+        }
+        or (
+            row.get("evidence_scope") == "canonical_reference_entity"
+            and row.get("canonical_reference_accession")
+        )
+    )
+    if (
+        source_type in {
+            "exact_natural_lifecycle_literature",
+            "exact_transduction_safety_literature",
+        }
+        and exact_reference_identity
+        and claim_relevance_from_proof(row) == "direct"
+    ):
+        compatible.add("exact_phage_experimental_characterization")
     if source_type.endswith("literature") and (
         row.get("fulltext_checked")
         or row.get("pdf_or_fulltext_checked")
@@ -17554,6 +17577,18 @@ def evidence_applicability_for_claim_spec(claim_spec_row, row, source_type=None)
 def score_evidence_claim_links(candidate, leaf_claim_id, evidence_rows, terminal_state, claim_spec_row=None):
     """Create the only records that may count as consumed score evidence."""
     links = []
+    leaf_type = (claim_spec_row or {}).get("claim_type") or score_leaf_claim_type(
+        leaf_claim_id
+    )
+    source_contract = leaf_source_contract(leaf_claim_id, leaf_type)
+    declared_resolving_source_types = (claim_spec_row or {}).get(
+        "resolving_evidence_source_types"
+    )
+    resolving_source_types = (
+        source_contract["resolving_source_types"]
+        if declared_resolving_source_types is None
+        else list(declared_resolving_source_types)
+    )
     for row in evidence_rows or []:
         evidence_id = str(
             row.get("canonical_evidence_id")
@@ -17639,6 +17674,11 @@ def score_evidence_claim_links(candidate, leaf_claim_id, evidence_rows, terminal
             "source_query_leaf_id": source_leaf,
             "target_leaf_claim_id": leaf_claim_id,
             "source_type": source_type,
+            "resolving_source_contract_satisfied": source_type_satisfies_contract(
+                source_type,
+                row,
+                resolving_source_types,
+            ),
             "compatibility_result": (
                 "projected_compatible" if projected else "compatible"
             ),
@@ -18114,13 +18154,29 @@ def score_leaf_route(candidate, leaf_claim_id, evidence_rows, query_lineage, led
             source_contract["resolving_source_types"],
         )
     ]
+    evidence_links = score_evidence_claim_links(
+        candidate,
+        leaf_claim_id,
+        applicable_evidence_rows,
+        "evidence_classified",
+        claim_spec_row=claim_spec_row,
+    )
+    customer_grade_support_ids = {
+        link.get("evidence_id")
+        for link in evidence_links
+        if consumed_resolving_evidence_link(link)
+        and link.get("evidence_link_verdict") == "supports"
+        and link.get("resolving_source_contract_satisfied") is True
+        and float(link.get("verdict_confidence") or 0.0)
+        >= CUSTOMER_GRADE_THRESHOLD
+    }
     customer_supporting = [
         row for row in supporting
-        if customer_grade_leaf_external_support(
-            row,
-            source_type_for_evidence_row(row, registry_key),
-            source_contract,
-        )
+        if str(
+            row.get("canonical_evidence_id")
+            or row.get("evidence_id")
+            or canonical_evidence_id_for_row(row)
+        ) in customer_grade_support_ids
     ]
     context = [
         row for row in evidence_rows
@@ -18226,6 +18282,12 @@ def score_leaf_route(candidate, leaf_claim_id, evidence_rows, query_lineage, led
             "terminal_reason": terminal_state,
             "strategy_signal": None,
         })
+    for link in evidence_links:
+        link["leaf_final_verdict_consumed"] = terminal_state in {
+            "target_reached",
+            "contradicted",
+        }
+        link["claim_route_state"] = terminal_state
     final_iteration_trace = None
     if terminal_state == "no_materially_new_strategy":
         final_iteration_trace = {
@@ -18315,10 +18377,6 @@ def score_leaf_route(candidate, leaf_claim_id, evidence_rows, query_lineage, led
             ),
             "trigger": manual_review_trigger_from_evidence_item(row),
         })
-    evidence_links = score_evidence_claim_links(
-        candidate, leaf_claim_id, applicable_evidence_rows, terminal_state,
-        claim_spec_row=claim_spec_row,
-    )
     evidence_link_ids = [link["evidence_link_id"] for link in evidence_links]
     evidence_ids = sorted({link["evidence_id"] for link in evidence_links})
     linked_claim_ids = sorted({

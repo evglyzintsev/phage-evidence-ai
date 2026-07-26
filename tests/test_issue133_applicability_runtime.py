@@ -980,6 +980,82 @@ class Issue133ApplicabilityRuntimeTests(unittest.TestCase):
             route["source_types_attempted"],
         )
 
+    def test_exact_reference_lifecycle_finding_satisfies_characterization_contract(self):
+        row = {
+            "identity_basis": "canonical_reference_accession",
+            "evidence_scope": "canonical_reference_entity",
+            "canonical_reference_accession": "NC_999999.1",
+            "claim_relevance": "direct",
+        }
+
+        self.assertTrue(compare_scores.source_type_satisfies_contract(
+            "exact_natural_lifecycle_literature",
+            row,
+            {"exact_phage_experimental_characterization"},
+        ))
+        self.assertFalse(compare_scores.source_type_satisfies_contract(
+            "exact_natural_lifecycle_literature",
+            {**row, "identity_basis": "close_relative", "evidence_scope": "related_phage", "canonical_reference_accession": None},
+            {"exact_phage_experimental_characterization"},
+        ))
+
+    def test_consumed_exact_reference_support_owns_leaf_resolution(self):
+        candidate = "FuturePhage"
+        leaf = f"{candidate}_LIFECYCLE_BEHAVIOUR"
+        proof = compare_scores.proof_row_from_evidence_item(candidate, {
+            "claim_id": leaf,
+            "leaf_claim_id": leaf,
+            "claim_type": "lifestyle_safety",
+            "claim_checked": f"{candidate} has no known lysogenic cycle.",
+            "verdict": "supported",
+            "paper_json_route": "supports_score_claim",
+            "claim_support_quality": "direct_support",
+            "claim_relevance": "direct",
+            "identity_precision": "exact_candidate",
+            "identity_basis": "canonical_reference_accession",
+            "evidence_scope": "canonical_reference_entity",
+            "canonical_reference_accession": "NC_999999.1",
+            "evidence_domain": "lysogeny_lifestyle",
+            "source_quality_tier": "primary_exact_paper_with_pmid_or_doi",
+            "source_title": f"{candidate} lifecycle study",
+            "pmid": "99999999",
+            "snippet_source_type": "abstract",
+            "snippet": f"{candidate} is a virulent phage with no known lysogenic cycle.",
+            "judgment_passage": f"{candidate} is a virulent phage with no known lysogenic cycle.",
+            "strict_evidence_validated": True,
+            "applicability_judgment_id": "applicability-future",
+            "applicability_target_claim_id": leaf,
+            "applicability_judgment_method": "deterministic",
+            "applicability_judgment_status": "resolved",
+            "score_effect_scope": "observed_lifecycle_behavior_claim",
+        })
+        route = compare_scores.score_leaf_route(
+            candidate,
+            leaf,
+            [proof],
+            [],
+            {"target_confidence": 0.9},
+            claim_spec_row={
+                "claim_id": leaf,
+                "claim_type": "temperate_lifestyle_risk_absence",
+                "semantic_domain": "lysogeny_lifestyle",
+                "claim_scope": "observed_lifecycle_behavior",
+                "parent_claim_id": f"{candidate}_GENOMIC_SAFETY_SCORE",
+                "score_parent_family": "genomic_safety",
+                "material_to_score_parent": True,
+                "reported_score_effect": "supports_reported_score",
+                "required_evidence_source_types": ["peer_reviewed_literature"],
+                "resolving_evidence_source_types": [
+                    "exact_phage_experimental_characterization",
+                ],
+            },
+        )
+        canonical = compare_scores.canonical_material_leaf_state(leaf, route, 0.9)
+
+        self.assertEqual(route["status"], "externally_supported")
+        self.assertEqual(route["terminal_state"], "target_reached")
+        self.assertEqual(canonical["state"], "resolved_support")
+
     def test_unfinished_review_action_cannot_be_terminal_unresolved(self):
         leaf = "FuturePhage_LIFECYCLE_BEHAVIOUR"
         state = compare_scores.canonical_material_leaf_state(leaf, {
