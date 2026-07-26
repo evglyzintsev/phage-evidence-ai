@@ -477,6 +477,143 @@ class Issue133ApplicabilityRuntimeTests(unittest.TestCase):
         self.assertEqual(parents[safety_parent], [safety_leaf])
         self.assertEqual(parents[quality_parent], [quality_leaf])
 
+    def test_post_fulltext_manual_review_uses_all_schema_material_leaves(self):
+        candidate = "FuturePhage"
+        genome_leaf = f"{candidate}_GENOME_QUALITY"
+        optional_leaf = f"{candidate}_THERAPEUTIC_READINESS"
+        phage = {
+            "phage_id": candidate,
+            "claim_spec_contract": {
+                "schema_adapter_version": "test",
+                "material_claim_specs": [{
+                    "claim_id": genome_leaf,
+                    "semantic_domain": "genome_quality",
+                }],
+            },
+        }
+        records = [
+            {
+                "claim_id": genome_leaf,
+                "primary_leaf_claim_id": genome_leaf,
+                "terminal_fate": "manual_review",
+            },
+            {
+                "claim_id": optional_leaf,
+                "primary_leaf_claim_id": optional_leaf,
+                "terminal_fate": "manual_review",
+            },
+        ]
+        self.assertEqual(
+            compare_scores.score_critical_post_fulltext_records(records, phage),
+            [records[0]],
+        )
+
+    def test_candidate_manual_review_state_comes_only_from_canonical_terminal_records(self):
+        candidate = "FuturePhage"
+        genome_leaf = f"{candidate}_GENOME_QUALITY"
+        canonical_id = "canonical-post-fulltext-record"
+        canonical_trigger = {
+            "evidence_id": canonical_id,
+            "candidate": candidate,
+            "target_claim": genome_leaf,
+            "exact_passage_or_finding": "The complete genome was independently assembled.",
+            "identity_applicability_reason": "Exact candidate identity; full text remains unchecked.",
+            "required_next_action": "retrieve_or_inspect_full_text",
+            "current_status": "manual_review",
+        }
+        phage = {
+            "phage_id": candidate,
+            "pipeline_confidence_score": 0.5,
+            "claim_spec_contract": {
+                "schema_adapter_version": "test",
+                "material_claim_specs": [{
+                    "claim_id": genome_leaf,
+                    "semantic_domain": "genome_quality",
+                }],
+            },
+            "_post_fulltext_records": [{
+                "claim_id": genome_leaf,
+                "primary_leaf_claim_id": genome_leaf,
+                "terminal_fate": "manual_review",
+                "evidence_id": canonical_id,
+                "manual_review_triggers": [canonical_trigger],
+            }],
+        }
+        external = {
+            "status": "weakened",
+            "confidence": 0.75,
+            "pending_material_review_items": [{
+                "evidence_id": "legacy-warning",
+                "trigger": {"evidence_id": "legacy-warning"},
+            }],
+        }
+        with (
+            mock.patch.object(
+                compare_scores,
+                "external_score_leaf_validation_for_phage",
+                return_value=external,
+            ),
+            mock.patch.object(
+                compare_scores,
+                "delfi_database_traceability_from_phage",
+                return_value={"status": "partially_traceable", "confidence": 0.5},
+            ),
+            mock.patch.object(
+                compare_scores,
+                "confidence_cap_reasons_for_phage",
+                return_value=[],
+            ),
+        ):
+            reliability = compare_scores.score_reliability_external(phage)
+        self.assertTrue(reliability["manual_review_required"])
+        self.assertEqual(reliability["manual_review_evidence_ids"], [canonical_id])
+        self.assertEqual(reliability["manual_review_triggers"], [canonical_trigger])
+        self.assertEqual(
+            reliability["pending_material_review_items"][0]["evidence_id"],
+            "legacy-warning",
+        )
+
+    def test_manual_review_decision_trace_ignores_legacy_trigger_as_state_owner(self):
+        candidate = "FuturePhage"
+        leaf = f"{candidate}_GENOME_QUALITY"
+        canonical_id = "canonical-post-fulltext-record"
+        trace = compare_scores.build_manual_review_decision_trace_artifact({
+            "ranked_phages": [{
+                "phage_id": candidate,
+                "claim_spec_contract": {
+                    "material_claim_specs": [{"claim_id": leaf}],
+                },
+                "score_reliability_external": {
+                    "manual_review_required": True,
+                },
+            }],
+            "post_fulltext_candidate_trace": {
+                "records": [{
+                    "claim_id": leaf,
+                    "primary_leaf_claim_id": leaf,
+                    "terminal_fate": "manual_review",
+                    "evidence_id": canonical_id,
+                    "manual_review_triggers": [{
+                        "evidence_id": canonical_id,
+                        "target_claim": leaf,
+                    }],
+                }],
+            },
+            "literature_database_proof_rows": [{
+                "candidate_name": candidate,
+                "claim_id": leaf,
+                "canonical_evidence_id": "legacy-trigger",
+                "manual_review_triggered": True,
+            }],
+        })
+        row = trace["candidates"][0]
+        self.assertTrue(row["manual_review_required"])
+        self.assertEqual(
+            [record["evidence_id"] for record in row["canonical_manual_review_records"]],
+            [canonical_id],
+        )
+        self.assertEqual(row["proof_row_triggers"], [])
+
     @staticmethod
     def database_request(leaf, claim_type="lifestyle_safety", screen=None):
         return {

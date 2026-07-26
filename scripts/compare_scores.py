@@ -3851,15 +3851,23 @@ def external_score_leaf_validation_for_phage(phage):
     return external_validation_for_phage(score_view)
 
 
-def score_critical_post_fulltext_records(records):
-    """Exclude optional host/therapy terminal outcomes from genomic reliability."""
+def score_critical_post_fulltext_records(records, phage=None):
+    """Return canonical terminal records for schema-declared material score leaves."""
+    material_leaf_ids = {
+        str(spec.get("claim_id"))
+        for spec in (claim_spec_contract_from_phage(phage or {}).get("material_claim_specs") or [])
+        if spec.get("claim_id")
+    }
     result = []
     for record in records or []:
-        leaf_id = record.get("primary_leaf_claim_id") or record.get("leaf_claim_id")
+        leaf_id = (
+            record.get("primary_leaf_claim_id")
+            or record.get("leaf_claim_id")
+            or record.get("claim_id")
+        )
         claim_id = record.get("claim_id")
-        if canonical_claim_priority(
-            score_leaf_claim_type(leaf_id) if leaf_id else None,
-            claim_id,
+        if str(leaf_id or "") in material_leaf_ids or canonical_claim_priority(
+            score_leaf_claim_type(leaf_id) if leaf_id else None, claim_id
         ).get("score_leaf"):
             result.append(record)
     return result
@@ -4145,9 +4153,11 @@ def score_reliability_external(phage):
     reasons = confidence_cap_reasons_for_phage(phage, external, traceability)
 
     external_status = external.get("status")
-    manual_review_required = False
     manual_review_triggers = []
-    post_fulltext_records = score_critical_post_fulltext_records(phage.get("_post_fulltext_records") or [])
+    post_fulltext_records = score_critical_post_fulltext_records(
+        phage.get("_post_fulltext_records") or [],
+        phage,
+    )
     post_fulltext_manual_records = [
         record for record in post_fulltext_records
         if record.get("terminal_fate") == "manual_review"
@@ -4159,21 +4169,8 @@ def score_reliability_external(phage):
         )
         or []
     )
-    if pending_material_review_items:
-        manual_review_required = True
-        manual_review_triggers.extend(
-            item.get("trigger") or {
-                "evidence_id": item.get("evidence_id"),
-                "source_title": item.get("source_title"),
-                "trigger_reason": (
-                    "material applicability/full-text review remains pending"
-                ),
-                "evidence_level": True,
-            }
-            for item in pending_material_review_items
-        )
+    manual_review_required = bool(post_fulltext_manual_records)
     if post_fulltext_manual_records:
-        manual_review_required = True
         manual_review_triggers.extend(
             trigger
             for record in post_fulltext_manual_records
@@ -4184,20 +4181,14 @@ def score_reliability_external(phage):
         reliability_status = "contradicted"
         confidence = min(0.35, 1.0 - literature_confidence)
         confidence_in_disproof = max(0.9, literature_confidence)
-        manual_review_triggers = [
-            manual_review_trigger_from_evidence_item(item)
-            for item in external.get("contradicting_literature", []) or []
-        ]
-        manual_review_required = True
     elif external_status == "weakened":
-        reliability_status = "manual_review_required"
+        reliability_status = (
+            "manual_review_required"
+            if manual_review_required
+            else "weakened_external_evidence"
+        )
         confidence = min(0.55, max(0.3, literature_confidence))
         confidence_in_disproof = 0.0
-        manual_review_triggers = external.get("weakening_triggers") or [
-            manual_review_trigger_from_evidence_item(item)
-            for item in external.get("weakened_literature", []) or []
-        ]
-        manual_review_required = True
     elif external_status == "externally_supported":
         confidence = literature_confidence
         confidence_in_disproof = 0.0
@@ -4332,10 +4323,6 @@ def score_reliability_external(phage):
             str(record.get("evidence_id"))
             for record in post_fulltext_manual_records
             if record.get("evidence_id")
-        } | {
-            str(item.get("evidence_id"))
-            for item in pending_material_review_items
-            if item.get("evidence_id")
         }),
         "pending_material_review_items": pending_material_review_items,
         "post_fulltext_manual_review_record_count": len(post_fulltext_manual_records),
@@ -8689,21 +8676,63 @@ def build_post_fulltext_candidate_trace_artifact(final):
             )
             manual_review_triggers = []
             if terminal_fate == "manual_review":
+                representative_proof = next(iter(matching), {})
+                exact_finding = first_present(
+                    representative_proof.get("judgment_passage"),
+                    representative_proof.get("snippet_or_finding"),
+                    representative_proof.get("exact_snippet_or_concise_finding"),
+                    record.get("full_text"),
+                    record.get("abstract"),
+                    record.get("snippet"),
+                    record.get("title"),
+                )
+                identity_applicability_reason = first_present(
+                    representative_proof.get("identity_limitations"),
+                    representative_proof.get("route_reason"),
+                    representative_proof.get("manual_review_reason"),
+                    final_rejection_reason,
+                )
+                required_next_action = (
+                    "retrieve_or_inspect_full_text"
+                    if failed_fulltext or not checked
+                    else "resolve_identity_or_claim_applicability"
+                )
                 for proof in matching:
                     if not (proof.get("manual_review_triggered") or proof.get("status_effect") == "manual_review_required"):
                         continue
                     manual_review_triggers.append({
                         "claim_id": proof.get("claim_id") or record.get("triggered_by_claim_id"),
+                        "candidate": record.get("candidate_id") or str(record.get("triggered_by_claim_id") or "").split("_", 1)[0],
+                        "target_claim": proof.get("claim_id") or record.get("triggered_by_claim_id"),
                         "evidence_id": evidence_id,
                         "source_title": record.get("title"),
+                        "exact_passage_or_finding": first_present(
+                            proof.get("judgment_passage"),
+                            proof.get("snippet_or_finding"),
+                            exact_finding,
+                        ),
+                        "identity_applicability_reason": first_present(
+                            proof.get("identity_limitations"),
+                            proof.get("route_reason"),
+                            proof.get("manual_review_reason"),
+                            identity_applicability_reason,
+                        ),
+                        "required_next_action": required_next_action,
+                        "current_status": terminal_fate,
                         "trigger_reason": proof.get("manual_review_reason") or final_rejection_reason,
                         "evidence_level": True,
                     })
                 if not manual_review_triggers:
                     manual_review_triggers.append({
                         "claim_id": record.get("triggered_by_claim_id"),
+                        "candidate": record.get("candidate_id") or str(record.get("triggered_by_claim_id") or "").split("_", 1)[0],
+                        "target_claim": record.get("triggered_by_claim_id"),
                         "evidence_id": evidence_id,
                         "source_title": record.get("title"),
+                        "exact_passage_or_finding": exact_finding,
+                        "identity_applicability_reason": identity_applicability_reason,
+                        "required_next_action": required_next_action,
+                        "current_status": terminal_fate,
                         "trigger_reason": final_rejection_reason or "post_fulltext_manual_review_required",
                         "evidence_level": True,
                     })
@@ -22788,19 +22817,46 @@ def build_literature_target_trace_artifact(final):
 def build_manual_review_decision_trace_artifact(final):
     rows = []
     proof_rows = final.get("literature_database_proof_rows") or []
+    post_records = (final.get("post_fulltext_candidate_trace") or {}).get("records") or []
     by_candidate = {}
     for proof in proof_rows:
         by_candidate.setdefault(proof_row_candidate(proof), []).append(proof)
     for phage in final.get("ranked_phages", []) or []:
         candidate = phage.get("phage_id")
         reliability = phage.get("score_reliability_external") or {}
-        triggers = reliability.get("manual_review_triggers") or []
+        material_leaf_ids = {
+            str(spec.get("claim_id"))
+            for spec in (phage.get("claim_spec_contract") or {}).get("material_claim_specs") or []
+            if spec.get("claim_id")
+        }
+        canonical_manual_records = [
+            record for record in post_records
+            if record.get("terminal_fate") == "manual_review"
+            and str(record.get("claim_id") or "").startswith(f"{candidate}_")
+            and str(
+                record.get("primary_leaf_claim_id")
+                or record.get("leaf_claim_id")
+                or record.get("claim_id")
+                or ""
+            ) in material_leaf_ids
+        ]
+        canonical_manual_ids = {
+            str(record.get("evidence_id"))
+            for record in canonical_manual_records
+            if record.get("evidence_id")
+        }
+        triggers = [
+            trigger
+            for record in canonical_manual_records
+            for trigger in (record.get("manual_review_triggers") or [])
+        ]
         proof_triggers = [
             proof for proof in by_candidate.get(candidate, [])
             if proof.get("manual_review_triggered")
+            and str(artifact_record_id(proof) or "") in canonical_manual_ids
         ]
         downgrade_reasons = []
-        if triggers and not proof_triggers and reliability.get("manual_review_required") is not True:
+        if canonical_manual_records and reliability.get("manual_review_required") is not True:
             downgrade_reasons.append("manual_review_source_not_renderable_or_no_longer_loaded")
         removed_or_downgraded = []
         for proof in by_candidate.get(candidate, []):
@@ -22859,12 +22915,13 @@ def build_manual_review_decision_trace_artifact(final):
             })
         rows.append({
             "candidate": candidate,
-            "manual_review_required": bool(reliability.get("manual_review_required") or triggers or proof_triggers),
+            "manual_review_required": bool(canonical_manual_records),
+            "canonical_manual_review_records": canonical_manual_records,
             "reported_triggers": triggers,
             "proof_row_triggers": proof_triggers,
             "removed_or_downgraded_triggers": removed_or_downgraded,
             "downgrade_reasons": sorted(set(downgrade_reasons)),
-            "decision": "manual_review_required" if (reliability.get("manual_review_required") or triggers or proof_triggers) else "no_manual_review_trigger",
+            "decision": "manual_review_required" if canonical_manual_records else "no_manual_review_trigger",
         })
     return {
         "trace_version": "2026-07-09.manual-review-decision-trace-v1",
