@@ -159,6 +159,91 @@ class Issue117P0ExecutionTests(unittest.TestCase):
         audit.assert_called_once()
         self.assertTrue(result["clear_for_replan"])
 
+    def test_exhausted_llm_backlog_is_deferred_before_required_replan(self):
+        args = argparse.Namespace(outputs_dir="/tmp/out")
+        gate = {
+            "pending": [{
+                "sample": "FuturePhage",
+                "claim_id": "FuturePhage_LIFECYCLE_BEHAVIOUR",
+                "state": "retryable_judgment_failure",
+            }],
+            "clear_for_replan": False,
+        }
+        refreshed = {
+            "pending": [
+                {
+                    "sample": "FuturePhage",
+                    "claim_id": "FuturePhage_LIFECYCLE_BEHAVIOUR",
+                    "state": "non_executable_judgment_failure",
+                },
+                {
+                    "sample": "FuturePhage",
+                    "claim_id": "FuturePhage_LIFECYCLE_BEHAVIOUR",
+                    "state": "claim_judgment_pending",
+                },
+            ],
+            "clear_for_replan": False,
+        }
+        score = Path("/tmp/FuturePhage_score.json")
+        with mock.patch.object(
+            run_evidence_pipeline.fetch_papers,
+            "process_pending_fulltext_actions",
+            return_value={"attempted": 0, "obtained": 0, "remaining": 0},
+        ), mock.patch.object(
+            run_evidence_pipeline,
+            "sample_from_score",
+            return_value="FuturePhage",
+        ), mock.patch.object(
+            run_evidence_pipeline,
+            "run_audit_phase",
+            return_value={"completed": [{"sample": "FuturePhage"}], "failures": [], "timing": []},
+        ), mock.patch.object(
+            run_evidence_pipeline,
+            "evidence_processing_backlog",
+            return_value=refreshed,
+        ), mock.patch.object(
+            run_evidence_pipeline.evidence_audit,
+            "live_llm_budget_stop_reason",
+            return_value="llm_timeout_hard_stop_reached",
+        ):
+            result = run_evidence_pipeline.process_evidence_processing_backlog(
+                args,
+                gate,
+                {"completed": []},
+                {str(score): score},
+            )
+
+        self.assertTrue(result["clear_for_replan"])
+        self.assertEqual(result["blocking_pending_after"], [])
+        self.assertEqual(len(result["deferred_non_executable_judgments"]), 2)
+        self.assertTrue(all(
+            item["execution_state"] == "deferred_technical_blocker"
+            for item in result["deferred_non_executable_judgments"]
+        ))
+
+    def test_exhausted_llm_does_not_defer_executable_fulltext_work(self):
+        blocking, deferred = run_evidence_pipeline.partition_non_executable_llm_backlog([
+            {
+                "sample": "FuturePhage",
+                "claim_id": "FuturePhage_LIFECYCLE_BEHAVIOUR",
+                "state": "claim_judgment_pending",
+            },
+            {
+                "sample": "FuturePhage",
+                "claim_id": "FuturePhage_LIFECYCLE_BEHAVIOUR",
+                "state": "pending_fulltext_action",
+            },
+        ], "llm_timeout_hard_stop_reached")
+
+        self.assertEqual(
+            [item["state"] for item in blocking],
+            ["pending_fulltext_action"],
+        )
+        self.assertEqual(
+            [item["state"] for item in deferred],
+            ["claim_judgment_pending"],
+        )
+
     def test_backend_reuse_is_blocked_by_pending_judgment(self):
         with tempfile.TemporaryDirectory() as tmp:
             outputs = Path(tmp)

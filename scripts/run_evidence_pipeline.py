@@ -432,6 +432,7 @@ def evidence_processing_backlog(outputs_dir: Path, targeted_fetch_phase: dict):
         "unjudged_material_applicability": 0,
         "unjudged_material_passage": 0,
         "retryable_judgment_failure": 1,
+        "non_executable_judgment_failure": 1,
         "unresolved_manual_review": 2,
         "required_fulltext_unfinished": 3,
         "fulltext_attempt_pending": 3,
@@ -452,6 +453,35 @@ def evidence_processing_backlog(outputs_dir: Path, targeted_fetch_phase: dict):
         "clear_for_replan": not deduplicated,
         "policy": "process_exact_identity_records_then_fulltexts_then_passages_then_judgments_before_next_query_plan",
     }
+
+
+LLM_DEPENDENT_BACKLOG_STATES = {
+    "claim_judgment_pending",
+    "retryable_judgment_failure",
+    "non_executable_judgment_failure",
+    "unjudged_material_applicability",
+    "unjudged_material_passage",
+    "unresolved_manual_review",
+}
+
+
+def partition_non_executable_llm_backlog(pending, llm_stop_reason):
+    """Keep exhausted LLM work visible without starving other leaf actions."""
+    pending = list(pending or [])
+    if not llm_stop_reason:
+        return pending, []
+    blocking = []
+    deferred = []
+    for item in pending:
+        if item.get("state") in LLM_DEPENDENT_BACKLOG_STATES:
+            deferred.append({
+                **item,
+                "execution_state": "deferred_technical_blocker",
+                "technical_blocker_reason": llm_stop_reason,
+            })
+        else:
+            blocking.append(item)
+    return blocking, deferred
 
 
 def sha256_file(path: Path):
@@ -587,8 +617,10 @@ def audit_backend_pending_work(outputs_dir: Path, sample: str, manifest: dict | 
                 or item.get("paper_json_route")
                 or ""
             )
-            if status in {"timeout_retryable", "technical_error"}:
+            if status in {"timeout_retryable", "technical_error", "error"}:
                 pending.append({"state": "retryable_judgment_failure", "claim_id": claim.get("claim_id")})
+            elif status in {"timeout_exhausted", "skipped_runtime_budget"}:
+                pending.append({"state": "non_executable_judgment_failure", "claim_id": claim.get("claim_id")})
             elif (
                 route not in {"does_not_address_score_claim", "rejected_for_this_claim"}
                 and (
@@ -655,6 +687,11 @@ def process_evidence_processing_backlog(args, gate: dict, targeted_fetch_phase: 
         {"skipped": True, "completed": [], "failures": [], "timing": []}
     )
     refreshed = evidence_processing_backlog(Path(args.outputs_dir), targeted_fetch_phase)
+    llm_stop_reason = evidence_audit.live_llm_budget_stop_reason()
+    blocking_pending, deferred_judgments = partition_non_executable_llm_backlog(
+        refreshed.get("pending") or [],
+        llm_stop_reason,
+    )
     return {
         "priority_order": [
             "unjudged_relevant_passages", "retryable_judgment_failures", "manual_review_candidates",
@@ -666,7 +703,10 @@ def process_evidence_processing_backlog(args, gate: dict, targeted_fetch_phase: 
         "audit_phase": audit_phase,
         "pending_before": list(gate.get("pending") or []),
         "pending_after": list(refreshed.get("pending") or []),
-        "clear_for_replan": bool(refreshed.get("clear_for_replan")),
+        "blocking_pending_after": blocking_pending,
+        "deferred_non_executable_judgments": deferred_judgments,
+        "llm_stop_reason": llm_stop_reason,
+        "clear_for_replan": not blocking_pending,
     }
 
 
