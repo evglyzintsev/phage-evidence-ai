@@ -362,6 +362,7 @@ def evidence_processing_backlog(outputs_dir: Path, targeted_fetch_phase: dict):
         backend = load_json_file(Path(audit_output_paths(outputs_dir, sample)["backend_json"])) or {}
         judged_titles = set()
         resolved_claim_ids = set()
+        pending_claim_ids = set()
         for claim in backend.get("claim_audits") or []:
             consistency_status = str(
                 (claim.get("paper_json_consistency") or {}).get("status")
@@ -371,6 +372,21 @@ def evidence_processing_backlog(outputs_dir: Path, targeted_fetch_phase: dict):
             if consistency_status in {"supports", "weakens", "contradicts"}:
                 resolved_claim_ids.add(str(claim.get("claim_id") or ""))
             for item in (claim.get("paper_evidence_used") or []):
+                item_route = str(
+                    item.get("llm_paper_json_route")
+                    or item.get("deterministic_paper_json_route")
+                    or item.get("paper_json_route")
+                    or ""
+                )
+                if (
+                    item_route not in {"does_not_address_score_claim", "rejected_for_this_claim"}
+                    and (
+                        item.get("judgment_pending")
+                        or item.get("ambiguous_material_applicability")
+                        or item.get("applicability_judgment_status") == "pending"
+                    )
+                ):
+                    pending_claim_ids.add(str(claim.get("claim_id") or ""))
                 title = str(item.get("source_title") or item.get("title") or "").strip().lower()
                 route = str(item.get("llm_paper_json_route") or item.get("deterministic_paper_json_route") or item.get("paper_json_route") or "")
                 if title and route in {
@@ -378,6 +394,7 @@ def evidence_processing_backlog(outputs_dir: Path, targeted_fetch_phase: dict):
                     "does_not_address_score_claim", "rejected_for_this_claim",
                 }:
                     judged_titles.add(title)
+        resolved_claim_ids -= pending_claim_ids
         for record in metadata.get("records") or []:
             screen = record.get("pre_pdf_screen") or {}
             if not screen.get("metadata_identity_pass"):
@@ -412,9 +429,11 @@ def evidence_processing_backlog(outputs_dir: Path, targeted_fetch_phase: dict):
         for item in audit_backend_pending_work(outputs_dir, sample, saved_manifest):
             pending.append({"sample": sample, **item})
     priority = {
+        "unjudged_material_applicability": 0,
         "unjudged_material_passage": 0,
         "retryable_judgment_failure": 1,
         "unresolved_manual_review": 2,
+        "required_fulltext_unfinished": 3,
         "fulltext_attempt_pending": 3,
         "pending_fulltext_action": 3,
         "citation_chain_pending": 4,
@@ -562,8 +581,34 @@ def audit_backend_pending_work(outputs_dir: Path, sample: str, manifest: dict | 
             continue
         for item in claim.get("paper_evidence_used") or []:
             status = str(item.get("judgment_status") or item.get("llm_status") or "")
+            route = str(
+                item.get("llm_paper_json_route")
+                or item.get("deterministic_paper_json_route")
+                or item.get("paper_json_route")
+                or ""
+            )
             if status in {"timeout_retryable", "technical_error"}:
                 pending.append({"state": "retryable_judgment_failure", "claim_id": claim.get("claim_id")})
+            elif (
+                route not in {"does_not_address_score_claim", "rejected_for_this_claim"}
+                and (
+                    item.get("judgment_pending")
+                    or item.get("ambiguous_material_applicability")
+                    or item.get("applicability_judgment_status") == "pending"
+                )
+            ):
+                pending.append({"state": "unjudged_material_applicability", "claim_id": claim.get("claim_id")})
+            elif (
+                route not in {"does_not_address_score_claim", "rejected_for_this_claim"}
+                and
+                item.get("full_text_review_required")
+                and not item.get("fulltext_checked")
+                and not item.get("pdf_or_fulltext_checked")
+                and item.get("fulltext_terminal_fate") not in {
+                    "terminal_fulltext_unavailable", "terminal_unavailable",
+                }
+            ):
+                pending.append({"state": "required_fulltext_unfinished", "claim_id": claim.get("claim_id")})
             elif item.get("manual_review_required") and not item.get("llm_verdict_consumed"):
                 pending.append({"state": "unresolved_manual_review", "claim_id": claim.get("claim_id")})
             elif (
@@ -581,13 +626,17 @@ def audit_backend_pending_work(outputs_dir: Path, sample: str, manifest: dict | 
         screen = record.get("pre_pdf_screen") or {}
         attempts = record.get("download_attempts") or record.get("fulltext_attempts") or record.get("html_fulltext_attempts") or []
         obtained = record.get("full_text_downloaded") or record.get("local_fulltext_path") or record.get("local_pdf_path")
-        if screen.get("selected_for_expensive_fulltext") and not (attempts or obtained):
+        terminal = record.get("fulltext_terminal_fate") in {
+            "terminal_fulltext_unavailable", "terminal_unavailable",
+        }
+        if screen.get("selected_for_expensive_fulltext") and not (attempts or obtained or terminal):
             pending.append({"state": "pending_fulltext_action", "record_title": record.get("title")})
     return pending
 
 
 def process_evidence_processing_backlog(args, gate: dict, targeted_fetch_phase: dict, score_file_by_path: dict):
     """Drain retrieved evidence before any controller is allowed to search again."""
+    judgment_capacity = ensure_judgment_capacity_for_pending_ambiguity(args, gate.get("pending") or [])
     fulltext_results = []
     for completed in (targeted_fetch_phase or {}).get("completed") or []:
         metadata_path = Path(completed.get("archive_dir") or completed.get("auto_evidence_dir") or "") / "metadata.json"
@@ -613,6 +662,7 @@ def process_evidence_processing_backlog(args, gate: dict, targeted_fetch_phase: 
             "new_searches", "optional_ranking_or_therapy_work",
         ],
         "fulltext_results": fulltext_results,
+        "judgment_capacity": judgment_capacity,
         "audit_phase": audit_phase,
         "pending_before": list(gate.get("pending") or []),
         "pending_after": list(refreshed.get("pending") or []),
@@ -620,7 +670,48 @@ def process_evidence_processing_backlog(args, gate: dict, targeted_fetch_phase: 
     }
 
 
-def audit_can_skip(outputs_dir: Path, sample: str, manifest: dict):
+def ensure_judgment_capacity_for_pending_ambiguity(args, pending_work):
+    """Repair a zero soft allocation only for eligible material ambiguity.
+
+    This never enables an LLM the caller disabled and never increases a hard
+    global limit.  It merely prevents a requested, available judge from being
+    starved by an accidental per-claim zero while real ambiguity is pending.
+    """
+    eligible = any(
+        item.get("state") in {
+            "unjudged_material_applicability", "unjudged_material_passage",
+            "unresolved_manual_review", "retryable_judgment_failure",
+        }
+        for item in pending_work or []
+    )
+    llm_requested = bool(getattr(args, "use_llm_judge", False) or getattr(args, "use_qwen8_judge", False))
+    explicitly_disabled = bool(getattr(args, "disable_llm_judge", False))
+    global_remaining = int(getattr(args, "max_live_llm_calls_total", 0) or 0) > 0
+    before = int(getattr(args, "max_llm_calls_per_claim", 0) or 0)
+    repaired = bool(eligible and llm_requested and not explicitly_disabled and global_remaining and before == 0)
+    if repaired:
+        args.max_llm_calls_per_claim = 1
+        args.max_llm_judgments_per_claim = max(
+            1, int(getattr(args, "max_llm_judgments_per_claim", 0) or 0)
+        )
+        args.resolved_resource_policy = resolved_research_resource_policy(args)
+    return {
+        "eligible_ambiguous_material_evidence": eligible,
+        "llm_requested": llm_requested,
+        "explicitly_disabled": explicitly_disabled,
+        "global_live_budget_remaining": global_remaining,
+        "judgment_attempts_before": before,
+        "judgment_attempts_after": int(getattr(args, "max_llm_calls_per_claim", 0) or 0),
+        "soft_allocation_repaired": repaired,
+        "reason": (
+            "eligible_ambiguity_with_requested_judge_and_global_budget"
+            if repaired else
+            "no_eligible_repair_condition"
+        ),
+    }
+
+
+def audit_manifest_matches(outputs_dir: Path, sample: str, manifest: dict):
     manifest_path = manifest_path_for_sample(outputs_dir, sample)
     backend_path = Path(audit_output_paths(outputs_dir, sample)["backend_json"])
     if not manifest_path.exists() or not backend_path.exists():
@@ -632,7 +723,14 @@ def audit_can_skip(outputs_dir: Path, sample: str, manifest: dict):
     comparable = dict(previous)
     comparable.pop("generated_at_utc", None)
     comparable.pop("audit_outputs", None)
-    return comparable == manifest and not audit_backend_pending_work(outputs_dir, sample, manifest)
+    return comparable == manifest
+
+
+def audit_can_skip(outputs_dir: Path, sample: str, manifest: dict):
+    return (
+        audit_manifest_matches(outputs_dir, sample, manifest)
+        and not audit_backend_pending_work(outputs_dir, sample, manifest)
+    )
 
 
 def write_run_manifest(outputs_dir: Path, sample: str, manifest: dict):
@@ -4037,9 +4135,10 @@ def rewrite_targeted_plans_after_dedup(samples, unique_query_pairs, duplicate_re
             targets_by_primary.setdefault(primary_slot, set()).add(target_leaf)
     for slot_id, target_leaves in targets_by_primary.items():
         if slot_id in kept_by_slot:
+            primary_leaf = kept_by_slot[slot_id].get("primary_leaf_claim_id") or kept_by_slot[slot_id].get("leaf_claim_id")
             kept_by_slot[slot_id]["target_leaf_claim_ids"] = sorted(set(
                 kept_by_slot[slot_id].get("target_leaf_claim_ids") or []
-            ) | target_leaves)
+            ) | target_leaves | ({primary_leaf} if primary_leaf else set()))
 
     for sample_plan in samples:
         plan_name = sample_plan.get("targeted_query_plan")
@@ -4053,6 +4152,7 @@ def rewrite_targeted_plans_after_dedup(samples, unique_query_pairs, duplicate_re
         rewritten_requests = []
         for request in payload.get("requests", []) or []:
             kept_queries = []
+            reused_query_slots = []
             for raw_query in request.get("suggested_queries", []) or []:
                 query = dict(raw_query) if isinstance(raw_query, dict) else {
                     "europe_pmc_query": str(raw_query or ""),
@@ -4075,6 +4175,12 @@ def rewrite_targeted_plans_after_dedup(samples, unique_query_pairs, duplicate_re
                     continue
                 rejection = rejection_by_slot.get(slot_id)
                 if rejection:
+                    reused_query_slots.append({
+                        "slot_id": slot_id,
+                        "primary_slot_id": rejection.get("primary_slot_id"),
+                        "logical_query_id": rejection.get("logical_query_id"),
+                        "reason": rejection.get("reason") or "candidate_wide_duplicate_query",
+                    })
                     planned_slot_records.append({
                         "slot_id": slot_id,
                         "claim_id": rejection.get("claim_id") or request.get("claim_id"),
@@ -4098,11 +4204,26 @@ def rewrite_targeted_plans_after_dedup(samples, unique_query_pairs, duplicate_re
                     })
             if kept_queries:
                 rewritten_requests.append({**request, "suggested_queries": kept_queries})
+            elif reused_query_slots:
+                # Preserve the claim-level request and its independent
+                # judgment target while executing no duplicate backend call.
+                # The primary query carries this leaf in
+                # target_leaf_claim_ids, so accepted records can be judged
+                # separately for both claims.
+                rewritten_requests.append({
+                    **request,
+                    "suggested_queries": [],
+                    "retrieval_reused": True,
+                    "retrieval_reuse_slots": reused_query_slots,
+                    "retrieval_reuse_reason": "compatible_candidate_domain_purpose_strategy_query",
+                })
         payload["requests"] = rewritten_requests
         path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
         sample_plan["requests"] = rewritten_requests
         sample_plan["high_priority_fetchable_request_count"] = len(rewritten_requests)
-        sample_plan["external_fetch_required"] = bool(rewritten_requests)
+        sample_plan["external_fetch_required"] = any(
+            request.get("suggested_queries") for request in rewritten_requests
+        )
     return planned_slot_records
 
 
@@ -5329,11 +5450,16 @@ def run_targeted_fetch_phase(args, evidence_need_plan: dict, score_file_by_path:
     database_completed = []
     database_failures = []
     database_artifact_dir = Path(args.outputs_dir) / "targeted_genome_database_metadata"
+    database_reference_cache = {}
     for job in database_jobs:
         request = job["request"]
         query = next(iter(request.get("suggested_queries") or []), {})
         try:
-            result = genome_database.execute_database_request(request, database_artifact_dir)
+            result = genome_database.execute_database_request(
+                request,
+                database_artifact_dir,
+                reference_cache=database_reference_cache,
+            )
             manifest_path, attempt = append_database_attempt(
                 Path(args.outputs_dir),
                 job["sample"],
@@ -5350,6 +5476,9 @@ def run_targeted_fetch_phase(args, evidence_need_plan: dict, score_file_by_path:
                 "fetch_attempt_manifest": str(manifest_path),
                 "terminal_reason": result.get("terminal_reason"),
                 "backend_requests_executed": len(result.get("backend_requests") or []),
+                "reference_artifact_id": result.get("reference_artifact_id"),
+                "database_cache_reused": bool(result.get("database_cache_reused")),
+                "backend_calls_avoided": int(result.get("backend_calls_avoided") or 0),
                 "attempt_id": attempt.get("canonical_record_id"),
             })
         except Exception as exc:
@@ -5475,6 +5604,12 @@ def run_targeted_fetch_phase(args, evidence_need_plan: dict, score_file_by_path:
         "database_failed_count": len(database_failures),
         "database_completed": database_completed,
         "database_failures": database_failures,
+        "database_runtime_metrics": {
+            "unique_reference_fetches": sum(1 for row in database_completed if not row.get("database_cache_reused")),
+            "reference_cache_reuses": sum(1 for row in database_completed if row.get("database_cache_reused")),
+            "backend_calls_avoided": sum(int(row.get("backend_calls_avoided") or 0) for row in database_completed),
+            "backend_requests_executed": sum(int(row.get("backend_requests_executed") or 0) for row in database_completed),
+        },
         "reaudit_score_files": sorted(set(reaudit_score_files)),
     }
 
@@ -5803,7 +5938,11 @@ def final_validation_reuse_row(args, score_file: Path, reusable: dict):
     use_llm_judge = args.use_llm_judge or args.use_qwen8_judge
     llm_judge_model = QWEN8_JUDGE_MODEL if args.use_qwen8_judge else args.llm_judge_model
     manifest = build_run_manifest(args, score_file, sample, use_llm_judge, llm_judge_model)
-    if not reusable or not audit_backend_is_current(outputs_dir, sample, manifest):
+    # A full audit already completed in this run is reusable even when its
+    # scientific result is pending. Re-running the identical audit cannot
+    # resolve that state and only wastes parsing/judgment time. Future runs
+    # still use audit_can_skip(), which rejects pending cached backends.
+    if not reusable or not audit_manifest_matches(outputs_dir, sample, manifest):
         return None
 
     request_consistency = audit_request_consistency(outputs_dir, sample)
@@ -5874,7 +6013,7 @@ def run_final_validation_phase(
         reused = final_validation_reuse_row(args, score_file, reusable_full_audits.get(sample))
         if reused:
             completed, timing = reused
-            print(f"Reusing current post-fetch full audit for final validation of {sample}.")
+            print(f"Reusing current {reusable_full_audits.get(sample, {}).get('stage', 'full audit')} for final validation of {sample}.")
             reused_completed.append(completed)
             reused_timing.append(timing)
         else:
@@ -7303,7 +7442,79 @@ def run_pipeline(args):
     reusable_post_fetch_full_audits = {}
     prior_iteration_outcomes = {}
 
+    # Existing accepted records are work already paid for.  Drain their
+    # full-text/applicability queue before generating the first new query.
+    existing_evidence_phase = {"completed": []}
+    existing_evidence_score_files = []
+    base_dir = Path(args.reports_dir).resolve().parent
+    for score_file in scoped_score_files:
+        sample = sample_from_score(score_file)
+        metadata_path = metadata_file_for_sample(base_dir, sample)
+        if metadata_path.exists():
+            metadata_payload = load_json_file(metadata_path) or {}
+            if not (metadata_payload.get("records") or metadata_payload.get("accepted_records")):
+                continue
+            existing_evidence_score_files.append(score_file)
+            existing_evidence_phase["completed"].append({
+                "sample": sample,
+                "archive_dir": str(metadata_path.parent),
+                "auto_evidence_dir": str(metadata_path.parent),
+                "loaded_or_reused": "reused",
+            })
+    if existing_evidence_score_files:
+        existing_evidence_audit = run_audit_phase(
+            args,
+            existing_evidence_score_files,
+            phase_name="existing_evidence_audit",
+            force=False,
+            audit_mode="full",
+        )
+        summary["phases"]["existing_evidence_audit"] = existing_evidence_audit
+        timing_rows.extend(existing_evidence_audit.get("timing") or [])
+        for completed_audit in existing_evidence_audit.get("completed") or []:
+            if not completed_audit.get("skipped") and not completed_audit.get("skipped_unchanged_sample"):
+                reusable_post_fetch_full_audits[completed_audit.get("sample")] = {
+                    "stage": "existing_evidence_audit",
+                    "completed": completed_audit,
+                }
+    initial_processing_gate = evidence_processing_backlog(outputs_dir, existing_evidence_phase)
+    initial_processing_gate["iteration"] = 0
+    iterative_state["evidence_processing_priority"].append(initial_processing_gate)
+    if not initial_processing_gate["clear_for_replan"]:
+        initial_backlog_result = process_evidence_processing_backlog(
+            args, initial_processing_gate, existing_evidence_phase, score_file_by_path,
+        )
+        iterative_state.setdefault("backlog_processing", []).append({
+            "iteration": 0,
+            **initial_backlog_result,
+        })
+        timing_rows.extend((initial_backlog_result.get("audit_phase") or {}).get("timing") or [])
+        for completed_audit in (initial_backlog_result.get("audit_phase") or {}).get("completed") or []:
+            if not completed_audit.get("skipped") and not completed_audit.get("skipped_unchanged_sample"):
+                reusable_post_fetch_full_audits[completed_audit.get("sample")] = {
+                    "stage": "backlog_judgment_audit",
+                    "completed": completed_audit,
+                }
+        if not initial_backlog_result["clear_for_replan"]:
+            iterative_state["stop_reason"] = "existing_evidence_processing_incomplete"
+            iterative_state["pending_evidence_processing"] = initial_backlog_result["pending_after"]
+
     for iteration in range(1, max_iterations + 1):
+        if iterative_state.get("stop_reason") == "existing_evidence_processing_incomplete":
+            summary["phases"]["evidence_need_plan"] = {
+                "skipped": True,
+                "reason": "Existing evidence must reach a terminal applicability/full-text judgment before new searching.",
+                "iteration": iteration,
+                "targeted_fetch_required_count": 0,
+                "query_deduplication": {},
+            }
+            summary["phases"]["targeted_fetch"] = {
+                "skipped": True,
+                "reason": "new_search_paused_for_existing_evidence_processing",
+                "completed": [],
+                "failures": [],
+            }
+            break
         if iteration > base_max_iterations and iterative_state.get("adaptive_extension_granted"):
             args.max_records_per_iteration = int(getattr(args, "adaptive_max_records_per_iteration", 8) or 8)
             args.max_records_per_claim = int(getattr(args, "adaptive_max_records_per_iteration", 8) or 8)
@@ -7517,6 +7728,12 @@ def run_pipeline(args):
                 **backlog_result,
             })
             timing_rows.extend((backlog_result.get("audit_phase") or {}).get("timing") or [])
+            for completed_audit in (backlog_result.get("audit_phase") or {}).get("completed") or []:
+                if not completed_audit.get("skipped") and not completed_audit.get("skipped_unchanged_sample"):
+                    reusable_post_fetch_full_audits[completed_audit.get("sample")] = {
+                        "stage": "backlog_judgment_audit",
+                        "completed": completed_audit,
+                    }
             if not backlog_result["clear_for_replan"]:
                 # New searching remains paused, but the pipeline continues to
                 # final validation/reporting with an explicit technical work

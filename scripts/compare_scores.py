@@ -1121,6 +1121,33 @@ def evidence_judgment_from_row(row, evidence_id):
         "weakens_score_claim": "weakens",
         "contradicts_score_claim": "contradicts",
     }
+    applicability_pending = bool(
+        row.get("judgment_pending")
+        or row.get("ambiguous_material_applicability")
+        or row.get("applicability_judgment_status") == "pending"
+    )
+    fulltext_unfinished = bool(
+        row.get("full_text_review_required")
+        and not row.get("fulltext_checked")
+        and not row.get("pdf_or_fulltext_checked")
+        and row.get("fulltext_terminal_fate") not in {
+            "terminal_fulltext_unavailable", "terminal_unavailable", "not_required_abstract_sufficient",
+        }
+    )
+    if applicability_pending or fulltext_unfinished:
+        return {
+            "verdict": "does_not_address",
+            "judgment_method": None,
+            "passage_ids": [],
+            "judgment_event_id": None,
+            "reason": (
+                "material applicability judgment is pending"
+                if applicability_pending else
+                "required full-text retrieval has neither completed nor reached a terminal unavailable state"
+            ),
+            "passage": passage,
+            "consumed": False,
+        }
     # An explicit existing event is trusted only when it is complete.  This
     # lets imported, already judged evidence retain its provenance while
     # keeping malformed legacy rows fail-closed.
@@ -1219,6 +1246,9 @@ def consumed_resolving_evidence_link(link):
         and link.get("judgment_event_id")
         and list(link.get("passage_ids") or [])
         and float(link.get("verdict_confidence") or 0.0) > 0.0
+        and not link.get("judgment_pending")
+        and not link.get("ambiguous_material_applicability")
+        and link.get("applicability_judgment_status") != "pending"
         and not (
             link.get("claim_scope") == "technical_input_derived_score"
             and link.get("technical_comparison_applicable") is not True
@@ -1872,6 +1902,13 @@ def is_concrete_weakening_item(item):
 
 
 def weakening_trigger_from_item(item):
+    finding = first_present(
+        item.get("snippet"),
+        item.get("snippet_or_finding"),
+        item.get("judgment_passage"),
+        item.get("impact"),
+        "not_available",
+    )
     return {
         "claim_id": item.get("claim_id"),
         "claim_affected": item.get("claim_checked") or item.get("claim_id"),
@@ -1880,8 +1917,8 @@ def weakening_trigger_from_item(item):
         "source_title": first_present(item.get("source_title"), item.get("source"), "unknown"),
         "source_id": first_present(item.get("pmid"), item.get("doi"), item.get("pmcid"), item.get("pmid_or_doi"), "not_available"),
         "evidence_type": item.get("evidence_type"),
-        "finding": first_present(item.get("snippet"), item.get("impact"), "not_available"),
-        "exact_snippet_or_concise_finding": first_present(item.get("snippet"), item.get("impact"), "not_available"),
+        "finding": finding,
+        "exact_snippet_or_concise_finding": finding,
         "why_it_weakens": first_present(item.get("impact"), "Direct exact-candidate evidence weakens the checked score/ranking claim."),
         "why_this_directly_weakens_the_claim": first_present(item.get("impact"), "Direct exact-candidate evidence weakens the checked score/ranking claim."),
         "identity_precision": item.get("identity_precision"),
@@ -1920,6 +1957,12 @@ def manual_review_trigger_from_evidence_item(item):
             "Direct exact-candidate evidence contradicts the checked score/ranking claim.",
         )
         trigger["why_it_weakens"] = trigger["why_this_directly_weakens_the_claim"]
+    elif item.get("claim_relevance") == "direct":
+        trigger["why_it_weakens"] = (
+            "Exact-candidate evidence is potentially supportive but remains "
+            "pending the required full-text or manual review."
+        )
+        trigger["why_this_directly_weakens_the_claim"] = trigger["why_it_weakens"]
     return trigger
 
 
@@ -2110,6 +2153,23 @@ def build_literature_evidence_item(claim, ev, sample=None):
         "claim_support_quality": raw.get("claim_support_quality"),
         "metadata_missing_fields": literature_metadata_missing_fields(raw),
     }
+    for field in (
+        "candidate_id", "leaf_claim_id", "primary_leaf_claim_id",
+        "target_leaf_claim_ids", "canonical_evidence_id",
+        "deterministic_paper_json_route", "deterministic_route_reason",
+        "llm_paper_json_route", "llm_route_reason", "llm_quoted_trigger",
+        "llm_judge_used", "llm_verdict_consumed", "judgment_method",
+        "judgment_event_id", "judgment_verdict", "judgment_reason",
+        "passage_ids", "route_reason", "fulltext_terminal_fate",
+        "applicability_judgment_id", "applicability_target_claim_id",
+        "applicability_judgment_method", "applicability_judgment_status",
+        "candidate_system", "lifecycle_phenomenon", "score_effect_scope",
+        "stable_lysogeny_supported", "genomic_marker_implication",
+        "ambiguous_material_applicability", "judgment_pending",
+        "full_text_review_required", "abstract_sufficient_for_applicability",
+    ):
+        if field in raw:
+            item[field] = raw.get(field)
     if not item["snippet_source_type"]:
         item["snippet_source_type"] = (
             "full_text" if item["fulltext_checked"] else
@@ -4095,6 +4155,26 @@ def score_reliability_external(phage):
         record for record in post_fulltext_records
         if record.get("terminal_fate") == "manual_review"
     ]
+    pending_material_review_items = list(
+        external.get("pending_material_review_items")
+        or (external.get("external_evidence_route") or {}).get(
+            "pending_material_review_items"
+        )
+        or []
+    )
+    if pending_material_review_items:
+        manual_review_required = True
+        manual_review_triggers.extend(
+            item.get("trigger") or {
+                "evidence_id": item.get("evidence_id"),
+                "source_title": item.get("source_title"),
+                "trigger_reason": (
+                    "material applicability/full-text review remains pending"
+                ),
+                "evidence_level": True,
+            }
+            for item in pending_material_review_items
+        )
     if post_fulltext_manual_records:
         manual_review_required = True
         manual_review_triggers.extend(
@@ -4188,6 +4268,26 @@ def score_reliability_external(phage):
         "external_validation_status": external_status,
         "provenance_route": external.get("provenance_route"),
         "external_evidence_route": external.get("external_evidence_route"),
+        "score_parent_verdicts": dict(
+            external.get("score_parent_verdicts")
+            or (external.get("external_evidence_route") or {}).get(
+                "score_parent_verdicts"
+            )
+            or {}
+        ),
+        "score_parent_topology": dict(
+            external.get("score_parent_topology")
+            or (external.get("external_evidence_route") or {}).get(
+                "score_parent_topology"
+            )
+            or {}
+        ),
+        "overall_score_parent_id": (
+            external.get("overall_score_parent_id")
+            or (external.get("external_evidence_route") or {}).get(
+                "overall_score_parent_id"
+            )
+        ),
         "validation_direction": validation_direction_for_status(external_verdict),
         "external_verdict_confidence": literature_confidence,
         "confidence_in_external_verdict": literature_confidence,
@@ -4235,7 +4335,12 @@ def score_reliability_external(phage):
             str(record.get("evidence_id"))
             for record in post_fulltext_manual_records
             if record.get("evidence_id")
+        } | {
+            str(item.get("evidence_id"))
+            for item in pending_material_review_items
+            if item.get("evidence_id")
         }),
+        "pending_material_review_items": pending_material_review_items,
         "post_fulltext_manual_review_record_count": len(post_fulltext_manual_records),
         "post_fulltext_terminal_record_count": len(post_fulltext_records),
         "confidence_cap_reasons": reasons,
@@ -13917,6 +14022,7 @@ def proof_row_from_evidence_item(phage_id, item):
     )
     row = {
         "claim_id": item.get("claim_id") or f"{phage_id}_loaded_evidence",
+        "claim_type": item.get("claim_type"),
         "claim": item.get("claim_checked") or item.get("claim_id") or f"{phage_id} loaded evidence",
         "claim_tested_against": item.get("claim_checked") or item.get("claim_id") or f"{phage_id} loaded evidence",
         "why_retrieved": first_present(
@@ -14032,6 +14138,7 @@ def proof_row_from_evidence_item(phage_id, item):
     for field in (
         "loaded_or_reused", "source_mode", "query_slot_id", "logical_query_id",
         "backend_request_id", "candidate_id", "primary_leaf_claim_id",
+        "target_leaf_claim_ids",
         "iteration", "canonical_evidence_id", "filter_outcomes", "terminal_fate",
         # Preserve judgment provenance verbatim.  The link builder is the
         # only consumer and will fail closed if this is incomplete.
@@ -14040,7 +14147,13 @@ def proof_row_from_evidence_item(phage_id, item):
         "llm_judge_used", "llm_verdict_consumed", "judgment_method",
         "judgment_event_id", "judgment_verdict", "judgment_reason",
         "judgment_passage", "passage_ids", "route_reason", "fulltext_checked",
-        "pdf_or_fulltext_checked",
+        "pdf_or_fulltext_checked", "fulltext_terminal_fate",
+        "applicability_judgment_id", "applicability_target_claim_id",
+        "applicability_judgment_method", "applicability_judgment_status", "candidate_system",
+        "lifecycle_phenomenon", "score_effect_scope",
+        "stable_lysogeny_supported", "genomic_marker_implication",
+        "ambiguous_material_applicability", "judgment_pending",
+        "abstract_sufficient_for_applicability",
     ):
         if field in item:
             row[field] = item.get(field)
@@ -16902,8 +17015,60 @@ def canonical_external_verdict(status):
     }.get(status, "unresolved")
 
 
-def score_leaf_evidence_rows(candidate, leaf_claim_id, evidence_rows):
-    """Keep proof rows attached to the exact canonical score leaf."""
+def evidence_projection_compatibility(candidate, target_leaf_claim_id, row, claim_spec_row=None):
+    """Authorize a cross-leaf projection without rewriting retrieval lineage.
+
+    Query deduplication may retrieve one record for several compatible claims,
+    but the record can affect another claim only after a separate, successful
+    applicability judgment for that target scope.
+    """
+    row = row or {}
+    source_leaf = row.get("leaf_claim_id") or score_leaf_claim_id(
+        candidate,
+        claim_type_from_proof(row),
+        row.get("claim_id") or row.get("claim"),
+    )
+    if source_leaf == target_leaf_claim_id:
+        return True, "original_retrieval_leaf", False
+    if row.get("applicability_target_claim_id") != target_leaf_claim_id:
+        return False, "applicability_judgment_targets_different_claim", True
+    if (
+        row.get("applicability_judgment_status") != "resolved"
+        or row.get("applicability_judgment_method") not in CONSUMED_EVIDENCE_JUDGMENT_METHODS
+        or not row.get("applicability_judgment_id")
+        or row.get("judgment_pending")
+        or row.get("ambiguous_material_applicability")
+    ):
+        return False, "target_claim_applicability_not_successfully_judged", True
+    target_scope = str((claim_spec_row or {}).get("claim_scope") or "")
+    effect_scope = str(row.get("score_effect_scope") or "")
+    allowed_effect_scopes = {
+        "observed_lifecycle_behavior": {
+            "broader_lifestyle_safety_interpretation",
+            "observed_lifecycle_behavior_claim",
+            "stable_lifestyle_claim",
+        },
+        "genomic_marker_screen": {"genomic_lifestyle_marker_claim"},
+        "observed_transduction_or_gene_transfer": {
+            "observed_transduction_or_gene_transfer",
+            "broader_transduction_safety_interpretation",
+        },
+    }.get(target_scope, {target_scope, "claim_specific_external_evidence"})
+    if not target_scope or effect_scope not in allowed_effect_scopes:
+        return False, "applicability_scope_does_not_match_target_claim", True
+    subject_match, subject_reason = exact_candidate_subject_compatibility(candidate, row)
+    if not subject_match:
+        return False, subject_reason, True
+    return True, "explicit_target_claim_applicability_judgment", True
+
+
+def score_leaf_evidence_rows(
+    candidate,
+    leaf_claim_id,
+    evidence_rows,
+    claim_spec_row=None,
+):
+    """Keep exact-leaf rows plus explicitly judged compatible projections."""
     expected_type = score_leaf_claim_type(leaf_claim_id)
     if expected_type == "hard_safety":
         return []
@@ -16913,13 +17078,19 @@ def score_leaf_evidence_rows(candidate, leaf_claim_id, evidence_rows):
         row_leaf = row.get("leaf_claim_id") or score_leaf_claim_id(
             candidate, row_type, row.get("claim_id") or row.get("claim")
         )
-        if row_leaf != leaf_claim_id:
+        projection_ok, projection_reason, projected = evidence_projection_compatibility(
+            candidate,
+            leaf_claim_id,
+            row,
+            claim_spec_row=claim_spec_row,
+        )
+        if not projection_ok:
             continue
-        if score_leaf_claim_type(row_leaf) != expected_type:
+        if not projected and score_leaf_claim_type(row_leaf) != expected_type:
             continue
         domain = domain_from_claim(row)
         evidence_text = evidence_text_blob(row)
-        if not evidence_domain_matches_claim_type(row_type, domain, evidence_text):
+        if not evidence_domain_matches_claim_type(expected_type, domain, evidence_text):
             continue
         compatible, _reason = exact_candidate_subject_compatibility(candidate, row)
         if not compatible:
@@ -16927,6 +17098,16 @@ def score_leaf_evidence_rows(candidate, leaf_claim_id, evidence_rows):
         normalized = dict(row)
         normalized.setdefault("canonical_evidence_id", canonical_evidence_id_for_row(normalized))
         normalized.setdefault("evidence_id", normalized.get("canonical_evidence_id"))
+        normalized["source_query_leaf_id"] = row_leaf
+        if projected:
+            normalized["projected_target_leaf_claim_id"] = leaf_claim_id
+            normalized["projection_compatibility_reason"] = projection_reason
+            normalized["projection_applicability_judgment_id"] = row.get(
+                "applicability_judgment_id"
+            )
+            normalized["projection_applicability_target_claim_id"] = row.get(
+                "applicability_target_claim_id"
+            )
         selected.append(normalized)
     unique = {}
     for row in selected:
@@ -17207,6 +17388,7 @@ def evidence_applicability_for_claim_spec(claim_spec_row, row, source_type=None)
     if claim_scope == "observed_lifecycle_behavior":
         compatible = source_type in {
             "exact_natural_lifecycle_literature",
+            "exact_candidate_literature",
             "exact_phage_experimental_characterization",
             "peer_reviewed_full_text",
             "peer_reviewed_literature",
@@ -17246,13 +17428,21 @@ def score_evidence_claim_links(candidate, leaf_claim_id, evidence_rows, terminal
         )
         claim_type = claim_type_from_proof(row)
         domain = domain_from_claim(row)
-        exact_match = evidence_domain_matches_claim_type(claim_type, domain, evidence_text_blob(row))
+        target_claim_type = (claim_spec_row or {}).get("claim_type") or claim_type
+        exact_match = evidence_domain_matches_claim_type(
+            target_claim_type, domain, evidence_text_blob(row)
+        )
         subject_match, subject_reason = exact_candidate_subject_compatibility(candidate, row)
-        # Candidate identity is necessary but not sufficient: a source found
-        # for another score leaf (for example a T7 membrane paper) cannot be
-        # relabeled as evidence for this leaf merely because the candidate
-        # name also appears in the record.
-        if source_leaf != leaf_claim_id or not exact_match or not subject_match:
+        projection_ok, projection_reason, projected = evidence_projection_compatibility(
+            candidate,
+            leaf_claim_id,
+            row,
+            claim_spec_row=claim_spec_row,
+        )
+        # Candidate identity and domain compatibility remain necessary. A
+        # different retrieval leaf is usable only through the explicit
+        # applicability projection above.
+        if not projection_ok or not exact_match or not subject_match:
             continue
         relevance = claim_relevance_from_proof(row)
         if relevance not in {"direct", "partial", "weakens", "contradicts"}:
@@ -17311,8 +17501,21 @@ def score_evidence_claim_links(candidate, leaf_claim_id, evidence_rows, terminal
             "source_query_leaf_id": source_leaf,
             "target_leaf_claim_id": leaf_claim_id,
             "source_type": source_type,
-            "compatibility_result": "compatible",
-            "compatibility_reason": f"{subject_reason}; {applicability_reason}",
+            "compatibility_result": (
+                "projected_compatible" if projected else "compatible"
+            ),
+            "compatibility_reason": (
+                f"{subject_reason}; {applicability_reason}; {projection_reason}"
+            ),
+            "projection_applicability_judgment_id": (
+                row.get("applicability_judgment_id") if projected else None
+            ),
+            "projection_applicability_target_claim_id": (
+                row.get("applicability_target_claim_id") if projected else None
+            ),
+            "projection_applicability_judgment_method": (
+                row.get("applicability_judgment_method") if projected else None
+            ),
             "exact_claim_domain_match": True,
             # "candidate_identity_exact" is exactness of the named phage
             # entity used by the scientific evidence, not a claim that the
@@ -17322,7 +17525,7 @@ def score_evidence_claim_links(candidate, leaf_claim_id, evidence_rows, terminal
             "canonical_reference_accession": row.get("canonical_reference_accession"),
             "exact_delfi_input_identity_proven": bool(row.get("exact_delfi_input_identity_proven")),
             "exact_delfi_input_hash": row.get("exact_delfi_input_hash"),
-            "source_target_leaf_identity_exact": source_leaf == leaf_claim_id,
+            "source_target_leaf_identity_exact": not projected,
             "compatibility_evidence": {
                 "evidence_id": evidence_id,
                 "claim_domain": domain_from_claim(row),
@@ -17365,6 +17568,14 @@ def score_evidence_claim_links(candidate, leaf_claim_id, evidence_rows, terminal
             ),
             "llm_judgment_consumed": judgment.get("judgment_method") == "llm" and bool(judgment.get("consumed")),
             "independent_sequence_screen_completed": row.get("independent_sequence_screen_completed") is True,
+            "applicability_judgment_id": row.get("applicability_judgment_id"),
+            "applicability_target_claim_id": row.get("applicability_target_claim_id"),
+            "applicability_judgment_method": row.get("applicability_judgment_method"),
+            "applicability_judgment_status": row.get("applicability_judgment_status"),
+            "ambiguous_material_applicability": bool(row.get("ambiguous_material_applicability")),
+            "judgment_pending": bool(row.get("judgment_pending")),
+            "full_text_review_required": bool(row.get("full_text_review_required")),
+            "fulltext_terminal_fate": row.get("fulltext_terminal_fate"),
             "leaf_final_verdict_consumed": terminal_state in {"target_reached", "contradicted"},
             "confidence_effect": float(row.get("confidence_effect") or 0.0),
             "terminal_state": "evidence_classified",
@@ -17585,7 +17796,12 @@ def score_leaf_more_fetching_can_help(status, traces, evidence_rows):
 
 
 def score_leaf_route(candidate, leaf_claim_id, evidence_rows, query_lineage, ledger_row, loaded_query_lineage=None, claim_spec_row=None):
-    evidence_rows = score_leaf_evidence_rows(candidate, leaf_claim_id, evidence_rows)
+    evidence_rows = score_leaf_evidence_rows(
+        candidate,
+        leaf_claim_id,
+        evidence_rows,
+        claim_spec_row=claim_spec_row,
+    )
     lineage = [row for row in query_lineage if row.get("leaf_claim_id") == leaf_claim_id]
     evidence_rows.extend(independent_sequence_screen_evidence_rows(candidate, leaf_claim_id, lineage))
     evidence_rows.extend(authoritative_annotation_evidence_rows(
@@ -17883,6 +18099,69 @@ def score_leaf_route(candidate, leaf_claim_id, evidence_rows, query_lineage, led
             "failure_analysis": "no executable materially new external action remained",
         }
     supporting_items = customer_supporting or supporting
+    pending_material_review_items = []
+    for row in applicable_evidence_rows:
+        route_name = str(
+            row.get("llm_paper_json_route")
+            or row.get("deterministic_paper_json_route")
+            or row.get("paper_json_route")
+            or ""
+        )
+        if route_name in {
+            "does_not_address_score_claim",
+            "rejected_for_this_claim",
+            "diagnostic_reference_comparison",
+        }:
+            continue
+        fulltext_pending = bool(
+            row.get("full_text_review_required")
+            and not row.get("fulltext_checked")
+            and not row.get("pdf_or_fulltext_checked")
+            and row.get("fulltext_terminal_fate") not in {
+                "terminal_fulltext_unavailable",
+                "terminal_unavailable",
+                "not_required_abstract_sufficient",
+            }
+        )
+        applicability_pending = bool(
+            row.get("judgment_pending")
+            or row.get("ambiguous_material_applicability")
+            or row.get("applicability_judgment_status") == "pending"
+        )
+        if not (
+            fulltext_pending
+            or applicability_pending
+            or row.get("manual_review_required")
+            or row.get("manual_review_triggered")
+        ):
+            continue
+        evidence_id = str(
+            row.get("canonical_evidence_id")
+            or row.get("evidence_id")
+            or canonical_evidence_id_for_row(row)
+        )
+        pending_material_review_items.append({
+            "candidate_id": candidate,
+            "leaf_claim_id": leaf_claim_id,
+            "evidence_id": evidence_id,
+            "source_title": row.get("source_title") or row.get("source"),
+            "route": route_name,
+            "provisional_direction": canonical_evidence_link_verdict(row),
+            "applicability_judgment_id": row.get("applicability_judgment_id"),
+            "applicability_target_claim_id": row.get("applicability_target_claim_id"),
+            "applicability_judgment_method": row.get("applicability_judgment_method"),
+            "applicability_judgment_status": row.get("applicability_judgment_status"),
+            "full_text_review_required": bool(row.get("full_text_review_required")),
+            "fulltext_attempted": bool(
+                row.get("fulltext_checked") or row.get("pdf_or_fulltext_checked")
+            ),
+            "fulltext_terminal_fate": row.get("fulltext_terminal_fate"),
+            "manual_review_required": bool(
+                row.get("manual_review_required")
+                or row.get("manual_review_triggered")
+            ),
+            "trigger": manual_review_trigger_from_evidence_item(row),
+        })
     evidence_links = score_evidence_claim_links(
         candidate, leaf_claim_id, applicable_evidence_rows, terminal_state,
         claim_spec_row=claim_spec_row,
@@ -18161,6 +18440,7 @@ def score_leaf_route(candidate, leaf_claim_id, evidence_rows, query_lineage, led
             "reconciles": reused_loaded_count + reused_unreconstructable_count == reused_filtered_count + reused_considered_count,
         },
         "evidence_claim_links": evidence_links,
+        "pending_material_review_items": pending_material_review_items,
         "evidence_source_types": {
             str(row.get("evidence_id") or row.get("record_id") or artifact_record_id(row)): source_type
             for row in evidence_rows
@@ -18793,6 +19073,84 @@ def score_vs_literature_verdict(candidate, leaf_routes, target_confidence):
     }
 
 
+def score_parent_topology(claim_rows):
+    """Build the schema-declared score-parent DAG and its exact leaf closure."""
+    claim_rows = list(claim_rows or [])
+    parents = {}
+    for claim in claim_rows:
+        if claim.get("aggregation_role") != "compound_parent":
+            continue
+        parent_id = claim.get("claim_id")
+        if not parent_id or not claim.get("score_parent_family"):
+            continue
+        parents[str(parent_id)] = {
+            "score_parent_id": str(parent_id),
+            "score_parent_family": claim.get("score_parent_family"),
+            "source_json_path": claim.get("source_json_path"),
+            "reported_value": claim.get("reported_value"),
+            "child_score_parent_ids": sorted(set(
+                str(value) for value in claim.get("child_score_parent_ids") or []
+                if value
+            )),
+            "direct_leaf_claim_ids": [],
+            "positive_validation_blocked": bool(
+                claim.get("positive_validation_blocked")
+            ),
+            "claim_set_complete": claim.get("claim_set_complete") is not False,
+        }
+    for claim in claim_rows:
+        leaf_id = claim.get("leaf_claim_id")
+        parent_id = claim.get("parent_claim_id")
+        if not leaf_id or parent_id not in parents:
+            continue
+        if (
+            claim.get("material_to_score_parent") is False
+            or claim.get("optional_context") is True
+            or claim.get("diagnostic_only") is True
+        ):
+            continue
+        parents[parent_id]["direct_leaf_claim_ids"].append(str(leaf_id))
+    referenced_children = {
+        child_id
+        for parent in parents.values()
+        for child_id in parent["child_score_parent_ids"]
+    }
+    missing_child_ids = sorted(referenced_children - set(parents))
+    cycle_parent_ids = set()
+    memo = {}
+
+    def expanded(parent_id, stack=()):
+        if parent_id in memo:
+            return memo[parent_id]
+        if parent_id in stack:
+            cycle_parent_ids.update((*stack, parent_id))
+            return []
+        parent = parents[parent_id]
+        leaf_ids = list(parent["direct_leaf_claim_ids"])
+        for child_id in parent["child_score_parent_ids"]:
+            if child_id in parents:
+                leaf_ids.extend(expanded(child_id, (*stack, parent_id)))
+        memo[parent_id] = sorted(set(leaf_ids))
+        return memo[parent_id]
+
+    for parent_id, parent in parents.items():
+        parent["direct_leaf_claim_ids"] = sorted(set(parent["direct_leaf_claim_ids"]))
+        parent["expanded_leaf_claim_ids"] = expanded(parent_id)
+        parent["topology_valid"] = bool(
+            parent_id not in cycle_parent_ids
+            and not (
+                set(parent["child_score_parent_ids"]) & set(missing_child_ids)
+            )
+        )
+    return {
+        "parents": parents,
+        "root_score_parent_ids": sorted(set(parents) - referenced_children),
+        "missing_child_score_parent_ids": missing_child_ids,
+        "cycle_score_parent_ids": sorted(cycle_parent_ids),
+        "overall_relationship_declared": len(set(parents) - referenced_children) == 1,
+    }
+
+
 def build_external_score_validation_route(phage, ledger_row, proof_rows):
     """Build aggregate score status only after independent external leaf routes."""
     candidate = phage.get("phage_id")
@@ -18839,21 +19197,18 @@ def build_external_score_validation_route(phage, ledger_row, proof_rows):
         row.get("leaf_claim_id") for row in query_lineage
         if row.get("leaf_claim_id") in required_leaf_id_set
     )
-    proof_leaf_rows = {}
     for row in evidence_rows:
         leaf_id = row.get("leaf_claim_id") or score_leaf_claim_id(
             candidate, claim_type_from_proof(row), row.get("claim_id")
         )
-        if leaf_id not in required_leaf_id_set:
-            continue
-        proof_leaf_rows.setdefault(leaf_id, []).append(row)
-        leaf_ids.append(leaf_id)
+        if leaf_id in required_leaf_id_set:
+            leaf_ids.append(leaf_id)
     leaf_ids = [leaf_id for leaf_id in required_leaf_ids if leaf_id]
     leaf_routes = {
         leaf_id: score_leaf_route(
             candidate,
             leaf_id,
-            proof_leaf_rows.get(leaf_id, []),
+            evidence_rows,
             query_lineage,
             ledger_row,
             loaded_query_lineage,
@@ -18861,6 +19216,48 @@ def build_external_score_validation_route(phage, ledger_row, proof_rows):
         )
         for leaf_id in leaf_ids
     }
+    parent_topology = score_parent_topology(claim_rows)
+    score_parent_verdicts = {}
+    classification_target = float(
+        ledger_row.get("target_confidence") or CUSTOMER_GRADE_THRESHOLD
+    )
+    for parent_id, parent in parent_topology["parents"].items():
+        parent_leaf_routes = {
+            leaf_id: leaf_routes[leaf_id]
+            for leaf_id in parent["expanded_leaf_claim_ids"]
+            if leaf_id in leaf_routes
+        }
+        parent_verdict = score_vs_literature_verdict(
+            candidate,
+            parent_leaf_routes,
+            classification_target,
+        )
+        parent_verdict.update({
+            "score_parent_id": parent_id,
+            "score_parent_family": parent["score_parent_family"],
+            "score_parent_json_path": parent.get("source_json_path"),
+            "reported_score_value": parent.get("reported_value"),
+            "direct_leaf_claim_ids": list(parent["direct_leaf_claim_ids"]),
+            "expanded_leaf_claim_ids": list(parent["expanded_leaf_claim_ids"]),
+            "child_score_parent_ids": list(parent["child_score_parent_ids"]),
+            "topology_valid": parent["topology_valid"],
+            "positive_validation_blocked_by_schema": bool(
+                parent["positive_validation_blocked"]
+                or not parent["claim_set_complete"]
+                or not parent["topology_valid"]
+                or not parent_leaf_routes
+            ),
+        })
+        if parent_verdict["positive_validation_blocked_by_schema"]:
+            parent_verdict["positive_external_validation_achieved"] = False
+            parent_verdict["external_validation_achieved"] = False
+            parent_verdict["scientific_validation_complete"] = False
+            parent_verdict["classification_target_achieved"] = False
+            parent_verdict["whole_score_validation_confidence"] = 0.0
+            parent_verdict.setdefault("insufficient_coverage_reasons", []).append(
+                f"{parent_id}: schema parent topology or material basis is incomplete"
+            )
+        score_parent_verdicts[parent_id] = parent_verdict
     leaf_statuses = [route.get("status") for route in leaf_routes.values()]
     contradicting = [row for route in leaf_routes.values() for row in route.get("contradicting_literature") or []]
     weakened = [row for route in leaf_routes.values() for row in route.get("weakened_literature") or []]
@@ -18904,11 +19301,39 @@ def build_external_score_validation_route(phage, ledger_row, proof_rows):
     all_leaf_target_confidences_achieved = bool(leaf_routes) and all(
         route.get("target_confidence_achieved") is True for route in leaf_routes.values()
     )
-    score_vs_literature = score_vs_literature_verdict(
-        candidate,
-        leaf_routes,
-        ledger_row.get("target_confidence") or CUSTOMER_GRADE_THRESHOLD,
-    )
+    root_parent_ids = list(parent_topology["root_score_parent_ids"])
+    if (
+        parent_topology["overall_relationship_declared"]
+        and root_parent_ids
+        and root_parent_ids[0] in score_parent_verdicts
+    ):
+        overall_score_parent_id = root_parent_ids[0]
+        score_vs_literature = dict(
+            score_parent_verdicts[overall_score_parent_id]
+        )
+    else:
+        overall_score_parent_id = None
+        score_vs_literature = score_vs_literature_verdict(
+            candidate,
+            leaf_routes,
+            classification_target,
+        )
+        score_vs_literature.update({
+            "positive_external_validation_achieved": False,
+            "external_validation_achieved": False,
+            "scientific_validation_complete": False,
+            "classification_target_achieved": False,
+            "whole_score_validation_confidence": 0.0,
+        })
+        score_vs_literature.setdefault("insufficient_coverage_reasons", []).append(
+            "schema does not declare exactly one root score-parent relationship"
+        )
+    score_vs_literature.update({
+        "score_parent_verdicts": score_parent_verdicts,
+        "score_parent_topology": parent_topology,
+        "overall_score_parent_id": overall_score_parent_id,
+        "overall_score_aggregation_declared": bool(overall_score_parent_id),
+    })
     material_claims_by_leaf = {
         str(claim.get("leaf_claim_id") or claim.get("claim_id")): {
             "claim_id": claim.get("claim_id"),
@@ -19007,6 +19432,10 @@ def build_external_score_validation_route(phage, ledger_row, proof_rows):
     external_route = {
         "route_name": "external_evidence_route",
         "score_vs_literature_verdict": score_vs_literature,
+        "score_parent_verdicts": score_parent_verdicts,
+        "score_parent_topology": parent_topology,
+        "overall_score_parent_id": overall_score_parent_id,
+        "overall_score_aggregation_declared": bool(overall_score_parent_id),
         "candidate_verdict": score_vs_literature["verdict"],
         "candidate_verdict_confidence": score_vs_literature["verdict_confidence"],
         "external_validation_confidence": score_vs_literature["external_validation_confidence"],
@@ -19072,6 +19501,11 @@ def build_external_score_validation_route(phage, ledger_row, proof_rows):
             for link in leaf_route.get("evidence_claim_links") or []
             if link.get("evidence_link_id")
         }),
+        "pending_material_review_items": [
+            item
+            for leaf_route in leaf_routes.values()
+            for item in leaf_route.get("pending_material_review_items") or []
+        ],
         "independent_leaf_route_count": len(leaf_routes),
         "required_score_leaf_types": list(dict.fromkeys(
             claim.get("claim_type")
@@ -19229,6 +19663,13 @@ def build_external_score_validation_route(phage, ledger_row, proof_rows):
         "logical_queries_loaded_or_reused": external_route.get("logical_queries_loaded_or_reused", 0),
         "backend_requests_loaded_or_reused": external_route.get("backend_requests_loaded_or_reused", 0),
         "leaf_routes": leaf_routes,
+        "pending_material_review_items": list(
+            external_route.get("pending_material_review_items") or []
+        ),
+        "score_parent_verdicts": score_parent_verdicts,
+        "score_parent_topology": parent_topology,
+        "overall_score_parent_id": overall_score_parent_id,
+        "overall_score_aggregation_declared": bool(overall_score_parent_id),
         "provenance_route": provenance_route,
         "external_evidence_route": external_route,
         "provisional_verdict": provisional_status,
@@ -19461,6 +19902,24 @@ def build_score_leaf_publication_gate(phages):
             "canonical_material_leaf_ledger": leaf_state_rows,
             "canonical_material_leaf_state_counts": material_leaf_ledger["counts"],
             "calculation_trace": list(candidate_verdict.get("calculation_trace") or []),
+            "score_parent_verdicts": dict(
+                candidate_verdict.get("score_parent_verdicts")
+                or route.get("score_parent_verdicts")
+                or {}
+            ),
+            "score_parent_topology": dict(
+                candidate_verdict.get("score_parent_topology")
+                or route.get("score_parent_topology")
+                or {}
+            ),
+            "overall_score_parent_id": (
+                candidate_verdict.get("overall_score_parent_id")
+                or route.get("overall_score_parent_id")
+            ),
+            "overall_score_aggregation_declared": bool(
+                candidate_verdict.get("overall_score_aggregation_declared")
+                or route.get("overall_score_aggregation_declared")
+            ),
             "consumed_resolving_evidence_link_ids": resolving_link_ids,
             "fulltext_reviewed_evidence_ids": fulltext_ids,
             "llm_judgment_consumed_evidence_ids": llm_judgment_ids,
@@ -20460,6 +20919,13 @@ def canonical_evidence_claim_links_for_phages(phages, proof_rows=None):
             ),
             "claim_id": row.get("claim_id"),
             "candidate_id": candidate,
+            "applicability_judgment_id": row.get("applicability_judgment_id"),
+            "applicability_judgment_method": row.get("applicability_judgment_method"),
+            "applicability_judgment_status": row.get("applicability_judgment_status"),
+            "ambiguous_material_applicability": bool(row.get("ambiguous_material_applicability")),
+            "judgment_pending": bool(row.get("judgment_pending")),
+            "full_text_review_required": bool(row.get("full_text_review_required")),
+            "fulltext_terminal_fate": row.get("fulltext_terminal_fate"),
         })
     return links
 

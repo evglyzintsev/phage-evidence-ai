@@ -355,24 +355,45 @@ def deduplicate_query_pairs(query_pairs, max_results: int):
     unique = []
     planned = 0
 
+    def compatibility_scope(query_obj):
+        candidate_id = query_obj.get("candidate_id") or str(
+            query_obj.get("triggered_by_claim_id") or "unscoped_candidate"
+        ).split(" ", 1)[0]
+        domain = (
+            query_obj.get("required_domain")
+            or query_obj.get("evidence_domain")
+            or query_obj.get("semantic_domain")
+            or query_obj.get("leaf_registry_key")
+            or "unscoped_domain"
+        )
+        purpose = (
+            query_obj.get("evidence_purpose")
+            or query_obj.get("search_purpose")
+            or query_obj.get("required_evidence_route")
+            or query_obj.get("route_type")
+            or query_obj.get("action_type")
+            or "external_consistency"
+        )
+        lineage = query_obj.get("strategy_lineage") or query_obj.get("strategy_class") or "base_search"
+        return candidate_id, str(domain), str(purpose), str(lineage)
+
     for query_obj in query_pairs or []:
         epmc_key = ("Europe PMC", normalize_query_text(query_obj.get("europe_pmc_query")), int(max_results))
         pubmed_key = ("PubMed", normalize_query_text(query_obj.get("pubmed_query")), int(max_results))
         planned += 2
 
-        candidate_id = query_obj.get("candidate_id") or str(
-            query_obj.get("triggered_by_claim_id") or "unscoped_candidate"
-        ).split(" ", 1)[0]
+        candidate_id, required_domain, evidence_purpose, strategy_lineage = compatibility_scope(query_obj)
         strategy_class = query_obj.get("strategy_class") or "base_search"
         leaf_claim_id = query_obj.get("leaf_claim_id") or query_obj.get("primary_leaf_claim_id")
-        dedupe_key = (candidate_id, leaf_claim_id, strategy_class, epmc_key, pubmed_key)
+        dedupe_key = (
+            candidate_id, required_domain, evidence_purpose, strategy_lineage,
+            epmc_key, pubmed_key,
+        )
         if dedupe_key in seen:
             primary = next(
                 (
                     prior for prior in kept
-                    if (prior.get("candidate_id") or str(prior.get("triggered_by_claim_id") or "unscoped_candidate").split(" ", 1)[0]) == candidate_id
-                    and (prior.get("leaf_claim_id") or prior.get("primary_leaf_claim_id")) == leaf_claim_id
-                    and (prior.get("strategy_class") or "base_search") == strategy_class
+                    if compatibility_scope(prior) == (candidate_id, required_domain, evidence_purpose, strategy_lineage)
                     and normalize_query_text(prior.get("europe_pmc_query")) == epmc_key[1]
                     and normalize_query_text(prior.get("pubmed_query")) == pubmed_key[1]
                 ),
@@ -389,6 +410,8 @@ def deduplicate_query_pairs(query_pairs, max_results: int):
                 "strategy_class": strategy_class,
                 "normalized_query_hash": query_obj.get("normalized_query_hash"),
                 "required_domain": query_obj.get("required_domain") or query_obj.get("evidence_domain"),
+                "evidence_purpose": evidence_purpose,
+                "strategy_lineage": strategy_lineage,
                 "evidence_request_id": query_obj.get("evidence_request_id"),
                 "iteration": query_obj.get("query_iteration"),
                 "logical_query_id": (primary or {}).get("logical_query_id") or logical_query_id(query_obj),
@@ -398,9 +421,7 @@ def deduplicate_query_pairs(query_pairs, max_results: int):
         duplicate_of = next(
             (
                 prior for prior in kept
-                if (prior.get("candidate_id") or str(prior.get("triggered_by_claim_id") or "unscoped_candidate").split(" ", 1)[0]) == candidate_id
-                and (prior.get("leaf_claim_id") or prior.get("primary_leaf_claim_id")) == leaf_claim_id
-                and (prior.get("strategy_class") or "base_search") == strategy_class
+                if compatibility_scope(prior) == (candidate_id, required_domain, evidence_purpose, strategy_lineage)
                 if semantic_query_duplicate(
                     query_obj.get("europe_pmc_query"), prior.get("europe_pmc_query")
                 ) and semantic_query_duplicate(
@@ -422,6 +443,8 @@ def deduplicate_query_pairs(query_pairs, max_results: int):
                 "strategy_class": strategy_class,
                 "normalized_query_hash": query_obj.get("normalized_query_hash"),
                 "required_domain": query_obj.get("required_domain") or query_obj.get("evidence_domain"),
+                "evidence_purpose": evidence_purpose,
+                "strategy_lineage": strategy_lineage,
                 "evidence_request_id": query_obj.get("evidence_request_id"),
                 "iteration": query_obj.get("query_iteration"),
                 "logical_query_id": duplicate_of.get("logical_query_id") or logical_query_id(query_obj),

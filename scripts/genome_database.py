@@ -353,7 +353,7 @@ def execute_independent_sequence_screen(fasta_text, accession, request, artifact
     return result
 
 
-def execute_database_request(request, artifact_dir):
+def execute_database_request(request, artifact_dir, reference_cache=None):
     """Run one bounded lookup and persist provenance under the run output.
 
     The returned status is intentionally not a safety conclusion.  A resolved
@@ -366,32 +366,58 @@ def execute_database_request(request, artifact_dir):
     leaf_claim_id = str(request.get("leaf_claim_id") or request.get("claim_id") or "")
     artifact_dir = Path(artifact_dir)
     artifact_dir.mkdir(parents=True, exist_ok=True)
+    reference_cache = reference_cache if reference_cache is not None else {}
+    reference_entries = reference_cache.setdefault("reference_entries", {})
+    fasta_entries = reference_cache.setdefault("fasta_entries", {})
+    identity_terms = request.get("candidate_identity_terms") or [candidate_id]
+    reference_key = json.dumps({
+        "candidate_id": candidate_id.casefold(),
+        "identity_terms": sorted(str(term).casefold() for term in identity_terms),
+    }, sort_keys=True)
     calls = []
-    identity = resolve_accession(candidate_id, request.get("candidate_identity_terms") or [candidate_id], calls)
-    accession = identity.get("accession")
-    genbank_text = ""
+    cached_reference = reference_entries.get(reference_key)
+    database_cache_reused = cached_reference is not None
+    if cached_reference is None:
+        identity = resolve_accession(candidate_id, identity_terms, calls)
+        accession = identity.get("accession")
+        genbank_text = ""
+        annotations = None
+        if accession:
+            genbank_text = _ncbi_text(
+                NCBI_EFETCH,
+                {"db": "nuccore", "id": accession, "rettype": "gb", "retmode": "text"},
+                calls,
+                "nuccore_efetch_genbank",
+            )
+            if genbank_text:
+                annotations = parse_genbank_annotations(genbank_text)
+        cached_reference = {
+            "identity": identity,
+            "accession": accession,
+            "genbank_text": genbank_text,
+            "annotations": annotations,
+            "reference_artifact_id": stable_id("candidate-reference", candidate_id, accession),
+        }
+        reference_entries[reference_key] = cached_reference
+    identity = dict(cached_reference.get("identity") or {})
+    accession = cached_reference.get("accession")
+    genbank_text = cached_reference.get("genbank_text") or ""
+    annotations = cached_reference.get("annotations")
+    reference_artifact_id = cached_reference.get("reference_artifact_id")
     fasta_text = ""
-    annotations = None
-    if accession:
-        genbank_text = _ncbi_text(
-            NCBI_EFETCH,
-            {"db": "nuccore", "id": accession, "rettype": "gb", "retmode": "text"},
-            calls,
-            "nuccore_efetch_genbank",
-        )
-        if genbank_text:
-            annotations = parse_genbank_annotations(genbank_text)
 
     screen = {"executed": False, "status": "not_requested", "reason": "not_applicable_to_claim_type"}
     if accession and request.get("claim_type") in {"amr_virulence", "amr_virulence_absence"}:
         screen_configuration = dict(request.get("independent_sequence_screen") or {})
         if screen_configuration.get("amrfinder_executable"):
-            fasta_text = _ncbi_text(
-                NCBI_EFETCH,
-                {"db": "nuccore", "id": accession, "rettype": "fasta", "retmode": "text"},
-                calls,
-                "nuccore_efetch_fasta_for_independent_screen",
-            )
+            if accession not in fasta_entries:
+                fasta_entries[accession] = _ncbi_text(
+                    NCBI_EFETCH,
+                    {"db": "nuccore", "id": accession, "rettype": "fasta", "retmode": "text"},
+                    calls,
+                    "nuccore_efetch_fasta_for_independent_screen",
+                )
+            fasta_text = fasta_entries.get(accession) or ""
         screen = execute_independent_sequence_screen(fasta_text, accession, request, artifact_dir)
 
     semantic_domain = str(request.get("semantic_domain") or request.get("evidence_domain") or "")
@@ -453,6 +479,8 @@ def execute_database_request(request, artifact_dir):
         "backend_requests": backend_requests,
         "genbank_sha256": hashlib.sha256(genbank_text.encode("utf-8")).hexdigest() if genbank_text else None,
         "annotation_summary": annotations,
+        "reference_artifact_id": reference_artifact_id,
+        "database_cache_reused": database_cache_reused,
         "independent_sequence_screen": screen,
         "terminal_reason": terminal_reason,
         "terminal_detail": terminal_detail,
@@ -466,7 +494,11 @@ def execute_database_request(request, artifact_dir):
         "executor": "authoritative_genome_database_executor",
         "source_type": "authoritative_genome_annotation_database",
         "authoritative_source": "NCBI GenBank/nuccore",
-        "status": "executed" if any(call.get("executed") for call in calls) else "failed",
+        "status": (
+            "reused" if database_cache_reused else
+            "executed" if any(call.get("executed") for call in calls) else
+            "failed"
+        ),
         "accession": accession,
         "identity_status": identity.get("status"),
         "semantic_domain": semantic_domain,
@@ -475,6 +507,8 @@ def execute_database_request(request, artifact_dir):
         "terminal_reason": terminal_reason,
         "terminal_detail": terminal_detail,
         "artifact_path": str(path),
+        "reference_artifact_id": reference_artifact_id,
+        "database_cache_reused": database_cache_reused,
         "safety_conclusion": "not_inferred_from_annotation_absence",
     }
     if screen.get("status") == "completed":
@@ -516,5 +550,8 @@ def execute_database_request(request, artifact_dir):
                 or (transduction_domain and (annotations.get("annotation_term_hits") or {}).get("transduction_related_annotations"))
             )
         )),
+        "reference_artifact_id": reference_artifact_id,
+        "database_cache_reused": database_cache_reused,
+        "backend_calls_avoided": 2 if database_cache_reused else 0,
         "terminal_reason": terminal_reason,
     }

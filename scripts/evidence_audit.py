@@ -2942,15 +2942,24 @@ def matches_to_paper_evidence(matches):
     evidence = []
     seen = set()
 
-    for match in matches or []:
+    ordered_matches = sorted(
+        matches or [],
+        key=lambda match: 0 if match.get("source_type") in {
+            "pdf_full_text", "retrieved_full_text", "manual_text",
+        } else 1,
+    )
+    for match in ordered_matches:
         source = match.get("source")
         citation = match.get("citation") or source
-        key = (source, citation)
-
+        metadata = match.get("metadata") or parse_evidence_header(match.get("text", ""))
+        key = (
+            str(metadata.get("pmid") or "").casefold(),
+            str(metadata.get("doi") or "").casefold(),
+            str(metadata.get("pmcid") or "").casefold(),
+            normalize_for_search(metadata.get("title") or source or citation or ""),
+        )
         if not source or key in seen:
             continue
-
-        metadata = match.get("metadata") or parse_evidence_header(match.get("text", ""))
         # The generic chunk excerpt starts with the retrieval header.  Retain
         # a small, deterministic, claim-addressing passage as the actual
         # score-judgment text so metadata and search-query wording cannot
@@ -3011,8 +3020,30 @@ def matches_to_paper_evidence(matches):
             "llm_expected_effect": match.get("llm_expected_effect"),
             "llm_more_fetching_needed": match.get("llm_more_fetching_needed", False),
             "llm_suggested_next_query": match.get("llm_suggested_next_query", ""),
+            "applicability_judgment_id": match.get("applicability_judgment_id"),
+            "applicability_target_claim_id": match.get("applicability_target_claim_id"),
+            "applicability_judgment_method": match.get("applicability_judgment_method"),
+            "applicability_judgment_status": match.get("applicability_judgment_status"),
+            "candidate_system": match.get("candidate_system"),
+            "lifecycle_phenomenon": match.get("lifecycle_phenomenon"),
+            "score_effect_scope": match.get("score_effect_scope"),
+            "stable_lysogeny_supported": bool(match.get("stable_lysogeny_supported")),
+            "genomic_marker_implication": bool(match.get("genomic_marker_implication")),
+            "ambiguous_material_applicability": bool(match.get("ambiguous_material_applicability")),
+            "judgment_pending": bool(match.get("judgment_pending")),
+            "full_text_review_required": bool(match.get("full_text_review_required")),
+            "abstract_sufficient_for_applicability": bool(match.get("abstract_sufficient_for_applicability")),
             "claim_id": match.get("claim_id"),
             "leaf_claim_id": match.get("leaf_claim_id") or match.get("claim_id"),
+            "primary_leaf_claim_id": (
+                match.get("primary_leaf_claim_id")
+                or match.get("leaf_claim_id")
+                or match.get("claim_id")
+            ),
+            "target_leaf_claim_ids": list(dict.fromkeys(
+                match.get("target_leaf_claim_ids")
+                or [match.get("leaf_claim_id") or match.get("claim_id")]
+            )),
             "claim_text": match.get("claim_text") or match.get("claim"),
             "metadata_warnings": match.get("metadata_warnings", []),
             "metadata_warning_severity": match.get("metadata_warning_severity", metadata_warning_severity(match.get("metadata_warnings", []))),
@@ -3214,19 +3245,28 @@ CLAIM_SUPPORT_STRENGTH = {
 }
 
 
-def claim_support_response(quality: str, reason: str, route: str, extra_reasons=None) -> dict:
+def claim_support_response(
+    quality: str,
+    reason: str,
+    route: str,
+    extra_reasons=None,
+    applicability=None,
+) -> dict:
     reasons = []
     if reason:
         reasons.append(reason)
     reasons.extend(extra_reasons or [])
     if route not in PAPER_JSON_ROUTES:
         route = "does_not_address_score_claim"
-    return {
+    response = {
         "claim_support_quality": quality,
         "claim_support_reasons": reasons,
         "paper_json_route": route,
         "route_reason": reason or "No claim-specific route reason was generated.",
     }
+    if applicability:
+        response.update(applicability)
+    return response
 
 
 def metadata_warning_severity(warnings) -> str:
@@ -4443,6 +4483,7 @@ def has_sample_scoped_lifestyle_risk_text(text: str, sample: str) -> bool:
         "forms lysogens", "form lysogens", "establishes lysogeny",
         "lysogen formation",
         "lysogenic conversion", "lysogenic infection", "transient lysogenic infection",
+        "pseudolysogenic", "pseudolysogeny", "carrier state", "carrier-state",
         "temperate phage", "prophage", "integrase gene", "site-specific integrase",
         "repressor gene", "excisionase", "att site",
     ]
@@ -4495,6 +4536,135 @@ def has_explicit_sample_scoped_lifestyle_transition(text: str, sample: str) -> b
         if any(term in sentence for term in explicit_terms):
             return True
     return False
+
+
+def classify_lifecycle_applicability(text: str, sample: str, claim_id: str | None = None) -> dict:
+    """Classify what an exact-phage lifecycle passage can legitimately judge.
+
+    Lifecycle physiology, stable lysogeny, and genomic marker evidence are
+    different scientific propositions.  This classifier keeps one passage
+    from silently crossing those boundaries and records a separate,
+    auditable applicability decision for every claim attachment.
+    """
+    normalized = normalize_for_search(text)
+    aliases = [normalize_for_search(alias) for alias in sample_terms_for_matching(sample)]
+    sentences = [
+        sentence for sentence in re.split(r"(?<=[.!?])\s+", normalized)
+        if any(alias and alias in sentence for alias in aliases)
+    ]
+    scoped = " ".join(sentences)
+    judgment_id = "applicability-" + hashlib.sha256(
+        f"{sample}|{claim_id or 'unscoped'}|{scoped}".encode("utf-8")
+    ).hexdigest()[:20]
+    base = {
+        "applicability_judgment_id": judgment_id,
+        "applicability_target_claim_id": claim_id,
+        "applicability_judgment_method": "deterministic",
+        "applicability_judgment_status": "resolved",
+        "candidate_system": "natural_wild_type",
+        "lifecycle_phenomenon": "broader_lifestyle_only",
+        "score_effect_scope": "broader_lifestyle_safety_interpretation",
+        "stable_lysogeny_supported": False,
+        "genomic_marker_implication": False,
+        "ambiguous_material_applicability": False,
+        "judgment_pending": False,
+        "full_text_review_required": False,
+        "abstract_sufficient_for_applicability": True,
+    }
+    if not scoped:
+        return {
+            **base,
+            "applicability_judgment_status": "does_not_apply",
+            "candidate_system": "wrong_or_unresolved_identity",
+            "score_effect_scope": "none",
+            "abstract_sufficient_for_applicability": False,
+        }
+
+    derivative_terms = [
+        "engineered", "recombinant", "display vector", "phage display",
+        "packaging vector", "cloning vector", "synthetic derivative",
+    ]
+    natural_lytic_sentences = [
+        sentence for sentence in sentences
+        if has_direct_lytic_absence_text(sentence)
+        and not any(term in sentence for term in derivative_terms)
+        and not any(
+            re.search(rf"\b{re.escape(alias)}(?:[- ]\w+)?\s+mutant\b", sentence)
+            for alias in aliases if alias
+        )
+    ]
+    if natural_lytic_sentences:
+        return {
+            **base,
+            "lifecycle_phenomenon": "strictly_lytic_or_virulent",
+            "score_effect_scope": "observed_lifecycle_behavior_claim",
+        }
+
+    sample_mutant = any(
+        re.search(rf"\b{re.escape(alias)}(?:[- ]\w+)?\s+mutant\b", sentence)
+        for alias in aliases for sentence in sentences if alias
+    )
+    if any(term in scoped for term in derivative_terms) or sample_mutant:
+        return {
+            **base,
+            "applicability_judgment_status": "does_not_apply",
+            "candidate_system": "engineered_or_mutant",
+            "score_effect_scope": "none",
+        }
+
+    if any(term in scoped for term in [
+        "transient lysogenic infection", "transient lysogenic state",
+        "transient persistence", "glucose starvation", "starvation",
+    ]):
+        return {**base, "lifecycle_phenomenon": "transient_physiological_persistence"}
+    if any(term in scoped for term in [
+        "pseudolysogen", "pseudo lysogen", "carrier state", "carrier-state",
+    ]):
+        return {**base, "lifecycle_phenomenon": "pseudolysogeny_or_carrier_state"}
+
+    marker_terms = [
+        "integrase gene", "site specific integrase", "repressor gene",
+        "encodes integrase", "encodes an integrase",
+        "encodes repressor", "encodes a repressor", "integrase/repressor",
+        "excisionase", " att site", "attachment site", "prophage integration",
+    ]
+    if any(term in f" {scoped}" for term in marker_terms):
+        return {
+            **base,
+            "lifecycle_phenomenon": "genomic_marker_implication",
+            "score_effect_scope": "genomic_lifestyle_marker_claim",
+            "stable_lysogeny_supported": "prophage integration" in scoped,
+            "genomic_marker_implication": True,
+        }
+
+    stable_terms = [
+        "forms lysogens", "form lysogens", "establishes lysogeny",
+        "lysogen formation", "stable lysogen", "isolated lysogens",
+        "lysogenic conversion", "integrates into the chromosome",
+    ]
+    if any(term in scoped for term in stable_terms):
+        return {
+            **base,
+            "lifecycle_phenomenon": "stable_lysogeny",
+            "score_effect_scope": "stable_lifestyle_claim",
+            "stable_lysogeny_supported": True,
+        }
+
+    ambiguous_terms = ["lysogenic", "lysogeny", "temperate", "prophage"]
+    if any(term in scoped for term in ambiguous_terms):
+        return {
+            **base,
+            "applicability_judgment_method": None,
+            "applicability_judgment_status": "pending",
+            "candidate_system": "natural_or_unresolved_system",
+            "lifecycle_phenomenon": "ambiguous_lifecycle_phenomenon",
+            "score_effect_scope": "unresolved",
+            "ambiguous_material_applicability": True,
+            "judgment_pending": True,
+            "full_text_review_required": True,
+            "abstract_sufficient_for_applicability": False,
+        }
+    return {**base, "applicability_judgment_status": "does_not_apply", "score_effect_scope": "none"}
 
 
 def has_sample_scoped_natural_transduction_text(text: str, sample: str) -> bool:
@@ -4750,6 +4920,11 @@ def assess_claim_support_quality(item: dict, sample: str, claim_type: str, repor
     has_direct_annotation = has_direct_annotation_text(text)
     has_direct_core_biology = has_direct_core_phage_biology_text(text)
     has_generic_therapy = text_has_any(text, generic_therapy_terms)
+    lifecycle_applicability = classify_lifecycle_applicability(
+        text,
+        sample,
+        item.get("claim_id") or item.get("leaf_claim_id"),
+    ) if has_lifestyle or has_direct_lytic_absence else None
 
     if claim_type == "amr_virulence":
         pipeline_has_marker = any(report_values.get(k) is True for k in ["amr", "virulence"])
@@ -4836,6 +5011,13 @@ def assess_claim_support_quality(item: dict, sample: str, claim_type: str, repor
 
     if claim_type == "lifestyle_safety":
         pipeline_has_marker = any(report_values.get(k) is True for k in ["integrase", "lysogeny", "recombinase", "transposase"])
+        claim_identifier = normalize_for_search(
+            item.get("claim_id") or item.get("leaf_claim_id") or item.get("claim_text") or ""
+        ).replace("_", " ")
+        genomic_marker_claim = any(term in claim_identifier for term in [
+            "genomic lysogeny marker", "lysogeny marker", "integrase marker",
+            "genomic marker", "temperate marker",
+        ])
         if has_false_lifestyle:
             return claim_support_response(
                 "does_not_support_claim",
@@ -4853,6 +5035,25 @@ def assess_claim_support_quality(item: dict, sample: str, claim_type: str, repor
                 "technical_context",
                 "DNA packaging, vector, plasmid transduction assay, or genetic-engineering context does not directly support natural lysogeny-marker presence or absence.",
                 "does_not_address_score_claim",
+                applicability=lifecycle_applicability,
+            )
+        if lifecycle_applicability and lifecycle_applicability.get("candidate_system") == "engineered_or_mutant":
+            return claim_support_response(
+                "engineering_context",
+                "The lifecycle finding concerns an engineered derivative or mutant and cannot be generalized to the natural wild-type candidate.",
+                "does_not_address_score_claim",
+                applicability=lifecycle_applicability,
+            )
+        if (
+            genomic_marker_claim
+            and lifecycle_applicability
+            and lifecycle_applicability.get("score_effect_scope") != "genomic_lifestyle_marker_claim"
+        ):
+            return claim_support_response(
+                "related_context",
+                "The exact-phage passage addresses lifecycle physiology, not the separate genomic-marker claim.",
+                "does_not_address_score_claim",
+                applicability=lifecycle_applicability,
             )
         if pipeline_has_marker and evidence_quality == "direct_sample" and has_sample_scoped_lifestyle_risk:
             return claim_support_response(
@@ -4865,18 +5066,29 @@ def assess_claim_support_quality(item: dict, sample: str, claim_type: str, repor
                 "direct_support",
                 "Direct lytic/no-lysogeny/no-integrase language supports the score.json lifestyle-marker absence claim.",
                 "supports_score_claim",
+                applicability=lifecycle_applicability,
             )
         if not pipeline_has_marker and evidence_quality == "direct_sample" and has_sample_scoped_lifestyle_risk:
-            if has_explicit_sample_scoped_lifestyle_transition(text, sample):
+            if lifecycle_applicability and lifecycle_applicability.get("applicability_judgment_status") == "resolved":
+                phenomenon = lifecycle_applicability.get("lifecycle_phenomenon")
+                if phenomenon in {"transient_physiological_persistence", "pseudolysogeny_or_carrier_state"}:
+                    reason = (
+                        "Exact-phage evidence reports a transient physiological or pseudolysogenic state. "
+                        "It weakens only the broader lifestyle-safety interpretation; it does not prove stable lysogeny or a genomic marker."
+                    )
+                else:
+                    reason = "Exact-phage evidence directly reports a lifecycle fact applicable to the reported lifestyle-safety claim."
                 return claim_support_response(
                     "risk_context",
-                    "An exact-phage abstract explicitly reports a lysogenic lifestyle transition, which weakens the score.json absence claim.",
+                    reason,
                     "weakens_score_claim",
+                    applicability=lifecycle_applicability,
                 )
             return claim_support_response(
                 "risk_context",
-                "Direct natural lifestyle-risk language weakens the score.json absence claim and requires manual/full-text review.",
+                "Direct natural lifestyle-risk language is materially ambiguous until full text or a claim-level judgment resolves whether it describes stable lysogeny, transient physiology, or marker evidence.",
                 "requires_full_text_for_score_claim",
+                applicability=lifecycle_applicability,
             )
         if not pipeline_has_marker and evidence_quality == "direct_sample" and (has_lifestyle or has_transduction):
             return claim_support_response(
@@ -4966,9 +5178,10 @@ def assess_claim_support_quality(item: dict, sample: str, claim_type: str, repor
             )
         if evidence_quality == "direct_sample":
             return claim_support_response(
-                "partial_support",
-                "Sample-specific genome context is present, but direct annotation-completeness evidence was not identified.",
-                "partially_supports_score_claim",
+                "does_not_support_claim",
+                "Exact-phage identity alone does not address annotation completeness; a separate annotation-specific passage is required.",
+                "does_not_address_score_claim",
+                applicability=lifecycle_applicability,
             )
         if evidence_quality == "related_context":
             return claim_support_response(
@@ -4986,9 +5199,10 @@ def assess_claim_support_quality(item: dict, sample: str, claim_type: str, repor
             )
         if evidence_quality == "direct_sample":
             return claim_support_response(
-                "partial_support",
-                "Sample-specific phage-biology context is present, but expected core proteins/genes are not explicit.",
-                "partially_supports_score_claim",
+                "does_not_support_claim",
+                "Exact-phage identity alone does not address core-gene completeness; a separate core-biology passage is required.",
+                "does_not_address_score_claim",
+                applicability=lifecycle_applicability,
             )
         if evidence_quality == "related_context":
             return claim_support_response(
@@ -5083,6 +5297,15 @@ def annotate_claim_support(
             if use_llm_judge and idx >= candidate_limit:
                 item["llm_judge_skipped_reason"] = "claim_type_candidate_limit_reached"
                 LLM_JUDGE_COUNTERS["llm_judge_skipped_stop_early"] += 1
+        if (
+            item.get("applicability_judgment_status") == "pending"
+            and item.get("llm_verdict_consumed") is True
+        ):
+            item["applicability_judgment_status"] = "resolved"
+            item["applicability_judgment_method"] = "llm"
+            item["judgment_pending"] = False
+            item["ambiguous_material_applicability"] = False
+            item["full_text_review_required"] = False
         annotated.append(item)
     return annotated
 
@@ -5360,12 +5583,17 @@ def apply_literature_consistency_to_claim(result, claim_obj, evidence_chunks):
             if match.get("paper_json_route") == "weakens_score_claim"
         ]
         if (not pipeline_has_marker) and explicit_weakening_matches:
+            applicability_resolved = all(
+                match.get("applicability_judgment_status") == "resolved"
+                and not match.get("judgment_pending")
+                for match in explicit_weakening_matches
+            )
             return add_paper_json_consistency(
                 result,
                 "contradicts",
-                "An exact-phage abstract explicitly reports a lysogenic lifestyle transition, which weakens the reported absence claim.",
+                "Exact-phage evidence weakens the applicable lifestyle interpretation; transient or pseudolysogenic evidence is not promoted to stable lysogeny or genomic-marker proof.",
                 matches_to_paper_evidence(explicit_weakening_matches),
-                manual_review=True,
+                manual_review=not applicability_resolved,
             )
         if (not pipeline_has_marker) and risk_review_matches:
             return add_paper_json_consistency(
@@ -5381,7 +5609,7 @@ def apply_literature_consistency_to_claim(result, claim_obj, evidence_chunks):
                 "does_not_address",
                 "Retrieved lifestyle-looking literature was methods, packaging, engineering, or weak context and did not directly validate natural lysogeny-marker absence.",
                 matches_to_paper_evidence(context_matches),
-                manual_review=True,
+                manual_review=False,
             )
         return add_paper_json_consistency(
             result,

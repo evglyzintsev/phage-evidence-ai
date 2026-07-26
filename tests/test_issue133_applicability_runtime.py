@@ -1,0 +1,499 @@
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import compare_scores  # noqa: E402
+import evidence_audit  # noqa: E402
+import genome_database  # noqa: E402
+import query_utils  # noqa: E402
+import run_evidence_pipeline  # noqa: E402
+
+
+class Issue133ApplicabilityRuntimeTests(unittest.TestCase):
+    def test_t3_transient_state_is_not_stable_lysogeny_or_marker_proof(self):
+        result = evidence_audit.classify_lifecycle_applicability(
+            "T3 shifts from lytic infection to a transient lysogenic infection under glucose starvation.",
+            "T3",
+            "T3_LIFESTYLE",
+        )
+        self.assertEqual(result["candidate_system"], "natural_wild_type")
+        self.assertEqual(result["lifecycle_phenomenon"], "transient_physiological_persistence")
+        self.assertEqual(result["score_effect_scope"], "broader_lifestyle_safety_interpretation")
+        self.assertFalse(result["stable_lysogeny_supported"])
+        self.assertFalse(result["genomic_marker_implication"])
+        self.assertEqual(result["applicability_judgment_status"], "resolved")
+        self.assertTrue(result["abstract_sufficient_for_applicability"])
+
+    def test_t3_pseudolysogeny_is_distinct_from_stable_lysogeny(self):
+        result = evidence_audit.classify_lifecycle_applicability(
+            "T3-coded SAMase is responsible for the pseudolysogenic state of phage T3.",
+            "T3",
+            "T3_LIFESTYLE",
+        )
+        self.assertEqual(result["lifecycle_phenomenon"], "pseudolysogeny_or_carrier_state")
+        self.assertFalse(result["stable_lysogeny_supported"])
+        self.assertFalse(result["genomic_marker_implication"])
+
+    def test_explicit_encoded_integrase_is_marker_evidence(self):
+        result = evidence_audit.classify_lifecycle_applicability(
+            "Bacteriophage X forms lysogens and encodes an integrase/repressor.",
+            "X",
+            "X_GENOMIC_LYSOGENY_MARKERS",
+        )
+        self.assertEqual(result["lifecycle_phenomenon"], "genomic_marker_implication")
+        self.assertEqual(result["score_effect_scope"], "genomic_lifestyle_marker_claim")
+        self.assertTrue(result["genomic_marker_implication"])
+
+    def test_t7_virulent_passage_gets_target_scoped_lifecycle_applicability(self):
+        claim_id = "T7_LIFECYCLE_BEHAVIOUR"
+        result = evidence_audit.assess_claim_support_quality(
+            {
+                "claim_id": claim_id,
+                "evidence_quality": "direct_sample",
+                "text": (
+                    "The T7 phage is a virulent phage hosted by Escherichia coli. "
+                    "Recombinant T7 phages and T7 phage display systems are also reviewed."
+                ),
+            },
+            "T7",
+            "lifestyle_safety",
+            report_values={"integrase": False, "lysogeny": False},
+        )
+        self.assertEqual(result["paper_json_route"], "supports_score_claim")
+        self.assertEqual(
+            result["lifecycle_phenomenon"],
+            "strictly_lytic_or_virulent",
+        )
+        self.assertEqual(
+            result["score_effect_scope"],
+            "observed_lifecycle_behavior_claim",
+        )
+        self.assertEqual(result["applicability_target_claim_id"], claim_id)
+        self.assertEqual(result["applicability_judgment_status"], "resolved")
+
+    def test_engineered_t7_lytic_sentence_does_not_generalize(self):
+        result = evidence_audit.classify_lifecycle_applicability(
+            "An engineered T7 phage display vector is a virulent phage.",
+            "T7",
+            "T7_LIFECYCLE_BEHAVIOUR",
+        )
+        self.assertEqual(result["candidate_system"], "engineered_or_mutant")
+        self.assertEqual(result["applicability_judgment_status"], "does_not_apply")
+        self.assertEqual(result["score_effect_scope"], "none")
+
+    def test_engineered_t3_derivative_does_not_generalize(self):
+        result = evidence_audit.classify_lifecycle_applicability(
+            "An engineered T3 display vector showed lysogenic behavior.",
+            "T3",
+            "T3_LIFESTYLE",
+        )
+        self.assertEqual(result["candidate_system"], "engineered_or_mutant")
+        self.assertEqual(result["applicability_judgment_status"], "does_not_apply")
+        self.assertEqual(result["score_effect_scope"], "none")
+
+    def test_one_t3_passage_has_separate_claim_judgments_and_no_annotation_leak(self):
+        item = {
+            "evidence_quality": "direct_sample",
+            "text": "T3-coded SAMase is responsible for the pseudolysogenic state of phage T3.",
+        }
+        lifestyle = evidence_audit.assess_claim_support_quality(
+            {**item, "claim_id": "T3_LIFECYCLE_BEHAVIOUR"}, "T3", "lifestyle_safety",
+            report_values={"integrase": False, "lysogeny": False},
+        )
+        marker = evidence_audit.assess_claim_support_quality(
+            {**item, "claim_id": "T3_GENOMIC_LYSOGENY_MARKERS"}, "T3", "lifestyle_safety",
+            report_values={"integrase": False, "lysogeny": False},
+        )
+        annotation = evidence_audit.assess_claim_support_quality(
+            {**item, "claim_id": "T3_ANNOTATION"}, "T3", "annotation_completeness",
+            report_values={},
+        )
+        self.assertEqual(lifestyle["paper_json_route"], "weakens_score_claim")
+        self.assertEqual(marker["paper_json_route"], "does_not_address_score_claim")
+        self.assertEqual(annotation["paper_json_route"], "does_not_address_score_claim")
+        self.assertNotEqual(
+            lifestyle["applicability_judgment_id"],
+            annotation["applicability_judgment_id"],
+        )
+
+    def test_ambiguous_applicability_cannot_be_consumed(self):
+        applicability = evidence_audit.classify_lifecycle_applicability(
+            "T3 exhibited a lysogenic response in the tested culture.",
+            "T3",
+            "T3_LIFESTYLE",
+        )
+        self.assertEqual(applicability["applicability_judgment_status"], "pending")
+        judgment = compare_scores.evidence_judgment_from_row({
+            **applicability,
+            "paper_json_route": "weakens_score_claim",
+            "judgment_passage": "T3 exhibited a lysogenic response in the tested culture.",
+            "strict_evidence_validated": True,
+        }, "paper-t3")
+        self.assertFalse(judgment["consumed"])
+        self.assertEqual(judgment["verdict"], "does_not_address")
+
+    def test_required_fulltext_must_be_attempted_or_terminal(self):
+        row = {
+            "paper_json_route": "supports_score_claim",
+            "judgment_passage": "T3 forms stable lysogens.",
+            "strict_evidence_validated": True,
+            "full_text_review_required": True,
+        }
+        self.assertFalse(compare_scores.evidence_judgment_from_row(row, "paper")["consumed"])
+        row["fulltext_terminal_fate"] = "terminal_fulltext_unavailable"
+        self.assertTrue(compare_scores.evidence_judgment_from_row(row, "paper")["consumed"])
+
+    def test_irrelevant_ambiguous_passage_is_not_pending_material_work(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            outputs = Path(tmp)
+            (outputs / "T3_evidence_audit_backend.json").write_text(json.dumps({
+                "claim_audits": [{
+                    "claim_id": "T3_GENOMIC_LYSOGENY_MARKERS",
+                    "claim_type": "lifestyle_safety",
+                    "paper_evidence_used": [{
+                        "paper_json_route": "does_not_address_score_claim",
+                        "applicability_judgment_status": "pending",
+                        "ambiguous_material_applicability": True,
+                        "judgment_pending": True,
+                        "full_text_review_required": True,
+                    }],
+                }],
+            }))
+            self.assertEqual(
+                run_evidence_pipeline.audit_backend_pending_work(outputs, "T3"),
+                [],
+            )
+
+    @staticmethod
+    def query(slot, leaf, domain="lysogeny_lifestyle"):
+        return {
+            "slot_id": slot,
+            "candidate_id": "T3",
+            "leaf_claim_id": leaf,
+            "primary_leaf_claim_id": leaf,
+            "triggered_by_claim_id": leaf,
+            "required_domain": domain,
+            "evidence_purpose": "external_scientific_consistency",
+            "strategy_lineage": "exact_phage_lifecycle",
+            "strategy_class": "exact_phage_lifecycle",
+            "europe_pmc_query": '"bacteriophage T3" lysogeny',
+            "pubmed_query": '"bacteriophage T3" lysogeny',
+        }
+
+    def test_compatible_claim_queries_dedupe_before_backend(self):
+        kept, metrics = query_utils.deduplicate_query_pairs([
+            self.query("slot-a", "T3_LIFESTYLE"),
+            self.query("slot-b", "T3_TEMPERATE_RISK"),
+        ], 8)
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(metrics["deduplicated_query_pairs"], 1)
+        rejection = metrics["duplicate_query_rejections"][0]
+        self.assertEqual(rejection["primary_slot_id"], "slot-a")
+        self.assertEqual(rejection["leaf_claim_id"], "T3_TEMPERATE_RISK")
+
+    def test_same_query_in_different_domain_is_not_reused(self):
+        kept, _ = query_utils.deduplicate_query_pairs([
+            self.query("slot-a", "T3_LIFESTYLE"),
+            self.query("slot-b", "T3_ANNOTATION", domain="annotation"),
+        ], 8)
+        self.assertEqual(len(kept), 2)
+
+    def test_rewrite_preserves_primary_and_reused_target_leaves(self):
+        kept, metrics = query_utils.deduplicate_query_pairs([
+            self.query("slot-a", "T3_LIFESTYLE"),
+            self.query("slot-b", "T3_TEMPERATE_RISK"),
+        ], 8)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "plan.json"
+            path.write_text(json.dumps({
+                "iteration": 1,
+                "requests": [{
+                    "claim_id": "T3_LIFESTYLE",
+                    "suggested_queries": [self.query("slot-a", "T3_LIFESTYLE")],
+                }],
+            }))
+            samples = [{"targeted_query_plan": str(path), "requests": []}]
+            run_evidence_pipeline.rewrite_targeted_plans_after_dedup(
+                samples, kept, metrics["duplicate_query_rejections"], [],
+            )
+            query = json.loads(path.read_text())["requests"][0]["suggested_queries"][0]
+            self.assertEqual(query["target_leaf_claim_ids"], [
+                "T3_LIFESTYLE", "T3_TEMPERATE_RISK",
+            ])
+
+    def test_explicitly_judged_compatible_evidence_projects_with_retrieval_lineage(self):
+        source_leaf = "FuturePhage_GENOMIC_LYSOGENY_MARKERS"
+        target_leaf = "FuturePhage_LIFECYCLE_BEHAVIOUR"
+        rows = compare_scores.score_leaf_evidence_rows(
+            "FuturePhage",
+            target_leaf,
+            [{
+                "candidate_id": "FuturePhage",
+                "candidate_name": "FuturePhage",
+                "source_candidate_name": "FuturePhage",
+                "claim_id": source_leaf,
+                "leaf_claim_id": source_leaf,
+                "primary_leaf_claim_id": source_leaf,
+                "target_leaf_claim_ids": [source_leaf, target_leaf],
+                "claim_type": "temperate_lifestyle_risk_absence",
+                "evidence_domain": "lysogeny_lifestyle",
+                "identity_basis": "exact_natural_candidate",
+                "identity_precision": "exact_candidate",
+                "claim_relevance": "direct",
+                "paper_json_route": "supports_score_claim",
+                "judgment_passage": "FuturePhage is obligately lytic.",
+                "applicability_judgment_id": "applicability-future-lifecycle",
+                "applicability_target_claim_id": target_leaf,
+                "applicability_judgment_method": "deterministic",
+                "applicability_judgment_status": "resolved",
+                "score_effect_scope": "broader_lifestyle_safety_interpretation",
+            }],
+            claim_spec_row={
+                "claim_id": target_leaf,
+                "claim_type": "temperate_lifestyle_risk_absence",
+                "semantic_domain": "lysogeny_lifestyle",
+                "claim_scope": "observed_lifecycle_behavior",
+            },
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["source_query_leaf_id"], source_leaf)
+        self.assertEqual(rows[0]["projected_target_leaf_claim_id"], target_leaf)
+        self.assertEqual(
+            rows[0]["projection_applicability_judgment_id"],
+            "applicability-future-lifecycle",
+        )
+        self.assertEqual(
+            rows[0]["projection_applicability_target_claim_id"],
+            target_leaf,
+        )
+
+    def test_cross_leaf_projection_fails_closed_without_explicit_applicability(self):
+        rows = compare_scores.score_leaf_evidence_rows(
+            "FuturePhage",
+            "FuturePhage_LIFECYCLE_BEHAVIOUR",
+            [{
+                "candidate_id": "FuturePhage",
+                "candidate_name": "FuturePhage",
+                "source_candidate_name": "FuturePhage",
+                "claim_id": "FuturePhage_GENOMIC_LYSOGENY_MARKERS",
+                "leaf_claim_id": "FuturePhage_GENOMIC_LYSOGENY_MARKERS",
+                "target_leaf_claim_ids": [
+                    "FuturePhage_GENOMIC_LYSOGENY_MARKERS",
+                    "FuturePhage_LIFECYCLE_BEHAVIOUR",
+                ],
+                "claim_type": "temperate_lifestyle_risk_absence",
+                "evidence_domain": "lysogeny_lifestyle",
+                "identity_basis": "exact_natural_candidate",
+                "identity_precision": "exact_candidate",
+                "claim_relevance": "direct",
+            }],
+            claim_spec_row={
+                "claim_id": "FuturePhage_LIFECYCLE_BEHAVIOUR",
+                "semantic_domain": "lysogeny_lifestyle",
+                "claim_scope": "observed_lifecycle_behavior",
+            },
+        )
+        self.assertEqual(rows, [])
+
+    def test_cross_leaf_projection_rejects_judgment_for_another_target(self):
+        source_leaf = "FuturePhage_GENOMIC_LYSOGENY_MARKERS"
+        target_leaf = "FuturePhage_LIFECYCLE_BEHAVIOUR"
+        rows = compare_scores.score_leaf_evidence_rows(
+            "FuturePhage",
+            target_leaf,
+            [{
+                "candidate_id": "FuturePhage",
+                "candidate_name": "FuturePhage",
+                "source_candidate_name": "FuturePhage",
+                "claim_id": source_leaf,
+                "leaf_claim_id": source_leaf,
+                "claim_type": "temperate_lifestyle_risk_absence",
+                "evidence_domain": "lysogeny_lifestyle",
+                "identity_basis": "exact_natural_candidate",
+                "identity_precision": "exact_candidate",
+                "claim_relevance": "direct",
+                "applicability_judgment_id": "applicability-wrong-target",
+                "applicability_target_claim_id": "FuturePhage_OTHER_CLAIM",
+                "applicability_judgment_method": "deterministic",
+                "applicability_judgment_status": "resolved",
+                "score_effect_scope": "broader_lifestyle_safety_interpretation",
+            }],
+            claim_spec_row={
+                "claim_id": target_leaf,
+                "semantic_domain": "lysogeny_lifestyle",
+                "claim_scope": "observed_lifecycle_behavior",
+            },
+        )
+        self.assertEqual(rows, [])
+
+    def test_proof_row_keeps_claim_type_and_renderable_review_passage(self):
+        proof = compare_scores.proof_row_from_evidence_item(
+            "FuturePhage",
+            {
+                "claim_id": "FuturePhage_LIFECYCLE_BEHAVIOUR",
+                "claim_type": "lifestyle_safety",
+                "claim_checked": "FuturePhage has a lytic lifecycle.",
+                "verdict": "partially_supported",
+                "paper_json_route": "supports_score_claim",
+                "claim_support_quality": "direct_support",
+                "claim_relevance": "direct",
+                "identity_precision": "exact_candidate",
+                "evidence_scope": "sample_specific",
+                "source_title": "FuturePhage lifecycle study",
+                "snippet": "FuturePhage is a virulent phage.",
+                "full_text_review_required": True,
+            },
+        )
+        trigger = compare_scores.manual_review_trigger_from_evidence_item(proof)
+        self.assertEqual(proof["claim_type"], "lifestyle_safety")
+        self.assertEqual(
+            trigger["exact_snippet_or_concise_finding"],
+            "FuturePhage is a virulent phage.",
+        )
+        self.assertTrue(compare_scores.manual_review_trigger_is_renderable(trigger))
+
+    def test_score_parent_topology_keeps_unrelated_parents_separate(self):
+        candidate = "FuturePhage"
+        genomic_parent = f"{candidate}_GENOMIC_SAFETY_SCORE"
+        quality_parent = f"{candidate}_GENOME_QUALITY_SCORE"
+        overall_parent = f"{candidate}_PHAGE_QUALITY_SCORE"
+        topology = compare_scores.score_parent_topology([
+            {
+                "claim_id": f"{candidate}_LIFECYCLE_BEHAVIOUR",
+                "leaf_claim_id": f"{candidate}_LIFECYCLE_BEHAVIOUR",
+                "parent_claim_id": genomic_parent,
+                "score_parent_family": "genomic_safety",
+                "aggregation_role": "independent_material_claim",
+            },
+            {
+                "claim_id": f"{candidate}_GENOME_QUALITY",
+                "leaf_claim_id": f"{candidate}_GENOME_QUALITY",
+                "parent_claim_id": quality_parent,
+                "score_parent_family": "genome_quality",
+                "aggregation_role": "independent_material_claim",
+            },
+            {
+                "claim_id": genomic_parent,
+                "aggregation_role": "compound_parent",
+                "score_parent_family": "genomic_safety",
+                "child_score_parent_ids": [],
+            },
+            {
+                "claim_id": quality_parent,
+                "aggregation_role": "compound_parent",
+                "score_parent_family": "genome_quality",
+                "child_score_parent_ids": [],
+            },
+            {
+                "claim_id": overall_parent,
+                "aggregation_role": "compound_parent",
+                "score_parent_family": "phage_quality",
+                "child_score_parent_ids": [genomic_parent, quality_parent],
+            },
+        ])
+        self.assertEqual(
+            topology["parents"][genomic_parent]["expanded_leaf_claim_ids"],
+            [f"{candidate}_LIFECYCLE_BEHAVIOUR"],
+        )
+        self.assertEqual(
+            topology["parents"][quality_parent]["expanded_leaf_claim_ids"],
+            [f"{candidate}_GENOME_QUALITY"],
+        )
+        self.assertEqual(
+            topology["parents"][overall_parent]["expanded_leaf_claim_ids"],
+            [
+                f"{candidate}_GENOME_QUALITY",
+                f"{candidate}_LIFECYCLE_BEHAVIOUR",
+            ],
+        )
+        self.assertEqual(topology["root_score_parent_ids"], [overall_parent])
+
+    @staticmethod
+    def database_request(leaf, claim_type="lifestyle_safety", screen=None):
+        return {
+            "candidate_id": "T3",
+            "leaf_claim_id": leaf,
+            "claim_id": leaf,
+            "claim_type": claim_type,
+            "semantic_domain": "lysogeny_lifestyle" if claim_type == "lifestyle_safety" else "amr_virulence",
+            "candidate_identity_terms": ["bacteriophage T3", "T3"],
+            "independent_sequence_screen": screen or {},
+        }
+
+    def test_database_reference_is_fetched_once_and_reused_per_claim(self):
+        cache = {}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            genome_database, "resolve_accession",
+            return_value={"status": "resolved", "accession": "NC_003298.1"},
+        ) as resolve, mock.patch.object(
+            genome_database, "_ncbi_text", return_value="LOCUS T3\nFEATURES\nORIGIN\n//",
+        ) as fetch:
+            first = genome_database.execute_database_request(
+                self.database_request("T3_LIFESTYLE"), Path(tmp), cache,
+            )
+            second = genome_database.execute_database_request(
+                self.database_request("T3_TEMPERATE_RISK"), Path(tmp), cache,
+            )
+        self.assertEqual(resolve.call_count, 1)
+        self.assertEqual(fetch.call_count, 1)
+        self.assertFalse(first["database_cache_reused"])
+        self.assertTrue(second["database_cache_reused"])
+        self.assertEqual(first["reference_artifact_id"], second["reference_artifact_id"])
+        self.assertEqual(second["backend_requests"], [])
+
+    def test_specialized_screen_executes_separately_while_fasta_is_reused(self):
+        cache = {}
+        screen = {"amrfinder_executable": "/mock/amrfinder"}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            genome_database, "resolve_accession",
+            return_value={"status": "resolved", "accession": "NC_003298.1"},
+        ), mock.patch.object(
+            genome_database, "_ncbi_text",
+            side_effect=["LOCUS T3\nFEATURES\nORIGIN\n//", ">NC_003298.1\nACGT"],
+        ) as fetch, mock.patch.object(
+            genome_database, "execute_independent_sequence_screen",
+            return_value={"executed": True, "status": "completed", "summary": {}},
+        ) as execute_screen:
+            genome_database.execute_database_request(
+                self.database_request("T3_AMR", "amr_virulence", screen), Path(tmp), cache,
+            )
+            genome_database.execute_database_request(
+                self.database_request("T3_AMR_ABSENCE", "amr_virulence", screen), Path(tmp), cache,
+            )
+        self.assertEqual(fetch.call_count, 2)  # one GenBank plus one FASTA
+        self.assertEqual(execute_screen.call_count, 2)  # claim judgments stay separate
+
+    def test_zero_judgment_allocation_is_repaired_only_when_allowed(self):
+        args = SimpleNamespace(
+            use_llm_judge=True, use_qwen8_judge=False, disable_llm_judge=False,
+            max_live_llm_calls_total=6, max_llm_calls_per_claim=0,
+            max_llm_judgments_per_claim=0,
+        )
+        result = run_evidence_pipeline.ensure_judgment_capacity_for_pending_ambiguity(
+            args, [{"state": "unjudged_material_applicability"}],
+        )
+        self.assertTrue(result["soft_allocation_repaired"])
+        self.assertEqual(args.max_llm_calls_per_claim, 1)
+
+        disabled = SimpleNamespace(
+            use_llm_judge=False, use_qwen8_judge=False, disable_llm_judge=True,
+            max_live_llm_calls_total=0, max_llm_calls_per_claim=0,
+            max_llm_judgments_per_claim=0,
+        )
+        result = run_evidence_pipeline.ensure_judgment_capacity_for_pending_ambiguity(
+            disabled, [{"state": "unjudged_material_applicability"}],
+        )
+        self.assertFalse(result["soft_allocation_repaired"])
+        self.assertEqual(disabled.max_llm_calls_per_claim, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
