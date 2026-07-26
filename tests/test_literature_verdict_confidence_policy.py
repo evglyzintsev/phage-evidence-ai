@@ -184,7 +184,10 @@ class LiteratureVerdictConfidencePolicyTests(unittest.TestCase):
             "claim_support_quality": "direct_support",
             "evidence_scope": "sample_specific",
             "source_title": "T3 marker review",
-            "snippet": "Evidence weakens the reported marker absence claim.",
+            "snippet": (
+                "The complete T3 genome contains an antimicrobial resistance "
+                "determinant, contrary to the reported marker absence."
+            ),
         }, sample="T3")
         proof = compare_scores.proof_row_from_evidence_item("T3", item)
 
@@ -205,7 +208,10 @@ class LiteratureVerdictConfidencePolicyTests(unittest.TestCase):
             "evidence_scope": "sample_specific",
             "source_title": "T3 SAMase marker review",
             "pmid": "123",
-            "snippet": "Direct exact T3 evidence weakens the reported marker absence claim.",
+            "snippet": (
+                "The complete T3 genome contains an antimicrobial resistance "
+                "determinant, contrary to the reported marker absence."
+            ),
         }, sample="T3")
         proof = compare_scores.proof_row_from_evidence_item("T3", item)
 
