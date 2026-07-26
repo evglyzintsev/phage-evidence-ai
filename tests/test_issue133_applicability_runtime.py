@@ -1072,6 +1072,28 @@ class Issue133ApplicabilityRuntimeTests(unittest.TestCase):
 
         self.assertEqual(state["state"], "pending_work")
         self.assertFalse(state["execution_terminal"])
+        self.assertEqual(state["next_action"], "fulltext_retrieval")
+        self.assertEqual(state["next_action_state"], "executable_next_action")
+
+    def test_required_database_source_owns_pending_leaf_next_action(self):
+        leaf = "FuturePhage_AMR_VIRULENCE"
+        state = compare_scores.canonical_material_leaf_state(leaf, {
+            "candidate_id": "FuturePhage",
+            "terminal_state": "pending_replan",
+            "leaf_audits_terminal": False,
+            "more_fetching_can_help": True,
+            "next_action": "run_bounded_query_replanner",
+            "next_required_source_type": "authoritative_genome_annotation_database",
+            "required_evidence_source_types": [
+                "authoritative_genome_annotation_database",
+            ],
+            "source_types_attempted": [],
+            "evidence_claim_links": [],
+        }, 0.9)
+
+        self.assertEqual(state["state"], "pending_work")
+        self.assertEqual(state["next_action"], "authoritative_database_lookup")
+        self.assertEqual(state["next_action_state"], "executable_next_action")
 
     def test_deep_profile_enables_bounded_judgment_and_triage_by_default(self):
         args = run_evidence_pipeline.build_parser().parse_args([

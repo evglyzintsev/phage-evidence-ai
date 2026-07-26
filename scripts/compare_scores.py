@@ -18752,6 +18752,29 @@ def canonical_material_leaf_state(leaf_claim_id, route, target_confidence):
             "manual_review_required", "not_attempted",
         }
     )
+    pending_review_items = list(route.get("pending_material_review_items") or [])
+    next_required_source_type = route.get("next_required_source_type")
+    if pending_review_items and any(
+        item.get("full_text_review_required")
+        and not item.get("fulltext_attempted")
+        and item.get("fulltext_terminal_fate") not in {
+            "terminal_fulltext_unavailable",
+            "terminal_unavailable",
+        }
+        for item in pending_review_items
+    ):
+        executable_next_action = "fulltext_retrieval"
+    elif next_required_source_type in {
+        "authoritative_genome_annotation_database",
+        "authoritative_external_database_record",
+        "published_genome_annotation",
+        "independent_sequence_screen",
+    }:
+        executable_next_action = "authoritative_database_lookup"
+    elif next_required_source_type:
+        executable_next_action = "keyword_literature_search"
+    else:
+        executable_next_action = route.get("next_action")
     if decisive_links:
         state = "resolved_contradiction"
     elif technical_blocker:
@@ -18766,11 +18789,24 @@ def canonical_material_leaf_state(leaf_claim_id, route, target_confidence):
         state = "resolved_support"
     else:
         state = "terminal_unresolved"
+    if state != "pending_work":
+        executable_next_action = None
     return {
         "candidate_id": route.get("candidate_id"),
         "leaf_claim_id": leaf_claim_id,
         "state": state,
         "terminal_state": terminal_state,
+        "next_action": executable_next_action,
+        "next_action_state": (
+            "executable_next_action" if executable_next_action else None
+        ),
+        "next_required_source_type": next_required_source_type,
+        "execution_blocked_reason": route.get("execution_blocked_reason"),
+        "pending_material_review_count": len(pending_review_items),
+        "required_evidence_source_types": list(
+            route.get("required_evidence_source_types") or []
+        ),
+        "source_types_attempted": list(route.get("source_types_attempted") or []),
         "outstanding_slot_ids": outstanding_slots,
         "directional_evidence": {
             direction: sorted({
