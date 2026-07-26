@@ -816,6 +816,48 @@ class Issue133ApplicabilityRuntimeTests(unittest.TestCase):
         run_evidence_pipeline.apply_pipeline_mode(args)
         self.assertTrue(args.use_qwen8_judge)
         self.assertTrue(args.llm_triage_enabled)
+        self.assertFalse(args.include_optional_separator_evidence)
+        optional = run_evidence_pipeline.apply_runtime_fetch_policy(
+            args,
+            {
+                "claim_id": "FuturePhage_THERAPEUTIC_READINESS",
+                "claim_type": "therapeutic_interpretation",
+                "optional_separator": True,
+            },
+        )
+        self.assertFalse(optional["explicit_user_requested"])
+        self.assertFalse(optional["fetch_allowed"])
+        self.assertEqual(
+            optional["fetch_exclusion_reason"],
+            "optional_separator_gap_requires_include_optional_separator_evidence",
+        )
+
+    def test_optional_separator_work_requires_its_explicit_flag(self):
+        args = run_evidence_pipeline.build_parser().parse_args([
+            "--precision-profile", "literature-90",
+            "--include-optional-separator-evidence",
+        ])
+        run_evidence_pipeline.apply_pipeline_mode(args)
+        optional = run_evidence_pipeline.apply_runtime_fetch_policy(
+            args,
+            {
+                "claim_id": "FuturePhage_THERAPEUTIC_READINESS",
+                "claim_type": "therapeutic_interpretation",
+                "optional_separator": True,
+            },
+        )
+        self.assertTrue(args.include_optional_separator_evidence)
+        self.assertTrue(optional["explicit_user_requested"])
+
+    def test_force_fetch_and_broad_profile_do_not_imply_optional_separators(self):
+        for argv in (
+            ["--force-literature-fetch"],
+            ["--run-profile", "full-phage-literature-profile"],
+        ):
+            with self.subTest(argv=argv):
+                args = run_evidence_pipeline.build_parser().parse_args(argv)
+                run_evidence_pipeline.apply_pipeline_mode(args)
+                self.assertFalse(args.include_optional_separator_evidence)
 
     def test_technical_material_claims_route_only_to_authoritative_database(self):
         request = {

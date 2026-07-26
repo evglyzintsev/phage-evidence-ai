@@ -1205,7 +1205,6 @@ def apply_runtime_fetch_policy(args, request: dict) -> dict:
     optional_gap = optional_separator_gap_for_request(request)
     explicit_user_requested = bool(
         getattr(args, "include_optional_separator_evidence", False)
-        or precision_literature_mode_enabled(args)
         or request.get("explicit_user_requested")
     )
     request["optional_separator_gap"] = optional_gap
@@ -8207,11 +8206,9 @@ def apply_pipeline_mode(args):
     args.attempt_literature_90_for_targetable_claims = precision_requested
     if precision_requested:
         args.fetch_missing_ranking_critical = True
-        args.include_optional_separator_evidence = True
     if getattr(args, "force_literature_fetch", False):
         args.fetch_missing_ranking_critical = True
         args.force_fetch = True
-        args.include_optional_separator_evidence = True
         args.attempt_literature_90_for_targetable_claims = True
     if getattr(args, "include_optional_separator_evidence", False):
         args.attempt_literature_90_for_targetable_claims = True
@@ -8416,7 +8413,6 @@ def apply_pipeline_mode(args):
         args.ranking_first = True
         args.fetch_ranking_critical_only = False
         args.skip_non_ranking_critical_claims = False
-        args.include_optional_separator_evidence = True
     elif getattr(args, "run_profile", "ranking-reliability") == "ranking-reliability":
         args.ranking_first = True
         args.fetch_ranking_critical_only = True
