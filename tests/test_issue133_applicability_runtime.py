@@ -927,6 +927,76 @@ class Issue133ApplicabilityRuntimeTests(unittest.TestCase):
         self.assertEqual(ledger["totals"]["live_attempted"], 2)
         self.assertEqual(ledger["totals"]["timeout"], 1)
 
+    def test_domain_registry_resolves_when_optional_resolving_field_is_absent(self):
+        candidate = "FuturePhage"
+        leaf = f"{candidate}_LIFECYCLE_BEHAVIOUR"
+        proof = compare_scores.proof_row_from_evidence_item(candidate, {
+            "claim_id": leaf,
+            "leaf_claim_id": leaf,
+            "claim_type": "lifestyle_safety",
+            "claim_checked": f"{candidate} has no known lysogenic cycle.",
+            "verdict": "supported",
+            "paper_json_route": "supports_score_claim",
+            "claim_support_quality": "direct_support",
+            "claim_relevance": "direct",
+            "identity_precision": "exact_candidate",
+            "evidence_scope": "sample_specific",
+            "evidence_domain": "lysogeny_lifestyle",
+            "source_title": f"{candidate} lifecycle study",
+            "snippet_source_type": "abstract",
+            "snippet": f"{candidate} is a virulent phage with no known lysogenic cycle.",
+            "judgment_passage": f"{candidate} is a virulent phage with no known lysogenic cycle.",
+            "strict_evidence_validated": True,
+            "applicability_judgment_id": "applicability-future",
+            "applicability_target_claim_id": leaf,
+            "applicability_judgment_method": "deterministic",
+            "applicability_judgment_status": "resolved",
+            "score_effect_scope": "observed_lifecycle_behavior_claim",
+        })
+        route = compare_scores.score_leaf_route(
+            candidate,
+            leaf,
+            [proof],
+            [],
+            {"target_confidence": 0.9},
+            claim_spec_row={
+                "claim_id": leaf,
+                "claim_type": "temperate_lifestyle_risk_absence",
+                "semantic_domain": "lysogeny_lifestyle",
+                "claim_scope": "observed_lifecycle_behavior",
+                "parent_claim_id": f"{candidate}_GENOMIC_SAFETY_SCORE",
+                "score_parent_family": "genomic_safety",
+                "material_to_score_parent": True,
+                "reported_score_effect": "supports_reported_score",
+                "required_evidence_source_types": [
+                    "peer_reviewed_literature",
+                    "authoritative_genome_annotation_database",
+                ],
+            },
+        )
+        self.assertTrue(route["resolving_source_obtained"])
+        self.assertIn(
+            "exact_natural_lifecycle_literature",
+            route["source_types_attempted"],
+        )
+
+    def test_unfinished_review_action_cannot_be_terminal_unresolved(self):
+        leaf = "FuturePhage_LIFECYCLE_BEHAVIOUR"
+        state = compare_scores.canonical_material_leaf_state(leaf, {
+            "candidate_id": "FuturePhage",
+            "terminal_state": "weakened",
+            "leaf_audits_terminal": True,
+            "more_fetching_can_help": False,
+            "pending_material_review_items": [{
+                "evidence_id": "future-lifecycle-paper",
+                "full_text_review_required": True,
+            }],
+            "evidence_claim_links": [],
+        }, 0.9)
+
+        self.assertEqual(state["state"], "pending_work")
+        self.assertFalse(state["execution_terminal"])
+
     def test_deep_profile_enables_bounded_judgment_and_triage_by_default(self):
         args = run_evidence_pipeline.build_parser().parse_args([
             "--speed-profile", "deep",

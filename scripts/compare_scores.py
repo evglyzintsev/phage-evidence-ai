@@ -17986,11 +17986,21 @@ def score_leaf_route(candidate, leaf_claim_id, evidence_rows, query_lineage, led
     leaf_type = (claim_spec_row or {}).get("claim_type") or score_leaf_claim_type(leaf_claim_id)
     source_contract = leaf_source_contract(leaf_claim_id, leaf_type)
     if claim_spec_row and claim_spec_row.get("required_evidence_source_types") is not None:
+        required_source_types = list(
+            claim_spec_row.get("required_evidence_source_types") or []
+        )
+        declared_resolving_source_types = claim_spec_row.get(
+            "resolving_evidence_source_types"
+        )
         source_contract = {
             "leaf_registry_key": claim_spec_row.get("semantic_domain") or source_contract["leaf_registry_key"],
             "registry_version": claim_spec_row.get("schema_adapter_version") or source_contract["registry_version"],
-            "required_evidence_source_types": list(claim_spec_row.get("required_evidence_source_types") or []),
-            "resolving_source_types": list(claim_spec_row.get("resolving_evidence_source_types") or []),
+            "required_evidence_source_types": required_source_types,
+            "resolving_source_types": list(
+                source_contract["resolving_source_types"]
+                if declared_resolving_source_types is None
+                else declared_resolving_source_types
+            ),
             "disallowed_support_source_types": [],
         }
     registry_key = source_contract["leaf_registry_key"]
@@ -18676,6 +18686,7 @@ def canonical_material_leaf_state(leaf_claim_id, route, target_confidence):
     )
     pending = bool(
         outstanding_slots
+        or route.get("pending_material_review_items")
         or route.get("leaf_audits_terminal") is not True
         or route.get("more_fetching_can_help") is True
         or terminal_state in {
