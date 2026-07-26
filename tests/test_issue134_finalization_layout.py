@@ -51,6 +51,34 @@ class Issue134FinalizationLayoutTests(unittest.TestCase):
         self.assertFalse(result["strict_passed"])
         self.assertEqual(result["errors"], ["first", "second"])
 
+    def test_compare_receives_the_exact_discovered_score_input_directory(self):
+        reports = Path("/project/input-reports")
+        args = SimpleNamespace(
+            skip_compare=False,
+            outputs_dir="/project/output-workspace",
+            reports_dir=str(reports),
+            report_detail="standard",
+            speed_profile="standard",
+        )
+        policy = SimpleNamespace(
+            mode="research",
+            run_profile="ranking-reliability",
+            report_audience="client",
+        )
+        with (
+            mock.patch.object(
+                run_evidence_pipeline,
+                "execution_policy_for",
+                return_value=policy,
+            ),
+            mock.patch.object(
+                run_evidence_pipeline.compare_scores,
+                "generate_report",
+            ) as generate,
+        ):
+            run_evidence_pipeline.run_compare_phase(args)
+        self.assertEqual(generate.call_args.kwargs["reports_dir"], reports)
+
     def test_concise_and_full_markdown_share_semantics_but_not_accounting_volume(self):
         source = ROOT / "outputs" / "customer-grade" / "ranking_validation_report.json"
         report = json.loads(source.read_text(encoding="utf-8"))
@@ -249,7 +277,11 @@ class Issue134FinalizationLayoutTests(unittest.TestCase):
                 "confidence_after_improvement": 0.0,
                 "target_confidence": 0.9,
                 "literature_targetable": True,
-                "queries_attempted": [],
+                "queries_attempted": [{
+                    "query": "planned but not executed",
+                    "slot_id": "planned-slot",
+                    "executed": False,
+                }],
                 "queries_loaded_or_reused": [],
                 "external_evidence_route": {
                     "leaf_routes": {

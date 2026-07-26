@@ -10832,11 +10832,15 @@ def build_unsupported_claim_routes(final, outputs_dir: Path):
             for leaf in (external_score_route.get("leaf_routes") or {}).values()
         )
         attempted_queries = row.get("queries_attempted") or []
+        current_executed_queries = [
+            query for query in attempted_queries
+            if query.get("executed", True)
+        ]
         reused_queries = row.get("queries_loaded_or_reused") or []
-        reused_only = bool(reused_queries and not attempted_queries)
+        reused_only = bool(reused_queries and not current_executed_queries)
         # Reused evidence remains visible as historical route context, but it
         # must not be mislabeled as a fresh search in this run.
-        queries = attempted_queries or reused_queries
+        queries = current_executed_queries or reused_queries
         query_texts = [query.get("query") for query in queries if query.get("query")]
         pairwise_trace = pairwise_separator_trace_for_claim(final, claim_id)
         if not query_texts and pairwise_trace:
@@ -11091,7 +11095,7 @@ def build_unsupported_claim_routes(final, outputs_dir: Path):
             else:
                 source_terminal_reason = "literature_or_database_evidence_cannot_resolve_claim"
                 source_next_action = "retrieve the next required canonical external evidence source"
-            current_search_executed = bool(attempted_queries)
+            current_search_executed = bool(current_executed_queries)
             route = (
                 "search_budget_ended"
                 if current_search_executed else
@@ -24245,6 +24249,7 @@ def generate_report(
     run_profile: str = "ranking-reliability",
     speed_profile: str = "standard",
     report_audience: str = "client",
+    reports_dir: Path | None = None,
 ):
     report_started_at = datetime.now(timezone.utc).isoformat()
     report_detail = report_detail or "standard"
@@ -24739,7 +24744,7 @@ def generate_report(
     reconcile_llm_usage_with_triage(final)
     final["operation_execution_ledger"] = build_operation_execution_ledger(final)
     report_candidates = [row.get("phage_id") for row in final.get("ranked_phages") or [] if row.get("phage_id")]
-    reports_dir = outputs_dir.parent / "reports"
+    reports_dir = Path(reports_dir) if reports_dir is not None else outputs_dir.parent / "reports"
     if not reports_dir.exists():
         reports_dir = REPORTS_DIR
     final["proposed_score_audit"] = proposed_score_audit.build_score_audit(
@@ -24820,4 +24825,5 @@ if __name__ == "__main__":
         run_profile=args.run_profile,
         speed_profile=args.speed_profile,
         report_audience=args.report_audience,
+        reports_dir=None,
     )

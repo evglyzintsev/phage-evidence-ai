@@ -6473,6 +6473,7 @@ def run_compare_phase(args):
         run_profile=policy.run_profile,
         speed_profile=getattr(args, "speed_profile", "standard"),
         report_audience=policy.report_audience,
+        reports_dir=Path(args.reports_dir),
     )
     return {
         "skipped": False,
