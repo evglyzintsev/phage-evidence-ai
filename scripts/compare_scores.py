@@ -7732,7 +7732,6 @@ def apply_llm_screening_summary(final):
     cached = [event for event in attempted if event.get("cache_hit")]
     parsed = [event for event in attempted if event.get("response_parsed")]
     consumed = [event for event in parsed if event.get("verdict_consumed")]
-    failed = [event for event in live if str(event.get("status")) in {"error", "timeout"}]
     # An explicit manual-review screen is an allowed finalist-policy target:
     # it routes ambiguous exact-phage material without granting confidence.
     # In particular, it is not developer-only non-finalist debug judging.
@@ -7745,10 +7744,6 @@ def apply_llm_screening_summary(final):
         "llm_screening_verdicts_consumed": len(consumed),
         "llm_screening_verdicts_unconsumed": max(0, len(parsed) - len(consumed)),
         "llm_manual_review_screen_count": len(consumed),
-        "llm_live_calls_planned": len(attempted),
-        "llm_live_calls_attempted": len(live),
-        "llm_live_calls_succeeded": max(0, len(live) - len(failed)),
-        "llm_live_calls_failed": len(failed),
         "llm_judgments_created": len(consumed),
         "llm_judgments_reused": sum(1 for event in consumed if event.get("cache_hit")),
         "llm_judgments_total_used": len(consumed),
@@ -7759,9 +7754,6 @@ def apply_llm_screening_summary(final):
         "llm_judged_manual_review_count": len(consumed),
         "llm_judged_non_finalist_count": 0,
         "llm_judgment_target_type": "manual_review_evidence",
-        "llm_live_calls_skipped": 0,
-        "llm_calls_skipped": 0,
-        "llm_no_live_call_reason": None if attempted else "no_llm_screening_candidates",
     })
 
 
@@ -9663,8 +9655,14 @@ def build_llm_usage(final):
                 "succeeded": sum(int(bool(event.get("succeeded"))) for event in scoped),
                 "live_calls_attempted": sum(int(bool(event.get("live"))) for event in scoped),
                 "cached_calls_used": sum(int(bool(event.get("cached"))) for event in scoped),
+                "run_reused": sum(int(bool(event.get("run_reuse"))) for event in scoped),
+                "reused_calls_used": sum(
+                    int(bool(event.get("cached") or event.get("run_reuse")))
+                    for event in scoped
+                ),
                 "failed_calls": sum(int(bool(event.get("failed"))) for event in scoped),
                 "timeout_calls": sum(int(bool(event.get("timeout"))) for event in scoped),
+                "parse_failure_calls": sum(int(bool(event.get("parse_failure"))) for event in scoped),
                 "decision_effect": {
                     "query_replanner": "query_refinement_only",
                     "borderline_triage": "routing_only",
@@ -9704,7 +9702,11 @@ def build_llm_usage(final):
         }
         totals = {
             key: sum(int(canonical_stages[name].get(key) or 0) for name in canonical_stages)
-            for key in ("planned", "executed", "succeeded", "live_calls_attempted", "cached_calls_used", "failed_calls", "timeout_calls")
+            for key in (
+                "planned", "executed", "succeeded", "live_calls_attempted",
+                "cached_calls_used", "run_reused", "reused_calls_used",
+                "failed_calls", "timeout_calls", "parse_failure_calls",
+            )
         }
         return {
             "stages": stages,
@@ -9792,22 +9794,108 @@ def build_llm_usage(final):
 
 
 def build_llm_event_ledger(final):
-    """Serialize only this run's LLM lifecycle events.
-
-    Cached historical evidence and prior pipeline summaries are never merged
-    into live-call totals; cache use is an event with ``cached=true``.
-    """
+    """Project one current-run LLM ledger from actual attempts and cache uses."""
     outputs_dir = Path(final.get("outputs_dir")) if final.get("outputs_dir") else None
     pipeline_run = load_json_if_exists(outputs_dir / "evidence_pipeline_run.json", {}) if outputs_dir else {}
-    run_id = pipeline_run.get("run_id")
+    timing_report = load_json_if_exists(outputs_dir / "pipeline_timing_report.json", {}) if outputs_dir else {}
+    run_id = pipeline_run.get("run_id") or final.get("current_run_id")
     events = []
+    seen = set()
+
+    def append_event(event):
+        event_id = str(event.get("event_id") or "")
+        if not event_id or event_id in seen:
+            return
+        seen.add(event_id)
+        events.append(event)
+
+    actual_attempts = list((pipeline_run.get("llm_attempt_ledger") or {}).get("events") or [])
+    for attempt in actual_attempts:
+        status = str(attempt.get("status") or "")
+        append_event({
+            "event_id": attempt.get("call_id"),
+            "run_id": run_id,
+            "stage": attempt.get("stage") or "final_judge",
+            "phase": attempt.get("phase"),
+            "target": attempt.get("claim_id"),
+            "candidate_id": attempt.get("candidate_id"),
+            "planned": True,
+            "attempted": True,
+            "succeeded": bool(attempt.get("response_parsed")),
+            "failed": bool(attempt.get("technical_failure")),
+            "timeout": bool(attempt.get("timeout")),
+            "parse_failure": bool(attempt.get("parse_failure")),
+            "cached": False,
+            "run_reuse": False,
+            "live": True,
+            "status": status,
+            "model": attempt.get("model"),
+            "attempt_number": attempt.get("attempt_number"),
+            "elapsed_seconds": attempt.get("elapsed_seconds"),
+            "error": attempt.get("error"),
+            "source": "run_scoped_llm_attempt_ledger",
+            "decision_effect": (
+                "query_refinement_only" if attempt.get("stage") == "query_replanner"
+                else "routing_only" if attempt.get("stage") == "borderline_triage"
+                else "finalist_evidence_interpretation_only"
+            ),
+        })
+
+    legacy_reconstructed = False
+    if not actual_attempts:
+        for row_index, row in enumerate(timing_report.get("rows") or [], start=1):
+            calls = max(0, int(row.get("llm_judge_calls") or 0))
+            if not calls or row.get("skipped") or row.get("skipped_unchanged_sample"):
+                continue
+            legacy_reconstructed = True
+            timeout_count = min(calls, max(0, int(row.get("llm_judge_timeouts") or 0)))
+            error_count = min(
+                calls - timeout_count,
+                max(0, int(row.get("llm_judge_errors") or 0)),
+            )
+            for call_index in range(1, calls + 1):
+                timeout = call_index <= timeout_count
+                error = timeout_count < call_index <= timeout_count + error_count
+                status = "legacy_timeout" if timeout else "legacy_technical_error" if error else "legacy_completed"
+                append_event({
+                    "event_id": (
+                        f"{run_id or 'run-unknown'}:legacy-llm-attempt:"
+                        f"{row_index:04d}:{call_index:04d}"
+                    ),
+                    "run_id": run_id,
+                    "stage": "final_judge",
+                    "phase": row.get("stage"),
+                    "target": None,
+                    "candidate_id": row.get("sample"),
+                    "planned": True,
+                    "attempted": True,
+                    "succeeded": not timeout and not error,
+                    "failed": timeout or error,
+                    "timeout": timeout,
+                    "parse_failure": False,
+                    "cached": False,
+                    "run_reuse": False,
+                    "live": True,
+                    "status": status,
+                    "source": "legacy_phase_counter_reconstruction",
+                    "decision_effect": "finalist_evidence_interpretation_only",
+                })
+
+    stages_with_attempts = {
+        event.get("stage")
+        for event in events
+        if event.get("live")
+    }
     plan = load_json_if_exists(outputs_dir / "evidence_need_plan.json", {}) if outputs_dir else {}
-    for item in ((plan.get("llm_query_replanner") or {}).get("items") or []):
-        attempted = bool(item.get("live_call_attempted") or item.get("cache_hit"))
+    for index, item in enumerate(((plan.get("llm_query_replanner") or {}).get("items") or []), start=1):
+        live = bool(item.get("live_call_attempted"))
+        if live and "query_replanner" in stages_with_attempts:
+            continue
+        attempted = bool(live or item.get("cache_hit") or item.get("run_reuse"))
         requested = bool(item.get("replanner_requested", item.get("triggered")))
         succeeded = bool(item.get("replanner_executed", attempted) and item.get("status") in {"ok", "cached"})
-        events.append({
-            "event_id": f"{run_id or 'run-unknown'}:query-replanner:{item.get('claim_id')}",
+        append_event({
+            "event_id": item.get("live_call_id") or f"{run_id or 'run-unknown'}:query-replanner:{index}",
             "run_id": run_id,
             "stage": "query_replanner",
             "target": item.get("claim_id"),
@@ -9815,20 +9903,28 @@ def build_llm_event_ledger(final):
             "attempted": attempted,
             "succeeded": succeeded,
             "failed": attempted and not succeeded,
+            "timeout": str(item.get("status") or "").startswith("timeout"),
             "cached": bool(item.get("cache_hit")),
-            "live": bool(item.get("live_call_attempted")),
+            "run_reuse": bool(item.get("run_reuse")),
+            "live": live,
+            "status": item.get("status"),
             "skip_reason": item.get("skip_or_failure_reason") if not attempted else None,
+            "source": "query_replanner_projection",
             "decision_effect": "query_refinement_only",
         })
+
     for phase_name, phase in sorted((pipeline_run.get("phases") or {}).items()):
         if not str(phase_name).startswith("llm_borderline_triage") or not isinstance(phase, dict):
             continue
         iteration = int(phase.get("iteration") or 1)
         for index, item in enumerate(phase.get("items") or [], start=1):
-            attempted = bool(item.get("live_call_attempted") or item.get("attempted") or item.get("llm_triage_decision"))
-            succeeded = bool(item.get("llm_triage_decision") or item.get("decision")) and attempted
-            events.append({
-                "event_id": f"{run_id or 'run-unknown'}:borderline-triage:{iteration}:{index}",
+            live = bool(item.get("live_call_attempted"))
+            if live and "borderline_triage" in stages_with_attempts:
+                continue
+            attempted = bool(live or item.get("cache_hit") or item.get("run_reuse"))
+            succeeded = bool(item.get("llm_triage_decision") or item.get("decision")) and item.get("llm_status") == "ok"
+            append_event({
+                "event_id": item.get("live_call_id") or f"{run_id or 'run-unknown'}:borderline-triage:{iteration}:{index}",
                 "run_id": run_id,
                 "stage": "borderline_triage",
                 "target": item.get("claim_id") or item.get("evidence_id"),
@@ -9836,100 +9932,67 @@ def build_llm_event_ledger(final):
                 "attempted": attempted,
                 "succeeded": succeeded,
                 "failed": attempted and not succeeded,
+                "timeout": str(item.get("llm_status") or "").startswith("timeout"),
                 "cached": bool(item.get("cache_hit")),
-                "live": bool(item.get("live_call_attempted")),
-                "skip_reason": item.get("skip_reason") or item.get("llm_triage_skip_reason"),
+                "run_reuse": bool(item.get("run_reuse")),
+                "live": live,
+                "status": item.get("llm_status"),
+                "skip_reason": item.get("skip_reason") if not attempted else None,
+                "source": "borderline_triage_projection",
                 "decision_effect": "routing_only",
             })
-    summary = final.get("evidence_improvement_run_summary") or {}
+
     screening_events = list(final.get("llm_screening_events") or [])
-    usage = final.get("llm_usage") or {}
-    final_stage = (
-        (usage.get("stages") or {}).get("final_judge")
-        or (usage.get("stages") or {}).get("finalist_judge")
-        or {}
-    )
-    finalist_count = int(
-        summary.get("post_fulltext_finalist_records")
-        or summary.get("finalist_evidence_count")
-        or 0
-    )
-    if not final_stage:
-        final_stage = {
-            "planned": summary.get("llm_live_calls_planned"),
-            "live_calls_attempted": summary.get(
-                "llm_final_judge_live_calls_attempted",
-                summary.get("llm_live_calls_attempted"),
-            ),
-            "succeeded": summary.get("llm_live_calls_succeeded"),
-            "failed_calls": summary.get("llm_live_calls_failed"),
-            "cached_calls_used": summary.get("llm_successful_judge_cache_hits"),
-        }
-    if screening_events:
+    if "final_judge" not in stages_with_attempts and not legacy_reconstructed:
         for index, screen in enumerate(screening_events, start=1):
             attempted = bool(screen.get("attempted"))
             parsed = bool(screen.get("response_parsed"))
-            events.append({
+            append_event({
                 "event_id": f"{run_id or 'run-unknown'}:manual-review-screen:{index}",
                 "run_id": run_id,
                 "stage": "final_judge",
-                "target": "manual_review_evidence",
+                "target": screen.get("claim_id") or "manual_review_evidence",
+                "candidate_id": screen.get("candidate_id"),
                 "planned": attempted,
                 "attempted": attempted,
                 "succeeded": parsed,
                 "failed": attempted and not parsed,
+                "timeout": bool(screen.get("timeout")),
                 "cached": bool(screen.get("cache_hit")),
+                "run_reuse": bool(screen.get("run_reuse")),
                 "live": bool(screen.get("live")),
-                "finalist_target_exists": finalist_count > 0,
-                "manual_review_target_exists": True,
-                "skip_reason": screen.get("status") if not attempted else None,
+                "status": screen.get("status"),
+                "source": "screening_event_projection",
                 "decision_effect": "manual_review_screening_no_confidence_delta",
-                "screening_event_id": screen.get("event_id"),
             })
-    else:
-        planned_count = max(0, int(final_stage.get("planned") or 0))
-        live_count = max(0, int(final_stage.get("live_calls_attempted") or 0))
-        cached_count = max(0, int(final_stage.get("cached_calls_used") or 0))
-        attempted_count = live_count + cached_count
-        succeeded_count = min(attempted_count, max(0, int(final_stage.get("succeeded") or 0)))
-        final_event_count = max(planned_count, attempted_count)
-        for index in range(final_event_count):
-            attempted = index < attempted_count
-            live = index < live_count
-            cached = attempted and not live
-            succeeded = attempted and index < succeeded_count
-            events.append({
-                "event_id": f"{run_id or 'run-unknown'}:final-judge:{index + 1}",
-                "run_id": run_id,
-                "stage": "final_judge",
-                "target": "finalist_evidence",
-                "planned": index < planned_count,
-                "attempted": attempted,
-                "succeeded": succeeded,
-                "failed": attempted and not succeeded,
-                "cached": cached,
-                "live": live,
-                "finalist_target_exists": finalist_count > 0,
-                "skip_reason": None if attempted or finalist_count > 0 else "no_finalist_evidence",
-                "decision_effect": "finalist_evidence_interpretation_only",
-            })
+
     ledger_id = hashlib.sha256(json.dumps(
         {"run_id": run_id, "events": events}, sort_keys=True, default=str
     ).encode("utf-8")).hexdigest()[:24]
     return {
-        "schema_version": "2026-07-17.current-run-llm-event-ledger-v1",
+        "schema_version": "2026-07-26.current-run-llm-event-ledger-v2",
         "ledger_id": ledger_id,
         "run_id": run_id,
         "prior_run_events_included": False,
+        "source_of_truth": (
+            "run_scoped_llm_attempt_ledger"
+            if actual_attempts else
+            "legacy_phase_counter_reconstruction"
+            if legacy_reconstructed else
+            "current_run_llm_projections"
+        ),
+        "legacy_attempt_identity_reconstructed": legacy_reconstructed,
         "events": events,
         "totals": {
-            "planned": sum(int(event.get("planned")) for event in events),
-            "attempted": sum(int(event.get("attempted")) for event in events),
-            "live_attempted": sum(int(event.get("live")) for event in events),
-            "cached_used": sum(int(event.get("cached")) for event in events),
-            "succeeded": sum(int(event.get("succeeded")) for event in events),
-            "failed": sum(int(event.get("failed")) for event in events),
+            "planned": sum(int(bool(event.get("planned"))) for event in events),
+            "attempted": sum(int(bool(event.get("attempted"))) for event in events),
+            "live_attempted": sum(int(bool(event.get("live"))) for event in events),
+            "cached_used": sum(int(bool(event.get("cached"))) for event in events),
+            "run_reused": sum(int(bool(event.get("run_reuse"))) for event in events),
+            "succeeded": sum(int(bool(event.get("succeeded"))) for event in events),
+            "failed": sum(int(bool(event.get("failed"))) for event in events),
             "timeout": sum(int(bool(event.get("timeout"))) for event in events),
+            "parse_failure": sum(int(bool(event.get("parse_failure"))) for event in events),
         },
     }
 
@@ -9941,8 +10004,9 @@ def reconcile_llm_usage_with_triage(final):
     usage_totals = usage.get("totals") or {}
     stages = usage.get("stages") or {}
     triage = (final.get("llm_triage_trace") or {}).get("summary") or {}
-    triage_calls = int(triage.get("llm_triage_live_calls_attempted") or 0)
-    final_stage = stages.get("finalist_judge") or {}
+    triage_stage = stages.get("borderline_triage") or {}
+    triage_calls = int(triage_stage.get("live_calls_attempted") or 0)
+    final_stage = stages.get("final_judge") or stages.get("finalist_judge") or {}
     # The finalist stage is the only LLM stage allowed to interpret evidence.
     # Query replanning and borderline triage remain visible in generic totals,
     # but must not populate finalist-judge counters.
@@ -9953,18 +10017,33 @@ def reconcile_llm_usage_with_triage(final):
         or 0
     )
     total_calls = int(usage_totals.get("live_calls_attempted") or 0)
+    total_planned = int(usage_totals.get("planned") or 0)
+    total_succeeded = int(usage_totals.get("succeeded") or 0)
+    total_failed = int(usage_totals.get("failed_calls") or 0)
+    total_timeouts = int(usage_totals.get("timeout_calls") or 0)
+    total_parse_failures = int(usage_totals.get("parse_failure_calls") or 0)
+    total_cached = int(usage_totals.get("cached_calls_used") or 0)
+    total_run_reused = int(usage_totals.get("run_reused") or 0)
     summary["llm_total_live_calls_attempted"] = total_calls
     summary["llm_calls_attempted"] = total_calls
     summary["llm_calls"] = total_calls
-    summary["llm_live_calls"] = final_judge_calls
-    summary["llm_live_calls_attempted"] = final_judge_calls
-    summary["llm_live_calls_planned"] = int(final_stage.get("planned") or 0)
-    summary["llm_live_calls_succeeded"] = int(final_stage.get("succeeded") or 0)
-    summary["llm_live_calls_failed"] = int(final_stage.get("failed_calls") or 0)
-    summary["llm_cached_calls_used"] = int(final_stage.get("cached_calls_used") or 0)
-    summary["llm_live_calls_total"] = final_judge_calls
-    summary["llm_live_calls_used"] = final_judge_calls
-    summary["llm_live_calls_budget_used"] = final_judge_calls
+    summary["llm_live_calls"] = total_calls
+    summary["llm_live_calls_attempted"] = total_calls
+    summary["llm_live_calls_planned"] = total_planned
+    summary["llm_live_calls_succeeded"] = total_succeeded
+    summary["llm_live_calls_failed"] = total_failed
+    summary["llm_cached_calls_used"] = total_cached
+    summary["llm_run_reused_calls"] = total_run_reused
+    summary["llm_live_calls_total"] = total_calls
+    summary["llm_live_calls_used"] = total_calls
+    summary["llm_live_calls_budget_used"] = total_calls
+    summary["llm_timeout_count"] = total_timeouts
+    summary["llm_error_count"] = max(0, total_failed - total_timeouts)
+    summary["llm_parse_failure_count"] = total_parse_failures
+    summary["llm_final_judge_live_calls_planned"] = int(final_stage.get("planned") or 0)
+    summary["llm_final_judge_live_calls_succeeded"] = int(final_stage.get("succeeded") or 0)
+    summary["llm_final_judge_live_calls_failed"] = int(final_stage.get("failed_calls") or 0)
+    summary["llm_final_judge_cached_calls_used"] = int(final_stage.get("cached_calls_used") or 0)
     summary["llm_live_call_budget_unused"] = max(
         0,
         int(summary.get("llm_total_live_call_budget") or summary.get("llm_live_call_budget_total") or 0) - total_calls,
@@ -9983,10 +10062,14 @@ def reconcile_llm_usage_with_triage(final):
     summary["post_fulltext_rejected_count"] = int(terminal_fates.get("rejected") or 0)
     summary["llm_post_fulltext_manual_review_count"] = summary["post_fulltext_manual_review_count"]
     summary["llm_post_fulltext_rejected_count"] = summary["post_fulltext_rejected_count"]
-    if final_judge_calls == 0:
-        summary["llm_no_live_call_reason"] = "final_judge_skipped_no_finalist_after_triage"
-    else:
-        summary["llm_no_live_call_reason"] = None
+    summary["llm_final_judge_no_live_call_reason"] = (
+        "final_judge_skipped_no_finalist_after_triage"
+        if final_judge_calls == 0 else None
+    )
+    summary["llm_no_live_call_reason"] = (
+        "no_current_run_live_llm_attempt"
+        if total_calls == 0 else None
+    )
     if summary["llm_triage_manual_review_count"] and not summary.get("llm_judgment_target_type"):
         summary["llm_judgment_target_type"] = "manual_review_evidence"
     return summary
@@ -12850,10 +12933,6 @@ def build_operation_execution_ledger(final):
         phase for name, phase in phases.items()
         if str(name).startswith("targeted_fetch") and isinstance(phase, dict)
     ]
-    triage_phases = [
-        phase for name, phase in phases.items()
-        if str(name).startswith("llm_borderline_triage") and isinstance(phase, dict)
-    ]
     query_accounting = final.get("query_budget_accounting") or {}
     state_rows = (final.get("claim_execution_states") or {}).get("claims") or []
     provenance_rows = [
@@ -12866,6 +12945,11 @@ def build_operation_execution_ledger(final):
     ]
     replanner = evidence_plan.get("llm_query_replanner") or {}
     replanner_items = replanner.get("items") or []
+    llm_usage = final.get("llm_usage") or {}
+    llm_stages = llm_usage.get("stages") or {}
+    final_judge_stage = llm_stages.get("final_judge") or llm_stages.get("finalist_judge") or {}
+    triage_stage = llm_stages.get("borderline_triage") or {}
+    replanner_stage = llm_stages.get("query_replanner") or {}
     verification_phase = (
         phases.get("audit_integrity_verification_refreshed_report")
         or phases.get("audit_integrity_verification")
@@ -12881,24 +12965,17 @@ def build_operation_execution_ledger(final):
         summary.get("usable_new_evidence_created")
         or int(summary.get("fresh_records_finalists") or 0) > 0
     )
-    llm_planned = int(summary.get("llm_live_calls_planned") or 0)
-    llm_executed = int(summary.get("llm_live_calls_attempted") or 0)
-    llm_succeeded = int(summary.get("llm_live_calls_succeeded") or 0)
-    triage_planned = sum(int(phase.get("llm_triage_calls_planned") or 0) for phase in triage_phases)
-    triage_executed = sum(int(phase.get("llm_triage_calls_attempted") or 0) for phase in triage_phases)
-    triage_succeeded = sum(
-        1 for phase in triage_phases for item in phase.get("items") or [] if item.get("llm_status") == "ok"
-    )
+    llm_planned = int(final_judge_stage.get("planned") or 0)
+    llm_executed = int(final_judge_stage.get("live_calls_attempted") or 0)
+    llm_succeeded = int(final_judge_stage.get("succeeded") or 0)
+    triage_planned = int(triage_stage.get("planned") or 0)
+    triage_executed = int(triage_stage.get("live_calls_attempted") or 0)
+    triage_succeeded = int(triage_stage.get("succeeded") or 0)
     deterministic_replanner_executed = sum(
         1 for item in replanner_items if item.get("replanner_type") == "deterministic_query_refinement"
     )
-    replanner_executed = sum(
-        1 for item in replanner_items if item.get("live_call_attempted") or item.get("cache_hit")
-    )
-    replanner_succeeded = sum(
-        1 for item in replanner_items
-        if (item.get("live_call_attempted") or item.get("cache_hit")) and item.get("status") == "ok"
-    )
+    replanner_executed = int(replanner_stage.get("executed") or 0)
+    replanner_succeeded = int(replanner_stage.get("succeeded") or 0)
     replanner_skipped_reason = None
     if replanner_executed == 0:
         replanner_skipped_reason = (
@@ -13004,6 +13081,9 @@ def build_operation_execution_ledger(final):
                 "planned_calls": llm_planned,
                 "executed_calls": llm_executed,
                 "succeeded_calls": llm_succeeded,
+                "failed_calls": int(final_judge_stage.get("failed_calls") or 0),
+                "timeout_calls": int(final_judge_stage.get("timeout_calls") or 0),
+                "parse_failure_calls": int(final_judge_stage.get("parse_failure_calls") or 0),
                 "decisions_used": int(summary.get("claim_evidence_judgment_link_count") or 0),
                 "decision_effect": (
                     "manual_review_screening_no_confidence_delta"
@@ -13024,6 +13104,8 @@ def build_operation_execution_ledger(final):
                 "planned_calls": triage_planned,
                 "executed_calls": triage_executed,
                 "succeeded_calls": triage_succeeded,
+                "failed_calls": int(triage_stage.get("failed_calls") or 0),
+                "timeout_calls": int(triage_stage.get("timeout_calls") or 0),
                 "decision_effect": "routing_only_no_confidence_delta",
             },
         ),
@@ -13060,6 +13142,8 @@ def build_operation_execution_ledger(final):
                 "succeeded_calls": replanner_succeeded,
                 "live_calls": sum(1 for item in replanner_items if item.get("live_call_attempted")),
                 "cached_calls": sum(1 for item in replanner_items if item.get("cache_hit")),
+                "failed_calls": int(replanner_stage.get("failed_calls") or 0),
+                "timeout_calls": int(replanner_stage.get("timeout_calls") or 0),
                 "decision_effect": "query_routing_only_no_confidence_delta",
             },
         ),
@@ -24041,7 +24125,6 @@ def generate_report(
         )
         final["claim_execution_states"] = build_claim_execution_states(final)
         final["query_budget_accounting"] = build_query_budget_accounting(final)
-        final["operation_execution_ledger"] = build_operation_execution_ledger(final)
         apply_routing_integrity_fail_closed(final)
         final["llm_triage_trace"] = build_llm_triage_trace_artifact(final)
         final["llm_triage_summary"] = final["llm_triage_trace"]["summary"]
@@ -24049,6 +24132,7 @@ def generate_report(
         final["llm_event_ledger"] = build_llm_event_ledger(final)
         final["llm_usage"] = build_llm_usage(final)
         reconcile_llm_usage_with_triage(final)
+        final["operation_execution_ledger"] = build_operation_execution_ledger(final)
         final["user_test_summary"] = build_user_test_summary(final)
         final["why_not_customer_grade"] = build_why_not_customer_grade(final)
         augment_evidence_count_summary(final)
@@ -24363,7 +24447,6 @@ def generate_report(
         final.get("requested_report_audience", report_audience)
         if final["client_publishable"] else "developer"
     )
-    final["operation_execution_ledger"] = build_operation_execution_ledger(final)
     augment_evidence_count_summary(final)
     apply_routing_integrity_fail_closed(final)
     final["llm_triage_trace"] = build_llm_triage_trace_artifact(final)
@@ -24397,6 +24480,7 @@ def generate_report(
         },
     })
     reconcile_llm_usage_with_triage(final)
+    final["operation_execution_ledger"] = build_operation_execution_ledger(final)
     report_candidates = [row.get("phage_id") for row in final.get("ranked_phages") or [] if row.get("phage_id")]
     reports_dir = outputs_dir.parent / "reports"
     if not reports_dir.exists():

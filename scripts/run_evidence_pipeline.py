@@ -2319,6 +2319,34 @@ def llm_query_replanner_prompt(request, sample, outcome, deterministic_queries, 
     )
 
 
+LLM_QUERY_REPLANNER_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["refined_query_variants", "reason"],
+    "properties": {
+        "refined_query_variants": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
+        "reason": {"type": "string"},
+    },
+}
+
+
+def validate_llm_query_replanner_result(data, max_queries):
+    variants = [
+        str(item).strip()
+        for item in data.get("refined_query_variants") or []
+        if str(item).strip()
+    ]
+    if not variants:
+        raise ValueError("LLM query replanner returned no query variants")
+    return {
+        "refined_query_variants": variants[:max_queries],
+        "reason": str(data.get("reason") or "bounded LLM query replan")[:1000],
+    }
+
+
 def call_llm_query_replanner(args, request, sample, outcome, deterministic_queries, max_queries):
     model = QWEN8_JUDGE_MODEL if getattr(args, "use_qwen8_judge", False) else getattr(
         args, "llm_judge_model", evidence_audit.LLM_JUDGE_MODEL
@@ -2328,72 +2356,50 @@ def call_llm_query_replanner(args, request, sample, outcome, deterministic_queri
     cache_dir = Path(args.outputs_dir) / "llm_query_replanner_cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_path = cache_dir / f"{cache_key}.json"
-    if cache_path.exists() and not getattr(args, "refresh_llm_judge_cache", False):
-        try:
-            cached = json.loads(cache_path.read_text(encoding="utf-8"))
-            variants = [str(item).strip() for item in cached.get("refined_query_variants") or [] if str(item).strip()]
-            if variants:
-                return {
-                    "refined_query_variants": variants[:max_queries],
-                    "reason": cached.get("reason") or "cached bounded query replan",
-                    "model": model,
-                    "cache_hit": True,
-                    "live_call_attempted": False,
-                    "live_call_id": None,
-                    "status": "ok",
-                }
-        except (OSError, json.JSONDecodeError):
-            pass
-    if not evidence_audit.reserve_llm_live_call():
+    execution = evidence_audit.run_scoped_llm_json_call(
+        stage="query_replanner",
+        sample=sample,
+        claim_id=request.get("claim_id"),
+        claim_type=request.get("claim_type") or "query_replanner",
+        model=model,
+        prompt=prompt,
+        response_schema=LLM_QUERY_REPLANNER_SCHEMA,
+        validator=lambda data: validate_llm_query_replanner_result(data, max_queries),
+        cache_path=None if getattr(args, "no_llm_judge_cache", False) else cache_path,
+        refresh_cache=getattr(args, "refresh_llm_judge_cache", False),
+        timeout_seconds=float(getattr(args, "llm_timeout", evidence_audit.LLM_JUDGE_TIMEOUT_SECONDS)),
+        num_predict=300,
+        request_key=f"query-replanner:{cache_key}",
+        cache_metadata={"cache_key": cache_key, "model": model},
+    )
+    attempt_ids = list(execution.get("attempt_ids") or [])
+    if execution.get("status") == "ok":
         return {
-            "refined_query_variants": deterministic_queries[:max_queries],
-            "reason": "global live-LLM guard reached; deterministic refinement preserved",
+            **execution["result"],
             "model": model,
-            "cache_hit": False,
-            "live_call_attempted": False,
-            "live_call_id": None,
-            "status": "skipped_runtime_budget",
-        }
-    try:
-        response = evidence_audit.requests.post(
-            f"{evidence_audit.OLLAMA_URL}/api/generate",
-            json={
-                "model": model,
-                "prompt": prompt,
-                "stream": False,
-                "format": "json",
-                "options": {"temperature": 0},
-            },
-            timeout=float(getattr(args, "llm_timeout", evidence_audit.LLM_JUDGE_TIMEOUT_SECONDS)),
-        )
-        response.raise_for_status()
-        data = evidence_audit.extract_json_object(response.json().get("response", ""))
-        variants = [str(item).strip() for item in data.get("refined_query_variants") or [] if str(item).strip()]
-        if not variants:
-            raise ValueError("LLM query replanner returned no query variants")
-        result = {
-            "refined_query_variants": variants[:max_queries],
-            "reason": str(data.get("reason") or "bounded LLM query replan")[:1000],
-        }
-        cache_path.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
-        return {
-            **result,
-            "model": model,
-            "cache_hit": False,
-            "live_call_attempted": True,
-            "live_call_id": f"llm-query-replan:{cache_key[:20]}",
+            "cache_hit": bool(execution.get("cache_hit")),
+            "run_reuse": bool(execution.get("run_reuse")),
+            "live_call_attempted": bool(execution.get("live_call_attempted")),
+            "live_call_id": attempt_ids[-1] if attempt_ids else None,
+            "attempt_ids": attempt_ids,
+            "attempt_statuses": list(execution.get("attempt_statuses") or []),
             "status": "ok",
         }
-    except Exception as exc:
-        return {
-            "refined_query_variants": deterministic_queries[:max_queries],
-            "reason": f"LLM query replanner unavailable; deterministic refinement preserved: {exc}",
-            "model": model,
-            "cache_hit": False,
-            "live_call_attempted": True,
-            "live_call_id": f"llm-query-replan:{cache_key[:20]}",
-            "status": "error",
-        }
+    return {
+        "refined_query_variants": deterministic_queries[:max_queries],
+        "reason": (
+            "LLM query replanner unavailable; deterministic refinement preserved: "
+            + str(execution.get("error") or execution.get("status"))
+        ),
+        "model": model,
+        "cache_hit": False,
+        "run_reuse": False,
+        "live_call_attempted": bool(execution.get("live_call_attempted")),
+        "live_call_id": attempt_ids[-1] if attempt_ids else None,
+        "attempt_ids": attempt_ids,
+        "attempt_statuses": list(execution.get("attempt_statuses") or []),
+        "status": execution.get("status"),
+    }
 
 
 def refinement_action_plan(reason: str, position: int) -> tuple[str, list[dict]]:
@@ -3328,6 +3334,30 @@ def build_llm_triage_prompt(record, excerpt):
     )
 
 
+LLM_TRIAGE_RESPONSE_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["decision", "reason"],
+    "properties": {
+        "decision": {
+            "type": "string",
+            "enum": sorted(LLM_TRIAGE_DECISIONS),
+        },
+        "reason": {"type": "string"},
+    },
+}
+
+
+def validate_llm_triage_result(data):
+    decision = str(data.get("decision") or "").strip().lower()
+    if decision not in LLM_TRIAGE_DECISIONS:
+        raise ValueError(f"invalid triage decision: {decision}")
+    return {
+        "decision": decision,
+        "reason": str(data.get("reason") or "LLM triage returned no reason")[:1000],
+    }
+
+
 def call_llm_borderline_triage(args, record):
     model = QWEN8_JUDGE_MODEL if getattr(args, "use_qwen8_judge", False) else getattr(args, "llm_judge_model", evidence_audit.LLM_JUDGE_MODEL)
     excerpt = llm_triage_excerpt(record)
@@ -3336,75 +3366,57 @@ def call_llm_borderline_triage(args, record):
     cache_dir = Path(args.outputs_dir) / "llm_triage_cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_path = cache_dir / f"{cache_key}.json"
-    if cache_path.exists() and not getattr(args, "refresh_llm_judge_cache", False):
-        try:
-            cached = json.loads(cache_path.read_text(encoding="utf-8"))
-            decision = cached.get("decision")
-            if decision in LLM_TRIAGE_DECISIONS:
-                return {
-                    "decision": decision,
-                    "reason": cached.get("reason") or "cached triage decision",
-                    "excerpt": excerpt,
-                    "model": model,
-                    "cache_hit": True,
-                    "live_call_attempted": False,
-                    "status": "ok",
-                }
-        except (OSError, json.JSONDecodeError):
-            pass
-    if not evidence_audit.reserve_llm_live_call():
+    execution = evidence_audit.run_scoped_llm_json_call(
+        stage="borderline_triage",
+        sample=record.get("candidate_id") or record.get("candidate_name") or "unknown",
+        claim_id=record.get("triggered_by_claim_id"),
+        claim_type=record.get("triggered_by_claim_type") or "borderline_triage",
+        model=model,
+        prompt=prompt,
+        response_schema=LLM_TRIAGE_RESPONSE_SCHEMA,
+        validator=validate_llm_triage_result,
+        cache_path=None if getattr(args, "no_llm_judge_cache", False) else cache_path,
+        refresh_cache=getattr(args, "refresh_llm_judge_cache", False),
+        timeout_seconds=float(getattr(args, "llm_timeout", evidence_audit.LLM_JUDGE_TIMEOUT_SECONDS)),
+        num_predict=240,
+        request_key=f"borderline-triage:{cache_key}",
+        cache_metadata={"cache_key": cache_key, "model": model},
+    )
+    attempt_ids = list(execution.get("attempt_ids") or [])
+    if execution.get("status") == "ok":
         return {
-            "decision": None,
-            "reason": "global live-LLM guard reached; deterministic route preserved",
-            "skip_reason": "max_live_llm_calls_total_exceeded",
+            **execution["result"],
             "excerpt": excerpt,
             "model": model,
-            "cache_hit": False,
-            "live_call_attempted": False,
-            "status": "skipped_runtime_budget",
-        }
-    try:
-        response = evidence_audit.requests.post(
-            f"{evidence_audit.OLLAMA_URL}/api/generate",
-            json={
-                "model": model,
-                "prompt": prompt,
-                "stream": False,
-                "format": "json",
-                "options": {"temperature": 0},
-            },
-            timeout=float(getattr(args, "llm_timeout", evidence_audit.LLM_JUDGE_TIMEOUT_SECONDS)),
-        )
-        response.raise_for_status()
-        body = response.json()
-        data = evidence_audit.extract_json_object(body.get("response", ""))
-        decision = str(data.get("decision") or "").strip().lower()
-        if decision not in LLM_TRIAGE_DECISIONS:
-            raise ValueError(f"invalid triage decision: {decision}")
-        result = {
-            "decision": decision,
-            "reason": str(data.get("reason") or "LLM triage returned no reason")[:1000],
-        }
-        cache_path.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
-        return {
-            **result,
-            "excerpt": excerpt,
-            "model": model,
-            "cache_hit": False,
-            "live_call_attempted": True,
+            "cache_hit": bool(execution.get("cache_hit")),
+            "run_reuse": bool(execution.get("run_reuse")),
+            "live_call_attempted": bool(execution.get("live_call_attempted")),
+            "live_call_id": attempt_ids[-1] if attempt_ids else None,
+            "attempt_ids": attempt_ids,
+            "attempt_statuses": list(execution.get("attempt_statuses") or []),
             "status": "ok",
         }
-    except Exception as exc:
-        return {
-            "decision": "reject",
-            "reason": f"LLM triage unavailable; deterministic route preserved: {exc}",
-            "skip_reason": "llm_triage_runtime_error_deterministic_route_preserved",
-            "excerpt": excerpt,
-            "model": model,
-            "cache_hit": False,
-            "live_call_attempted": True,
-            "status": "error",
-        }
+    return {
+        "decision": None,
+        "reason": (
+            "LLM triage unavailable; deterministic route preserved: "
+            + str(execution.get("error") or execution.get("status"))
+        ),
+        "skip_reason": (
+            execution.get("error")
+            if execution.get("status") == "skipped_runtime_budget"
+            else "llm_triage_runtime_error_deterministic_route_preserved"
+        ),
+        "excerpt": excerpt,
+        "model": model,
+        "cache_hit": False,
+        "run_reuse": False,
+        "live_call_attempted": bool(execution.get("live_call_attempted")),
+        "live_call_id": attempt_ids[-1] if attempt_ids else None,
+        "attempt_ids": attempt_ids,
+        "attempt_statuses": list(execution.get("attempt_statuses") or []),
+        "status": execution.get("status"),
+    }
 
 
 def llm_triage_trace_item(record, result=None, skip_reason=None):
@@ -3443,7 +3455,11 @@ def llm_triage_trace_item(record, result=None, skip_reason=None):
         "llm_status": result.get("status") if result else "skipped",
         "llm_model": result.get("model") if result else None,
         "cache_hit": bool(result and result.get("cache_hit")),
+        "run_reuse": bool(result and result.get("run_reuse")),
         "live_call_attempted": bool(result and result.get("live_call_attempted")),
+        "live_call_id": result.get("live_call_id") if result else None,
+        "attempt_ids": list(result.get("attempt_ids") or []) if result else [],
+        "attempt_statuses": list(result.get("attempt_statuses") or []) if result else [],
         "expected_confidence_gain": record.get("expected_confidence_gain", screen.get("expected_confidence_gain")),
     }
 
@@ -6773,6 +6789,13 @@ def pipeline_timing_notes():
 
 def write_pipeline_state(outputs_dir: Path, summary: dict, timing_rows: list, started: float, status: str):
     snapshot = dict(summary)
+    snapshot["llm_attempt_ledger"] = {
+        "schema_version": "2026-07-26.run-scoped-llm-attempt-ledger-v1",
+        "run_id": snapshot.get("run_id"),
+        "events": list(evidence_audit.LLM_JUDGE_ATTEMPT_EVENTS),
+        "counters": dict(evidence_audit.LLM_JUDGE_COUNTERS),
+        "source_of_truth": "run_scoped_llm_execution_service",
+    }
     snapshot["status"] = status
     snapshot["elapsed_seconds"] = round(time.perf_counter() - started, 3)
     snapshot["wall_clock_runtime_seconds"] = snapshot["elapsed_seconds"]
@@ -7354,6 +7377,8 @@ def run_pipeline(args):
     args.current_run_started_at_utc = run_started_at_utc
     args.current_run_id = f"run-{uuid.uuid4().hex}"
     evidence_audit.reset_llm_run_resource_state(args.current_run_id)
+    evidence_audit.LLM_JUDGE_CACHE_ENABLED = not bool(getattr(args, "no_llm_judge_cache", False))
+    evidence_audit.LLM_JUDGE_REFRESH_CACHE = bool(getattr(args, "refresh_llm_judge_cache", False))
     args._llm_query_replanner_items = []
     preserved_last_valid_client_output = False
     summary = {

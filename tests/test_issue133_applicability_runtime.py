@@ -781,6 +781,152 @@ class Issue133ApplicabilityRuntimeTests(unittest.TestCase):
         self.assertFalse(result["soft_allocation_repaired"])
         self.assertEqual(disabled.max_llm_calls_per_claim, 0)
 
+    def test_replanner_timeout_disables_later_triage_through_one_service(self):
+        self.addCleanup(evidence_audit.reset_llm_run_resource_state)
+        self.addCleanup(
+            evidence_audit.configure_llm_judge_runtime_limits,
+            max_live_calls_total=None,
+            max_timeouts=3,
+            disable_after_timeout_rate=0.75,
+        )
+        evidence_audit.configure_llm_judge_runtime_limits(
+            max_live_calls_total=10,
+            max_timeouts=1,
+            disable_after_timeout_rate=1.0,
+        )
+        evidence_audit.reset_llm_run_resource_state("run-shared-service")
+        with tempfile.TemporaryDirectory() as tmp:
+            args = SimpleNamespace(
+                outputs_dir=tmp,
+                use_qwen8_judge=True,
+                llm_judge_model="qwen3:8b",
+                refresh_llm_judge_cache=False,
+                no_llm_judge_cache=True,
+                llm_timeout=1.0,
+            )
+            request = {
+                "claim_id": "FuturePhage_LIFESTYLE",
+                "claim_type": "lifestyle_safety",
+                "suggested_queries": ["FuturePhage lifecycle"],
+            }
+            record = {
+                "candidate_id": "FuturePhage",
+                "triggered_by_claim_id": "FuturePhage_LIFESTYLE",
+                "triggered_by_claim_type": "lifestyle_safety",
+                "title": "FuturePhage lifecycle",
+                "abstract": "Borderline lifecycle context.",
+            }
+            with mock.patch.object(
+                evidence_audit,
+                "llm_judge_http_post",
+                side_effect=evidence_audit.requests.Timeout("slow model"),
+            ) as post:
+                replanner = run_evidence_pipeline.call_llm_query_replanner(
+                    args,
+                    request,
+                    "FuturePhage",
+                    {"records_found": 0},
+                    ["FuturePhage lifecycle study"],
+                    1,
+                )
+                triage = run_evidence_pipeline.call_llm_borderline_triage(args, record)
+
+        self.assertEqual(replanner["status"], "timeout_exhausted")
+        self.assertEqual(triage["status"], "skipped_runtime_budget")
+        self.assertEqual(post.call_count, 1)
+        self.assertEqual(
+            evidence_audit.LLM_JUDGE_COUNTERS["llm_judge_live_disabled_reason"],
+            "llm_timeout_hard_stop_reached",
+        )
+        self.assertEqual(
+            [event["stage"] for event in evidence_audit.LLM_JUDGE_ATTEMPT_EVENTS],
+            ["query_replanner"],
+        )
+
+    def test_saved_run_llm_counts_reconstruct_into_one_legacy_ledger(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            outputs = Path(tmp)
+            (outputs / "evidence_pipeline_run.json").write_text(json.dumps({
+                "run_id": "run-5536257cd60b465b898abfda05cf4680",
+                "phases": {},
+            }))
+            (outputs / "pipeline_timing_report.json").write_text(json.dumps({
+                "rows": [
+                    {"stage": "existing_evidence_audit", "sample": "T7", "llm_judge_calls": 8, "llm_judge_timeouts": 2, "llm_judge_errors": 2},
+                    {"stage": "backlog_judgment_audit", "sample": "T7", "llm_judge_calls": 8, "llm_judge_timeouts": 2, "llm_judge_errors": 2},
+                    {"stage": "final_validation_audit", "sample": "Phi29", "llm_judge_calls": 8, "llm_judge_timeouts": 1, "llm_judge_errors": 5},
+                    {"stage": "final_validation_audit", "sample": "T3", "llm_judge_calls": 3, "llm_judge_timeouts": 3, "llm_judge_errors": 0},
+                ],
+            }))
+            final = {
+                "outputs_dir": str(outputs),
+                "evidence_improvement_run_summary": {},
+                "llm_screening_events": [],
+                "llm_triage_trace": {"summary": {}},
+            }
+            ledger = compare_scores.build_llm_event_ledger(final)
+            final["llm_event_ledger"] = ledger
+            final["llm_usage"] = compare_scores.build_llm_usage(final)
+            summary = compare_scores.reconcile_llm_usage_with_triage(final)
+
+        self.assertEqual(ledger["source_of_truth"], "legacy_phase_counter_reconstruction")
+        self.assertTrue(ledger["legacy_attempt_identity_reconstructed"])
+        self.assertEqual(ledger["totals"]["live_attempted"], 27)
+        self.assertEqual(ledger["totals"]["timeout"], 8)
+        self.assertEqual(ledger["totals"]["failed"], 17)
+        self.assertEqual(summary["llm_live_calls_attempted"], 27)
+        self.assertEqual(summary["llm_timeout_count"], 8)
+        self.assertEqual(summary["llm_error_count"], 9)
+
+    def test_actual_run_attempt_ledger_is_canonical_over_phase_counters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            outputs = Path(tmp)
+            events = [
+                {
+                    "call_id": "run-current:llm-call-000001",
+                    "stage": "query_replanner",
+                    "claim_id": "FuturePhage_LIFESTYLE",
+                    "candidate_id": "FuturePhage",
+                    "status": "completed",
+                    "response_parsed": True,
+                    "technical_failure": False,
+                    "timeout": False,
+                },
+                {
+                    "call_id": "run-current:llm-call-000002",
+                    "stage": "final_judge",
+                    "claim_id": "FuturePhage_LIFESTYLE",
+                    "candidate_id": "FuturePhage",
+                    "status": "timeout_exhausted",
+                    "response_parsed": False,
+                    "technical_failure": True,
+                    "timeout": True,
+                },
+            ]
+            (outputs / "evidence_pipeline_run.json").write_text(json.dumps({
+                "run_id": "run-current",
+                "phases": {},
+                "llm_attempt_ledger": {"events": events},
+            }))
+            (outputs / "pipeline_timing_report.json").write_text(json.dumps({
+                "rows": [{
+                    "stage": "legacy",
+                    "llm_judge_calls": 99,
+                    "llm_judge_timeouts": 99,
+                    "llm_judge_errors": 0,
+                }],
+            }))
+            ledger = compare_scores.build_llm_event_ledger({
+                "outputs_dir": str(outputs),
+                "evidence_improvement_run_summary": {},
+                "llm_screening_events": [],
+            })
+
+        self.assertEqual(ledger["source_of_truth"], "run_scoped_llm_attempt_ledger")
+        self.assertFalse(ledger["legacy_attempt_identity_reconstructed"])
+        self.assertEqual(ledger["totals"]["live_attempted"], 2)
+        self.assertEqual(ledger["totals"]["timeout"], 1)
+
     def test_deep_profile_enables_bounded_judgment_and_triage_by_default(self):
         args = run_evidence_pipeline.build_parser().parse_args([
             "--speed-profile", "deep",
