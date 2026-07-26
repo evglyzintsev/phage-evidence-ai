@@ -1163,6 +1163,23 @@ class Issue133ApplicabilityRuntimeTests(unittest.TestCase):
         self.assertTrue(args.include_optional_separator_evidence)
         self.assertTrue(optional["explicit_user_requested"])
 
+    def test_optional_llm_categories_have_zero_capacity_without_opt_in(self):
+        args = run_evidence_pipeline.build_parser().parse_args([
+            "--fetch-missing-ranking-critical",
+        ])
+        run_evidence_pipeline.apply_pipeline_mode(args)
+
+        self.assertEqual(args.llm_judge_max_candidates_host, 0)
+        self.assertEqual(args.llm_judge_max_candidates_therapy, 0)
+        self.assertEqual(args.llm_judge_max_candidates_ranking, 0)
+
+        explicit = run_evidence_pipeline.build_parser().parse_args([
+            "--llm-judge-max-candidates-host", "2",
+        ])
+        run_evidence_pipeline.apply_pipeline_mode(explicit)
+        self.assertEqual(explicit.llm_judge_max_candidates_host, 2)
+        self.assertEqual(explicit.llm_judge_max_candidates_therapy, 0)
+
     def test_force_fetch_and_broad_profile_do_not_imply_optional_separators(self):
         for argv in (
             ["--force-literature-fetch"],

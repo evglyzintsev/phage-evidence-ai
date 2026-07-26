@@ -534,6 +534,15 @@ def metadata_file_for_sample(base_dir: Path, sample: str):
     return candidates[0]
 
 
+def effective_optional_llm_candidate_limit(args, category):
+    value = getattr(args, f"llm_judge_max_candidates_{category}", None)
+    if value is not None:
+        return max(0, int(value))
+    if getattr(args, "include_optional_separator_evidence", False):
+        return None
+    return 0
+
+
 def audit_settings_fingerprint(args, use_llm_judge: bool, llm_judge_model: str):
     payload = {
         "manifest_version": RUN_MANIFEST_VERSION,
@@ -552,9 +561,9 @@ def audit_settings_fingerprint(args, use_llm_judge: bool, llm_judge_model: str):
         "llm_judge_max_candidates_by_claim_type": {
             "safety": getattr(args, "llm_judge_max_candidates_safety", None),
             "pipeline": getattr(args, "llm_judge_max_candidates_pipeline", None),
-            "host": getattr(args, "llm_judge_max_candidates_host", None),
-            "therapy": getattr(args, "llm_judge_max_candidates_therapy", None),
-            "ranking": getattr(args, "llm_judge_max_candidates_ranking", None),
+            "host": effective_optional_llm_candidate_limit(args, "host"),
+            "therapy": effective_optional_llm_candidate_limit(args, "therapy"),
+            "ranking": effective_optional_llm_candidate_limit(args, "ranking"),
             "contradiction": getattr(args, "llm_judge_max_candidates_contradiction", None),
         },
         "verify_metadata_online": args.verify_metadata_online,
@@ -8282,6 +8291,14 @@ def apply_pipeline_mode(args):
         args.attempt_literature_90_for_targetable_claims = True
     if getattr(args, "include_optional_separator_evidence", False):
         args.attempt_literature_90_for_targetable_claims = True
+    else:
+        # Unset category limits historically inherited the global LLM budget.
+        # Optional host, therapy and pairwise work gets no capacity unless the
+        # caller explicitly opts into that category or the broader profile.
+        for category in ("host", "therapy", "ranking"):
+            field = f"llm_judge_max_candidates_{category}"
+            if getattr(args, field, None) is None:
+                setattr(args, field, 0)
     configure_effective_literature_iteration(args)
     args.fetch_missing_ranking_critical_requested = bool(getattr(args, "fetch_missing_ranking_critical", False))
     args.cached_report_only_requested = bool(getattr(args, "cached_report_only", False))
