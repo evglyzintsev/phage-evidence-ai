@@ -781,6 +781,42 @@ class Issue133ApplicabilityRuntimeTests(unittest.TestCase):
         self.assertFalse(result["soft_allocation_repaired"])
         self.assertEqual(disabled.max_llm_calls_per_claim, 0)
 
+    def test_deep_profile_enables_bounded_judgment_and_triage_by_default(self):
+        args = run_evidence_pipeline.build_parser().parse_args([
+            "--speed-profile", "deep",
+        ])
+        run_evidence_pipeline.apply_pipeline_mode(args)
+        self.assertTrue(args.use_qwen8_judge)
+        self.assertTrue(args.llm_triage_enabled)
+        self.assertTrue(args.llm_query_replanner_enabled)
+        self.assertGreater(args.max_llm_judgments_per_claim, 0)
+
+    def test_explicit_deterministic_deep_profile_keeps_all_llm_work_disabled(self):
+        args = run_evidence_pipeline.build_parser().parse_args([
+            "--speed-profile", "deep",
+            "--disable-llm-judge",
+            "--disable-llm-borderline-triage",
+        ])
+        run_evidence_pipeline.apply_pipeline_mode(args)
+        self.assertFalse(args.use_llm_judge)
+        self.assertFalse(args.use_qwen8_judge)
+        self.assertFalse(args.llm_triage_enabled)
+        self.assertFalse(args.llm_query_replanner_enabled)
+        self.assertEqual(args.max_live_llm_calls_total, 0)
+        self.assertEqual(args.max_llm_judgments_per_claim, 0)
+        self.assertEqual(
+            args.resolved_resource_policy["global_hard_guards"]["live_llm_calls"],
+            0,
+        )
+
+    def test_literature_90_profile_enables_judgment_without_deep_speed(self):
+        args = run_evidence_pipeline.build_parser().parse_args([
+            "--precision-profile", "literature-90",
+        ])
+        run_evidence_pipeline.apply_pipeline_mode(args)
+        self.assertTrue(args.use_qwen8_judge)
+        self.assertTrue(args.llm_triage_enabled)
+
 
 if __name__ == "__main__":
     unittest.main()

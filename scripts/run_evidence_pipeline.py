@@ -7995,7 +7995,7 @@ def build_parser():
         help=(
             "Validation mode. validate reuses cached backend audits and writes maturity-gated reports without fetch/LLM; "
             "research runs targeted claim-specific fetch/audit; evidence-improve uses conservative bounded targeted review; "
-            "deep-research raises targeted query budget and permits optional LLM/RAG flags."
+            "deep-research raises targeted query budget and enables bounded local judgment unless explicitly disabled."
         ),
     )
 
@@ -8154,11 +8154,12 @@ def build_parser():
 
 def resolved_research_resource_policy(args):
     """Return the post-override resource contract used by every controller."""
+    live_llm_limit = getattr(args, "max_live_llm_calls_total", 60)
     return {
         "global_hard_guards": {
             "runtime_seconds": int(getattr(args, "max_total_improvement_seconds", 2700) or 2700),
             "backend_requests": int(getattr(args, "max_backend_queries_total", 600) or 600),
-            "live_llm_calls": int(getattr(args, "max_live_llm_calls_total", 60) or 60),
+            "live_llm_calls": int(60 if live_llm_limit is None else live_llm_limit),
         },
         "soft_allocations_per_unresolved_claim": {
             "judgment_attempts": int(getattr(args, "max_llm_calls_per_claim", 4) or 0),
@@ -8426,6 +8427,18 @@ def apply_pipeline_mode(args):
         args.max_seconds_per_claim = int(getattr(args, "max_seconds_per_claim", 2700) or 2700)
         args.deterministic_prefilter = True
         args.judge_finalists_only = True
+
+    ambiguity_resolving_profile = bool(
+        mode == "deep-research"
+        or precision_requested
+    )
+    if (
+        ambiguity_resolving_profile
+        and not getattr(args, "disable_llm_judge", False)
+        and not getattr(args, "use_llm_judge", False)
+        and not getattr(args, "use_qwen8_judge", False)
+    ):
+        args.use_qwen8_judge = True
 
     if getattr(args, "disable_llm_judge", False):
         args.use_llm_judge = False
