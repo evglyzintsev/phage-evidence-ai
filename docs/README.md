@@ -258,28 +258,30 @@ For all phages:
   --use-qwen8-judge
 ```
 
-STRICT FULL:
+Strict external-evidence validation:
 
-# 2) First run: strict deterministic full pipeline
+```bash
 .venv/bin/python scripts/run_evidence_pipeline.py \
   --reports-dir reports \
-  --outputs-dir outputs \
-  --fetch-workers 3 \
-  --max-results 8 \
-  --top-missing 5 \
-  --rebuild-cache
+  --outputs-dir outputs/customer-validation \
+  --full-clean-rebuild \
+  --precision-profile literature-90 \
+  --strict-audit-integrity \
+  --verify-audit-integrity \
+  --use-llm-judge \
+  --llm-judge-model qwen3:8b \
+  --enable-llm-borderline-triage \
+  --enable-iterative-fetch
+```
 
-Then, only if that finishes cleanly:
+The output root contains immutable `runs/<run-id>/` artifacts, mutable
+`latest/draft` and `latest/published` projections, and the default reusable
+`cache/`. A nonpublishable run updates only `latest/draft`.
 
-# 2) Final run: strict full pipeline with Qwen judge
-.venv/bin/python scripts/run_evidence_pipeline.py \
-  --reports-dir reports \
-  --outputs-dir outputs \
-  --skip-fetch \
-  --outputs-dir outputs \
-  --rebuild-cache \
-  --use-qwen8-judge
-
-
-Client grade (all phages in reports folder check with iteration):
-  scripts/client_grade_iterative_pipeline.sh
+This command audits the proposed score claims in the discovered DELFI JSON
+files against independent literature and authoritative databases. DELFI output
+is never treated as external evidence. An honest unresolved result is valid;
+search effort alone cannot create confidence. The workflow does not need FASTA
+and does not rerun DELFI. Optional host, therapeutic, or pairwise-separator work
+remains disabled unless `--include-optional-separator-evidence` is explicitly
+supplied.

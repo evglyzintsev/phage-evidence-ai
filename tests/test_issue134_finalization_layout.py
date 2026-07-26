@@ -1,0 +1,365 @@
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import compare_scores  # noqa: E402
+import evidence_audit  # noqa: E402
+import run_evidence_pipeline  # noqa: E402
+import verify_audit_integrity  # noqa: E402
+
+
+class Issue134FinalizationLayoutTests(unittest.TestCase):
+    def test_strict_request_executes_verifier_in_strict_mode(self):
+        args = SimpleNamespace(
+            outputs_dir="/tmp/issue134",
+            verify_audit_integrity=True,
+            strict_audit_integrity=True,
+        )
+        with mock.patch.object(
+            run_evidence_pipeline.verify_audit_integrity,
+            "verify",
+            return_value=[],
+        ) as verify:
+            result = run_evidence_pipeline.run_audit_integrity_phase(args)
+        self.assertTrue(verify.call_args.kwargs["strict"])
+        self.assertTrue(result["strict_requested"])
+        self.assertTrue(result["strict_executed"])
+        self.assertTrue(result["strict_passed"])
+
+    def test_strict_failure_is_recorded_after_real_strict_exception(self):
+        args = SimpleNamespace(
+            outputs_dir="/tmp/issue134",
+            verify_audit_integrity=True,
+            strict_audit_integrity=True,
+        )
+        with mock.patch.object(
+            run_evidence_pipeline.verify_audit_integrity,
+            "verify",
+            side_effect=verify_audit_integrity.AuditIntegrityError("first\nsecond"),
+        ):
+            result = run_evidence_pipeline.run_audit_integrity_phase(args)
+        self.assertFalse(result["passed"])
+        self.assertFalse(result["strict_passed"])
+        self.assertEqual(result["errors"], ["first", "second"])
+
+    def test_concise_and_full_markdown_share_semantics_but_not_accounting_volume(self):
+        source = ROOT / "outputs" / "customer-grade" / "ranking_validation_report.json"
+        report = json.loads(source.read_text(encoding="utf-8"))
+        report.update({
+            "strict_verification_requested": True,
+            "strict_verification_executed": True,
+            "strict_verification_passed": True,
+            "runtime_seconds": 12.5,
+            "exit_status": 2,
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            concise = Path(tmp) / "ranking_validation_report.md"
+            full = Path(tmp) / "ranking_validation_report_full.md"
+            compare_scores.write_markdown_report(concise, report, report_detail="summary")
+            compare_scores.write_markdown_report(full, report, report_detail="full")
+            concise_text = concise.read_text(encoding="utf-8")
+            full_text = full.read_text(encoding="utf-8")
+            concise_semantics, _ = verify_audit_integrity.markdown_artifact_semantics(concise)
+            full_semantics, _ = verify_audit_integrity.markdown_artifact_semantics(full)
+        self.assertEqual(concise_semantics, full_semantics)
+        self.assertNotIn("## Query Budget Accounting", concise_text)
+        self.assertIn("## Query Budget Accounting", full_text)
+        self.assertIn("## Candidate Scientific Findings", concise_text)
+        self.assertLess(len(concise_text), len(full_text))
+
+    def test_nonpublishable_projection_updates_draft_and_preserves_published(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            layout = run_evidence_pipeline.build_output_layout(
+                Path(tmp) / "outputs",
+                "run-134",
+                structured=True,
+            )
+            run_evidence_pipeline.configure_runtime_storage(SimpleNamespace(), layout)
+            for name, content in (
+                ("ranking_validation_report.json", "{}"),
+                ("ranking_validation_report.md", "concise"),
+                ("ranking_validation_report_full.md", "full"),
+                ("run_completion.json", "{}"),
+                ("audit_integrity_verification.json", "{}"),
+            ):
+                (layout.workspace / name).write_text(content, encoding="utf-8")
+            layout.latest_published.mkdir(parents=True)
+            published = layout.latest_published / "ranking_validation_report.md"
+            published.write_text("previous-valid", encoding="utf-8")
+
+            projection = run_evidence_pipeline.project_run_artifacts(
+                layout,
+                {
+                    "client_publishable": False,
+                    "strict_verification_passed": True,
+                },
+            )
+            self.assertTrue((layout.latest_draft / "ranking_validation_report.md").exists())
+            self.assertEqual(published.read_text(encoding="utf-8"), "previous-valid")
+            self.assertFalse(projection["published"])
+            self.assertTrue((layout.run_dir / "reports" / "ranking_validation_report_full.md").exists())
+            reusable = layout.evidence / "execution_workspace"
+            self.assertFalse(layout.workspace.exists())
+            self.assertTrue(reusable.exists())
+            self.assertEqual(
+                (layout.reports / "ranking_validation_report.md").stat().st_ino,
+                (reusable / "ranking_validation_report.md").stat().st_ino,
+            )
+
+    def test_default_cache_is_beneath_the_selected_output_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "project-output"
+            layout = run_evidence_pipeline.build_output_layout(
+                root,
+                "run-134",
+                structured=True,
+            )
+        self.assertEqual(layout.cache_root, (root / "cache").resolve())
+
+    def test_finalization_semantic_mismatch_fails_closed(self):
+        snapshot = {
+            "run_id": "run-134",
+            "execution_complete": False,
+            "scientific_validation_complete": False,
+            "audit_complete": False,
+            "external_validation_achieved": False,
+            "client_publishable": False,
+            "target_confidence_achieved": False,
+            "strict_verification_requested": True,
+            "strict_verification_executed": True,
+            "strict_verification_passed": True,
+            "exit_status": 2,
+            "runtime_seconds": 3.0,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report = root / "report.json"
+            completion = root / "completion.json"
+            concise = root / "concise.md"
+            full = root / "full.md"
+            sidecar = root / "sidecar.json"
+            report.write_text(json.dumps(snapshot), encoding="utf-8")
+            completion.write_text(json.dumps({**snapshot, "exit_status": 0}), encoding="utf-8")
+            marker = "<!-- artifact_semantics: " + json.dumps(snapshot, sort_keys=True) + " -->\n"
+            concise.write_text(marker + "draft\n", encoding="utf-8")
+            full.write_text(marker + "draft\n", encoding="utf-8")
+            sidecar.write_text(json.dumps({
+                "strict_requested": True,
+                "strict_executed": True,
+                "strict_passed": True,
+            }), encoding="utf-8")
+            errors = verify_audit_integrity.verify_finalization_artifacts(
+                report, concise, full, completion, sidecar,
+            )
+        self.assertIn("completion mismatch for exit_status", errors)
+
+    def test_legacy_organizer_indexes_without_moving_or_publishing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            legacy = root / "ranking_validation_report.json"
+            legacy.write_text("{}", encoding="utf-8")
+            manifest_path, payload = run_evidence_pipeline.organize_legacy_outputs(root)
+            self.assertTrue(legacy.exists())
+            self.assertTrue(manifest_path.exists())
+            self.assertFalse(payload["destructive_moves_performed"])
+            self.assertFalse(payload["published_projection_modified"])
+            self.assertEqual(payload["artifacts"][0]["action"], "indexed_in_place")
+
+    def test_paused_evidence_plan_preserves_zero_work_contract(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = SimpleNamespace(
+                reports_dir=str(Path(tmp) / "reports"),
+                outputs_dir=str(Path(tmp) / "outputs"),
+                llm_query_replanner_enabled=False,
+                max_llm_query_replans_per_claim=1,
+                max_llm_query_replans_total=12,
+            )
+            Path(args.outputs_dir).mkdir()
+            plan = run_evidence_pipeline.build_paused_evidence_need_plan(
+                args,
+                1,
+                "pending applicability review",
+            )
+            errors = []
+            verify_audit_integrity.verify_evidence_need_plan(plan, errors)
+        self.assertEqual(errors, [])
+        self.assertEqual(plan["query_deduplication"]["logical_queries_generated"], 0)
+        self.assertEqual(plan["query_deduplication"]["backend_requests_planned"], 0)
+        self.assertEqual(
+            plan["llm_query_replanner"]["execution_contract"]["planned_count"],
+            0,
+        )
+
+    def test_reported_score_parents_use_adapter_declared_leaf_closures(self):
+        source = ROOT / "outputs" / "customer-grade" / "ranking_validation_report.json"
+        report = json.loads(source.read_text(encoding="utf-8"))
+        phage = report["ranked_phages"][0]
+        expected = {
+            row["claim_id"]: sorted(row.get("required_leaf_claim_ids") or [])
+            for row in phage["claim_spec_contract"]["score_parent_claim_specs"]
+        }
+        parent_rows = {
+            row["claim_id"]: row
+            for row in compare_scores.reported_score_claims_from_phage(phage)
+            if row.get("aggregation_role") == "compound_parent"
+            and row.get("claim_id") in expected
+        }
+        self.assertEqual(set(parent_rows), set(expected))
+        for parent_id, leaves in expected.items():
+            self.assertEqual(parent_rows[parent_id]["required_leaf_claim_ids"], leaves)
+
+    def test_legacy_evidence_is_read_through_compatibility_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            primary_archive = root / "cache" / "literature" / "archive"
+            legacy_archive = root / "papers_auto" / "archive"
+            sample_dir = legacy_archive / "FuturePhage"
+            sample_dir.mkdir(parents=True)
+            (sample_dir / "metadata.json").write_text(
+                json.dumps({"sample": "FuturePhage", "records": []}),
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.object(evidence_audit, "AUTO_ARCHIVE_DIR", primary_archive),
+                mock.patch.object(evidence_audit, "AUTO_CURRENT_DIR", root / "cache" / "literature" / "current"),
+                mock.patch.object(evidence_audit, "AUTO_COMPAT_ARCHIVE_DIRS", [legacy_archive]),
+                mock.patch.object(evidence_audit, "AUTO_COMPAT_CURRENT_DIRS", []),
+            ):
+                resolved = evidence_audit.resolve_auto_evidence_dir("FuturePhage")
+        self.assertEqual(resolved, sample_dir)
+
+    def test_zero_query_score_parent_requires_external_source_without_false_exhaustion(self):
+        final = {
+            "evidence_improvement_run_summary": {
+                "iterative_fetch_enabled": True,
+                "enable_iterative_fetch": True,
+            },
+            "ranked_phages": [{"phage_id": "FuturePhage"}],
+            "evidence_improvement_ledger": [{
+                "claim_id": "FuturePhage score reliability",
+                "confidence_after_improvement": 0.0,
+                "target_confidence": 0.9,
+                "literature_targetable": True,
+                "queries_attempted": [],
+                "queries_loaded_or_reused": [],
+                "external_evidence_route": {
+                    "leaf_routes": {
+                        "FuturePhage_AMR_VIRULENCE": {
+                            "terminal_state": "pending_replan",
+                            "more_fetching_can_help": True,
+                        },
+                    },
+                },
+            }],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            route = compare_scores.build_unsupported_claim_routes(
+                final,
+                Path(tmp),
+            )[0]
+        self.assertEqual(route["missing_evidence_route"], "external_source_required")
+        self.assertEqual(route["execution_state"], "planned")
+        self.assertEqual(route["final_state"], "external_source_pending")
+        self.assertFalse(route["bounded_search_completed"])
+        self.assertEqual(route["queries_used"], [])
+
+    def test_non_executable_judgment_backlog_does_not_block_search_replanning(self):
+        args = SimpleNamespace(outputs_dir="/tmp/issue134")
+        gate = {
+            "pending": [{
+                "state": "claim_judgment_pending",
+                "sample": "FuturePhage",
+            }],
+        }
+        refreshed = {
+            "pending": [{
+                "state": "claim_judgment_pending",
+                "sample": "FuturePhage",
+            }],
+        }
+        capacity = {
+            "eligible_ambiguous_material_evidence": True,
+            "llm_requested": False,
+            "explicitly_disabled": True,
+            "global_live_budget_remaining": False,
+        }
+        with (
+            mock.patch.object(
+                run_evidence_pipeline,
+                "ensure_judgment_capacity_for_pending_ambiguity",
+                return_value=capacity,
+            ),
+            mock.patch.object(
+                run_evidence_pipeline,
+                "run_audit_phase",
+                return_value={"completed": [], "failures": [], "timing": []},
+            ),
+            mock.patch.object(
+                run_evidence_pipeline,
+                "evidence_processing_backlog",
+                return_value=refreshed,
+            ),
+            mock.patch.object(
+                run_evidence_pipeline,
+                "sample_from_score",
+                return_value="FuturePhage",
+            ),
+        ):
+            result = run_evidence_pipeline.process_evidence_processing_backlog(
+                args,
+                gate,
+                {"completed": []},
+                {"future.json": Path("future.json")},
+            )
+        self.assertTrue(result["clear_for_replan"])
+        self.assertEqual(result["blocking_after"], [])
+        self.assertEqual(
+            result["deferred_non_executable_judgments"],
+            refreshed["pending"],
+        )
+
+    def test_backlog_audit_runtime_counts_as_evidence_improvement_runtime(self):
+        summary = compare_scores.build_evidence_improvement_run_summary(
+            [],
+            [],
+            {
+                "rows": [{
+                    "stage": "backlog_judgment_audit:FuturePhage",
+                    "seconds": 4.25,
+                }],
+                "pipeline_elapsed_seconds": 7.0,
+            },
+            {"elapsed_seconds": 7.0},
+            "full_clean",
+            proof_rows=[],
+            pipeline_context={},
+        )
+        self.assertEqual(summary["evidence_improvement_runtime_seconds"], 4.25)
+
+    def test_full_clean_zero_query_summary_discloses_no_fresh_search(self):
+        output = io.StringIO()
+        compare_scores.write_evidence_improvement_run_summary(
+            output,
+            {
+                "evidence_improvement_run_summary": {
+                    "run_evidence_mode": "full_clean",
+                    "new_evidence_improvement_attempted": False,
+                },
+            },
+        )
+        text = output.getvalue()
+        self.assertIn("Full-clean rebuild mode was requested", text)
+        self.assertIn("No fresh evidence-improvement search", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

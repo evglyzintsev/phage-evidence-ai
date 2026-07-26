@@ -3878,6 +3878,7 @@ UNSUPPORTED_CLAIM_ROUTES = {
     "local_artifact_search",
     "manual_review_fulltext",
     "assay_required_external",
+    "external_source_required",
     "exhausted_bounded",
     "search_budget_ended",
 }
@@ -4046,7 +4047,7 @@ def verify_typed_score_leaf_lineage(report, errors):
                 if declared_parent_leaves is None:
                     add_error(errors, f"{sample}/{leaf_claim_id}: compound parent is absent from the adapter contract")
                 elif claim_row.get("required_leaf_claim_ids") != declared_parent_leaves:
-                    add_error(errors, f"{sample}/{leaf_claim_id}: compound parent does not enumerate the adapter-declared material leaves")
+                    add_error(errors, f"{sample}/{leaf_claim_id}: compound parent does not enumerate its adapter-declared material leaves")
                 elif not set(declared_parent_leaves) <= expected_leaf_ids:
                     add_error(errors, f"{sample}/{leaf_claim_id}: compound parent references a non-material leaf")
                 if route.get("aggregation_state") not in SCORE_LEAF_AGGREGATION_STATES:
@@ -4535,6 +4536,7 @@ def verify_unsupported_claim_routes(report, markdown_text, errors):
         "structured_provenance_missing_after_artifact_search",
         "full_text_manual_review_required",
         "external_assay_required",
+        "external_source_pending",
         "direct_evidence_found",
         "pending_replan",
         "deferred",
@@ -4557,6 +4559,7 @@ def verify_unsupported_claim_routes(report, markdown_text, errors):
             route_row.get("bounded_search_completed") is False
             and route_row.get("more_fetching_can_help") is True
             and route_row.get("next_search_action")
+            and route_row.get("missing_evidence_route") != "external_source_required"
         ):
             if route_row.get("execution_state") != "pending_replan" or route_row.get("literature_state") != "pending_replan" or route_row.get("target_status") != "incomplete":
                 add_error(errors, f"{claim_id}: incomplete searchable route was not propagated to pending_replan")
@@ -4574,6 +4577,17 @@ def verify_unsupported_claim_routes(report, markdown_text, errors):
         route = route_row.get("missing_evidence_route")
         if route not in UNSUPPORTED_CLAIM_ROUTES:
             add_error(errors, f"{claim_id}: unsupported claim has invalid evidence route {route}")
+        if route == "external_source_required":
+            if route_row.get("execution_state") != "planned":
+                add_error(errors, f"{claim_id}: pending external source is not planned")
+            if route_row.get("final_state") != "external_source_pending":
+                add_error(errors, f"{claim_id}: pending external source has the wrong final state")
+            if route_row.get("search_attempted") or route_row.get("bounded_search_completed"):
+                add_error(errors, f"{claim_id}: unexecuted external source is presented as a completed search")
+            if not route_row.get("required_evidence_source_types"):
+                add_error(errors, f"{claim_id}: pending external source omits its source contract")
+            if not route_row.get("next_search_action"):
+                add_error(errors, f"{claim_id}: pending external source omits its executable next action")
         expected_audit_attempted = bool(
             route_row.get("structured_provenance_audit_attempted")
             or route_row.get("pairwise_audit_attempted")
@@ -4586,7 +4600,7 @@ def verify_unsupported_claim_routes(report, markdown_text, errors):
         )
         if any(ledger_row.get(field) != route_row.get(field) for field in operation_fields):
             add_error(errors, f"{claim_id}: ledger and unsupported route operation states contradict")
-        if route not in {"exhausted_bounded", "search_budget_ended", "assay_required_external", "literature_iterative_fetch"} and route_row.get("search_or_audit_attempted") is not True:
+        if route not in {"exhausted_bounded", "search_budget_ended", "assay_required_external", "external_source_required", "literature_iterative_fetch"} and route_row.get("search_or_audit_attempted") is not True:
             add_error(errors, f"{claim_id}: active evidence route was reported without a search/audit attempt")
         if route_row.get("search_or_audit_attempted") and route_row.get("final_state") not in allowed_final_states:
             add_error(errors, f"{claim_id}: attempted unsupported route lacks a valid final evidence state")
@@ -6564,6 +6578,96 @@ def verify_canonical_run_state(report, report_json_path, markdown_path, artifact
     for field, expected in metadata.items():
         if manifest.get(field) != expected:
             add_error(errors, f"audit_manifest.json canonical metadata mismatch for {field}")
+
+
+FINALIZATION_SEMANTIC_FIELDS = (
+    "run_id",
+    "execution_complete",
+    "scientific_validation_complete",
+    "audit_complete",
+    "external_validation_achieved",
+    "client_publishable",
+    "target_confidence_achieved",
+    "strict_verification_requested",
+    "strict_verification_executed",
+    "strict_verification_passed",
+    "exit_status",
+    "runtime_seconds",
+)
+
+
+def markdown_artifact_semantics(markdown_path: Path):
+    text = Path(markdown_path).read_text(encoding="utf-8")
+    match = re.search(r"<!-- artifact_semantics: (\{.*?\}) -->", text)
+    if not match:
+        return None, text
+    try:
+        return json.loads(match.group(1)), text
+    except json.JSONDecodeError:
+        return None, text
+
+
+def verify_finalization_artifacts(
+    report_json_path: Path,
+    concise_markdown_path: Path,
+    full_markdown_path: Path,
+    completion_path: Path,
+    sidecar_path: Path,
+    *,
+    strict=False,
+):
+    """Verify final projections after the scientific verifier has executed."""
+    errors = []
+    report = read_json(Path(report_json_path))
+    completion = read_json(Path(completion_path))
+    sidecar = read_json(Path(sidecar_path))
+    concise_semantics, concise_text = markdown_artifact_semantics(concise_markdown_path)
+    full_semantics, full_text = markdown_artifact_semantics(full_markdown_path)
+    if concise_semantics is None:
+        add_error(errors, "concise Markdown missing valid artifact_semantics")
+    if full_semantics is None:
+        add_error(errors, "full Markdown missing valid artifact_semantics")
+
+    report_semantics = {
+        field: report.get(field)
+        for field in FINALIZATION_SEMANTIC_FIELDS
+    }
+    completion_semantics = {
+        field: completion.get(field)
+        for field in FINALIZATION_SEMANTIC_FIELDS
+    }
+    for field in FINALIZATION_SEMANTIC_FIELDS:
+        expected = report_semantics.get(field)
+        if completion_semantics.get(field) != expected:
+            add_error(errors, f"completion mismatch for {field}")
+        if concise_semantics is not None and concise_semantics.get(field) != expected:
+            add_error(errors, f"concise Markdown mismatch for {field}")
+        if full_semantics is not None and full_semantics.get(field) != expected:
+            add_error(errors, f"full Markdown mismatch for {field}")
+
+    strict_expected = bool(report.get("strict_verification_requested"))
+    if sidecar.get("strict_requested") != strict_expected:
+        add_error(errors, "verification sidecar strict_requested mismatch")
+    if sidecar.get("strict_executed") != bool(report.get("strict_verification_executed")):
+        add_error(errors, "verification sidecar strict_executed mismatch")
+    if sidecar.get("strict_passed") != bool(report.get("strict_verification_passed")):
+        add_error(errors, "verification sidecar strict_passed mismatch")
+    if strict_expected and sidecar.get("strict_executed") is not True:
+        add_error(errors, "strict verification was requested but not executed")
+    if report.get("client_publishable") and not sidecar.get("strict_passed"):
+        add_error(errors, "client publication is true without a strict verification pass")
+    if (
+        "target not achieved" in concise_text.lower()
+        or "more research needed" in concise_text.lower()
+    ) and report.get("external_validation_achieved"):
+        add_error(errors, "concise Markdown says more research is needed while external validation is achieved")
+    if report.get("client_publishable") and "not client-publishable" in concise_text.lower():
+        add_error(errors, "concise Markdown publication wording contradicts JSON")
+    if concise_semantics != full_semantics:
+        add_error(errors, "concise and full Markdown semantic envelopes differ")
+    if errors and strict:
+        raise AuditIntegrityError("\n".join(errors))
+    return errors
 
 
 def verify(report_json_path: Path, markdown_path: Path, artifacts_dir: Path, strict=False):

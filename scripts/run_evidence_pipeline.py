@@ -112,6 +112,199 @@ class ExecutionPolicy:
         return asdict(self)
 
 
+@dataclass(frozen=True)
+class OutputLayout:
+    """One owner for run artifacts, mutable projections, and durable caches."""
+
+    root: Path
+    run_id: str
+    run_dir: Path
+    workspace: Path
+    reports: Path
+    candidates: Path
+    evidence: Path
+    traces: Path
+    verification: Path
+    logs: Path
+    latest_draft: Path
+    latest_published: Path
+    cache_root: Path
+    structured: bool = True
+
+    def to_dict(self):
+        return {
+            key: str(value) if isinstance(value, Path) else value
+            for key, value in asdict(self).items()
+        }
+
+
+def build_output_layout(outputs_root: Path, run_id: str, *, structured=True, cache_root=None):
+    # Keep the caller's absolute spelling (notably macOS /var versus
+    # /private/var) so emitted paths and callback arguments remain stable.
+    # Artifact identity is carried by run_id; resolving filesystem aliases
+    # here only changes the public contract without adding safety.
+    outputs_root = Path(outputs_root).absolute()
+    if not structured:
+        return OutputLayout(
+            root=outputs_root,
+            run_id=run_id,
+            run_dir=outputs_root,
+            workspace=outputs_root,
+            reports=outputs_root,
+            candidates=outputs_root,
+            evidence=outputs_root,
+            traces=outputs_root / "audit_integrity_artifacts",
+            verification=outputs_root,
+            logs=outputs_root,
+            latest_draft=outputs_root,
+            latest_published=outputs_root,
+            cache_root=Path(cache_root or outputs_root / "cache").resolve(),
+            structured=False,
+        )
+    run_dir = outputs_root / "runs" / run_id
+    return OutputLayout(
+        root=outputs_root,
+        run_id=run_id,
+        run_dir=run_dir,
+        workspace=run_dir / "temporary",
+        reports=run_dir / "reports",
+        candidates=run_dir / "candidates",
+        evidence=run_dir / "evidence",
+        traces=run_dir / "traces",
+        verification=run_dir / "verification",
+        logs=run_dir / "logs",
+        latest_draft=outputs_root / "latest" / "draft",
+        latest_published=outputs_root / "latest" / "published",
+        cache_root=Path(cache_root or outputs_root / "cache").resolve(),
+        structured=True,
+    )
+
+
+def configure_runtime_storage(args, layout: OutputLayout):
+    """Resolve all mutable generated-data roots before any worker starts."""
+    for path in (
+        layout.workspace,
+        layout.reports,
+        layout.candidates,
+        layout.evidence,
+        layout.traces,
+        layout.verification,
+        layout.logs,
+        layout.cache_root,
+    ):
+        path.mkdir(parents=True, exist_ok=True)
+    args.outputs_root = str(layout.root)
+    args.outputs_dir = str(layout.workspace)
+    args.cache_root = str(layout.cache_root)
+    args.run_directory = str(layout.run_dir)
+    args.output_layout = layout.to_dict()
+    project_root = Path(
+        getattr(args, "reports_dir", evidence_audit.BASE_DIR / "reports")
+    ).resolve().parent
+    args.legacy_auto_archive_dirs = [
+        str(project_root / "papers_auto" / "archive"),
+    ]
+    args.legacy_auto_current_dirs = [
+        str(project_root / "papers_auto" / "current"),
+    ]
+
+    evidence_audit.OUTPUTS_DIR = layout.workspace
+    evidence_audit.CACHE_DIR = layout.cache_root / "embeddings"
+    evidence_audit.LLM_JUDGE_CACHE_DIR = layout.cache_root / "judgments"
+    evidence_audit.AUTO_CURRENT_DIR = layout.cache_root / "literature" / "current"
+    evidence_audit.AUTO_ARCHIVE_DIR = layout.cache_root / "literature" / "archive"
+    evidence_audit.AUTO_COMPAT_CURRENT_DIRS = [
+        Path(path) for path in args.legacy_auto_current_dirs
+    ]
+    evidence_audit.AUTO_COMPAT_ARCHIVE_DIRS = [
+        Path(path) for path in args.legacy_auto_archive_dirs
+    ]
+    fetch_papers.AUTO_DIR = evidence_audit.AUTO_CURRENT_DIR
+    fetch_papers.ARCHIVE_DIR = evidence_audit.AUTO_ARCHIVE_DIR
+    fetch_papers.BATCH_RUNS_DIR = layout.cache_root / "literature" / "batch_runs"
+    fetch_papers.LITERATURE_CACHE_DIR = layout.cache_root / "literature" / "queries"
+    fetch_papers.PAPERS_CACHE_DIR = layout.cache_root / "fulltext"
+
+
+def seed_workspace_from_latest_draft(layout: OutputLayout):
+    """Copy only reusable execution artifacts, never a prior final report."""
+    if not layout.structured:
+        return {"seeded": False, "reason": "legacy_flat_output_mode", "files": []}
+    pointer = layout.latest_draft / "run_pointer.json"
+    try:
+        previous = json.loads(pointer.read_text(encoding="utf-8"))
+        previous_workspace = Path(previous["workspace"])
+    except (OSError, KeyError, json.JSONDecodeError):
+        previous = {"run_id": "legacy-import"}
+        previous_workspace = next(
+            (
+                candidate for candidate in (
+                    layout.root,
+                    layout.root / "customer-grade",
+                )
+                if candidate.exists()
+                and any(candidate.glob("*_evidence_audit_backend.json"))
+            ),
+            None,
+        )
+        if previous_workspace is None:
+            return {"seeded": False, "reason": "no_latest_draft_or_legacy_artifacts", "files": []}
+    if not previous_workspace.exists() or previous_workspace.resolve() == layout.workspace.resolve():
+        return {"seeded": False, "reason": "latest_workspace_unavailable", "files": []}
+    patterns = (
+        "*_evidence_audit_backend.json",
+        "*_run_manifest.json",
+        "*_missing_evidence_requests.json",
+        "fetch_attempt_manifest.json",
+        "database_attempts.jsonl",
+    )
+    copied = []
+    for pattern in patterns:
+        for source in previous_workspace.glob(pattern):
+            if not source.is_file():
+                continue
+            destination = layout.workspace / source.name
+            shutil.copy2(source, destination)
+            copied.append(str(destination))
+    return {
+        "seeded": bool(copied),
+        "reason": "latest_draft_reusable_artifacts" if copied else "no_reusable_artifacts",
+        "source_run_id": previous.get("run_id"),
+        "files": copied,
+    }
+
+
+def organize_legacy_outputs(outputs_root: Path):
+    """Index legacy top-level artifacts without moving or deleting history."""
+    outputs_root = Path(outputs_root).resolve()
+    imported = outputs_root / "legacy" / "imported"
+    imported.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    manifest_path = imported / f"migration_manifest_{timestamp}.json"
+    protected = {"runs", "latest", "legacy"}
+    rows = []
+    for path in sorted(outputs_root.iterdir()) if outputs_root.exists() else []:
+        if path.name in protected:
+            continue
+        if path.is_file():
+            rows.append({
+                "legacy_path": str(path),
+                "kind": "file",
+                "sha256": sha256_file(path),
+                "action": "indexed_in_place",
+            })
+    payload = {
+        "schema_version": "2026-07-26.legacy-output-index-v1",
+        "generated_at_utc": utc_now(),
+        "outputs_root": str(outputs_root),
+        "destructive_moves_performed": False,
+        "published_projection_modified": False,
+        "artifacts": rows,
+    }
+    manifest_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    return manifest_path, payload
+
+
 def build_execution_policy(args):
     """Freeze the normalized CLI configuration after mode expansion.
 
@@ -524,6 +717,9 @@ def manual_papers_fingerprint(base_dir: Path):
 def metadata_file_for_sample(base_dir: Path, sample: str):
     safe = evidence_audit.safe_filename(sample)
     candidates = [
+        Path(fetch_papers.ARCHIVE_DIR) / safe / "metadata.json",
+        Path(fetch_papers.BATCH_RUNS_DIR) / safe / "metadata.json",
+        Path(fetch_papers.AUTO_DIR) / "metadata.json",
         base_dir / "papers_auto" / "archive" / safe / "metadata.json",
         base_dir / "papers_auto" / "batch_runs" / safe / "metadata.json",
         base_dir / "papers_auto" / "current" / "metadata.json",
@@ -697,10 +893,36 @@ def process_evidence_processing_backlog(args, gate: dict, targeted_fetch_phase: 
     )
     refreshed = evidence_processing_backlog(Path(args.outputs_dir), targeted_fetch_phase)
     llm_stop_reason = evidence_audit.live_llm_budget_stop_reason()
-    blocking_pending, deferred_judgments = partition_non_executable_llm_backlog(
-        refreshed.get("pending") or [],
-        llm_stop_reason,
+    judgment_executable = bool(
+        judgment_capacity["eligible_ambiguous_material_evidence"]
+        and judgment_capacity["llm_requested"]
+        and not judgment_capacity["explicitly_disabled"]
+        and judgment_capacity["global_live_budget_remaining"]
     )
+    if llm_stop_reason:
+        blocking_pending, deferred_judgments = partition_non_executable_llm_backlog(
+            refreshed.get("pending") or [],
+            llm_stop_reason,
+        )
+    elif judgment_capacity["eligible_ambiguous_material_evidence"] and not judgment_executable:
+        llm_stop_reason = (
+            "llm_judgment_explicitly_disabled"
+            if judgment_capacity["explicitly_disabled"] else
+            "llm_judgment_not_requested"
+            if not judgment_capacity["llm_requested"] else
+            "llm_live_budget_unavailable"
+        )
+        deferred_judgments = [
+            item for item in refreshed.get("pending") or []
+            if item.get("state") in LLM_DEPENDENT_BACKLOG_STATES
+        ]
+        blocking_pending = [
+            item for item in refreshed.get("pending") or []
+            if item not in deferred_judgments
+        ]
+    else:
+        blocking_pending = list(refreshed.get("pending") or [])
+        deferred_judgments = []
     return {
         "priority_order": [
             "unjudged_relevant_passages", "retryable_judgment_failures", "manual_review_candidates",
@@ -713,6 +935,7 @@ def process_evidence_processing_backlog(args, gate: dict, targeted_fetch_phase: 
         "pending_before": list(gate.get("pending") or []),
         "pending_after": list(refreshed.get("pending") or []),
         "blocking_pending_after": blocking_pending,
+        "blocking_after": blocking_pending,
         "deferred_non_executable_judgments": deferred_judgments,
         "llm_stop_reason": llm_stop_reason,
         "clear_for_replan": not blocking_pending,
@@ -728,6 +951,7 @@ def ensure_judgment_capacity_for_pending_ambiguity(args, pending_work):
     """
     eligible = any(
         item.get("state") in {
+            "claim_judgment_pending",
             "unjudged_material_applicability", "unjudged_material_passage",
             "unresolved_manual_review", "retryable_judgment_failure",
         }
@@ -3598,6 +3822,12 @@ def run_llm_borderline_triage_phase(args, targeted_fetch_phase, iteration):
 
 
 def _targeted_fetch_worker(job: dict):
+    if job.get("cache_root"):
+        cache_root = Path(job["cache_root"])
+        fetch_papers.ARCHIVE_DIR = cache_root / "literature" / "archive"
+        fetch_papers.BATCH_RUNS_DIR = cache_root / "literature" / "batch_runs"
+        fetch_papers.LITERATURE_CACHE_DIR = cache_root / "literature" / "queries"
+        fetch_papers.PAPERS_CACHE_DIR = cache_root / "fulltext"
     return fetch_papers.fetch_for_score(
         score_file=Path(job["score_file"]),
         max_results_per_query=job["max_results"],
@@ -4295,6 +4525,94 @@ def rewrite_targeted_plans_after_dedup(samples, unique_query_pairs, duplicate_re
             request.get("suggested_queries") for request in rewritten_requests
         )
     return planned_slot_records
+
+
+def write_evidence_need_plan_artifact(outputs_dir, plan):
+    outputs_dir = Path(outputs_dir)
+    plan_text = json.dumps(plan, indent=2, ensure_ascii=False)
+    (outputs_dir / "evidence_need_plan.json").write_text(plan_text, encoding="utf-8")
+    artifacts_dir = outputs_dir / "audit_integrity_artifacts"
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    (artifacts_dir / "evidence_need_plan.json").write_text(plan_text, encoding="utf-8")
+    return plan
+
+
+def build_paused_evidence_need_plan(args, iteration, reason):
+    """Emit a typed zero-work plan when evidence processing blocks replanning."""
+    zero_query_counts = {
+        "planned_query_slots": 0,
+        "generated_query_pairs": 0,
+        "logical_queries_generated": 0,
+        "planned_query_pairs": 0,
+        "backend_requests_planned": 0,
+        "planned_queries": 0,
+        "planned_backend_requests": 0,
+        "ungenerated_query_slots": 0,
+        "ungenerated_slot_records": [],
+        "unique_query_variants": 0,
+        "duplicate_query_variants": 0,
+        "logical_query_ids": [],
+        "query_slot_records": [],
+    }
+    zero_replanner_contract = {
+        "planned_count": 0,
+        "executed_count": 0,
+        "deferred_count": 0,
+        "live_llm_executed_count": 0,
+        "materialized_variant_count": 0,
+        "canonical_slot_ids": [],
+        "planned_before_deterministic_extensions": True,
+        "no_materially_new_terminal_allowed_when_unexecuted": True,
+    }
+    plan = {
+        "plan_version": EVIDENCE_NEED_PLAN_VERSION,
+        "iteration": int(iteration or 1),
+        "generated_at_utc": utc_now(),
+        "reports_dir": str(Path(args.reports_dir)),
+        "outputs_dir": str(Path(args.outputs_dir)),
+        "planning_state": "paused_for_existing_evidence_processing",
+        "planning_pause_reason": reason,
+        "samples": [],
+        "targeted_score_files": [],
+        "targeted_fetch_required_count": 0,
+        "database_targeted_score_files": [],
+        "database_execution_required_count": 0,
+        "skipped_recent_fetch_attempts": [],
+        "query_cap_events": [],
+        "query_deduplication": zero_query_counts,
+        "planner_state_cache": {},
+        "llm_query_replanner": {
+            "enabled": bool(getattr(args, "llm_query_replanner_enabled", False)),
+            "max_calls_per_claim": int(getattr(args, "max_llm_query_replans_per_claim", 1) or 0),
+            "max_calls_total": int(getattr(args, "max_llm_query_replans_total", 12) or 0),
+            "items": [],
+            "deterministic_query_refinement": {
+                "requested_count": 0,
+                "executed_count": 0,
+            },
+            "live_llm_query_replanner": {
+                "requested_count": 0,
+                "executed_count": 0,
+            },
+            "execution_contract": zero_replanner_contract,
+            "confidence_effect_allowed": False,
+        },
+        "planner_timing": {
+            "total_seconds": 0.0,
+            "request_loading_seconds": 0.0,
+            "refinement_seconds": 0.0,
+            "attempt_manifest_filter_seconds": 0.0,
+            "query_generation_seconds": 0.0,
+            "query_slot_materialization_seconds": 0.0,
+            "state_reconciliation_seconds": 0.0,
+            "full_audit_calls": 0,
+            "network_calls": 0,
+            "side_effects": [],
+            "memoized_unchanged_claim_states": 0,
+            "per_sample": [],
+        },
+    }
+    return write_evidence_need_plan_artifact(args.outputs_dir, plan)
 
 
 def build_evidence_need_plan(args, score_files, iteration=1, prior_iteration_outcomes=None):
@@ -5203,13 +5521,7 @@ def build_evidence_need_plan(args, score_files, iteration=1, prior_iteration_out
     )
     planner_timing["total_seconds"] = round(time.perf_counter() - planner_started, 6)
     plan["planner_timing"] = planner_timing
-    plan_path = outputs_dir / "evidence_need_plan.json"
-    plan_text = json.dumps(plan, indent=2, ensure_ascii=False)
-    plan_path.write_text(plan_text, encoding="utf-8")
-    artifacts_dir = outputs_dir / "audit_integrity_artifacts"
-    artifacts_dir.mkdir(parents=True, exist_ok=True)
-    (artifacts_dir / "evidence_need_plan.json").write_text(plan_text, encoding="utf-8")
-    return plan
+    return write_evidence_need_plan_artifact(outputs_dir, plan)
 
 
 def reconcile_evidence_need_plan_with_fetch_manifest(args, plan: dict):
@@ -5589,6 +5901,7 @@ def run_targeted_fetch_phase(args, evidence_need_plan: dict, score_file_by_path:
             "triggered_request_count": sample_plan.get("high_priority_fetchable_request_count", 0),
             "triggered_requests": sample_plan.get("requests", []),
             "run_id": getattr(args, "current_run_id", None),
+            "cache_root": getattr(args, "cache_root", None),
         })
 
     worker_count = max(
@@ -5711,6 +6024,18 @@ def _audit_phase_worker(job: dict):
     sample_start = time.time()
 
     evidence_audit.OUTPUTS_DIR = Path(args.outputs_dir)
+    if getattr(args, "cache_root", None):
+        cache_root = Path(args.cache_root)
+        evidence_audit.CACHE_DIR = cache_root / "embeddings"
+        evidence_audit.LLM_JUDGE_CACHE_DIR = cache_root / "judgments"
+        evidence_audit.AUTO_CURRENT_DIR = cache_root / "literature" / "current"
+        evidence_audit.AUTO_ARCHIVE_DIR = cache_root / "literature" / "archive"
+        evidence_audit.AUTO_COMPAT_CURRENT_DIRS = [
+            Path(path) for path in getattr(args, "legacy_auto_current_dirs", [])
+        ]
+        evidence_audit.AUTO_COMPAT_ARCHIVE_DIRS = [
+            Path(path) for path in getattr(args, "legacy_auto_archive_dirs", [])
+        ]
     evidence_audit.EMBED_MODEL = args.embed_model
     evidence_audit.EMBED_MODEL_REVISION = getattr(args, "embedding_model_revision", evidence_audit.EMBED_MODEL_REVISION)
     evidence_audit.EMBEDDING_BATCH_SIZE = max(1, int(getattr(args, "embedding_batch_size", evidence_audit.EMBEDDING_BATCH_SIZE) or 1))
@@ -6154,6 +6479,7 @@ def run_compare_phase(args):
         "outputs_dir": str(outputs_dir),
         "json": str(outputs_dir / "ranking_validation_report.json"),
         "markdown": str(outputs_dir / "ranking_validation_report.md"),
+        "full_markdown": str(outputs_dir / "ranking_validation_report_full.md"),
     }
 
 
@@ -6534,17 +6860,26 @@ def run_audit_integrity_phase(args):
             "reason": "audit integrity verification was not requested",
         }
     report_json = outputs_dir / "ranking_validation_report.json"
-    markdown = outputs_dir / "ranking_validation_report.md"
+    markdown = outputs_dir / "ranking_validation_report_full.md"
+    if not markdown.exists():
+        markdown = outputs_dir / "ranking_validation_report.md"
     artifacts_dir = outputs_dir / "audit_integrity_artifacts"
-    errors = verify_audit_integrity.verify(
-        report_json,
-        markdown,
-        artifacts_dir,
-        strict=False,
-    )
+    strict_requested = bool(getattr(args, "strict_audit_integrity", False))
+    try:
+        errors = verify_audit_integrity.verify(
+            report_json,
+            markdown,
+            artifacts_dir,
+            strict=strict_requested,
+        )
+    except verify_audit_integrity.AuditIntegrityError as exc:
+        errors = [line for line in str(exc).splitlines() if line.strip()]
     return {
         "skipped": False,
-        "strict": bool(getattr(args, "strict_audit_integrity", False)),
+        "strict": strict_requested,
+        "strict_requested": strict_requested,
+        "strict_executed": strict_requested,
+        "strict_passed": bool(strict_requested and not errors),
         "passed": not errors,
         "error_count": len(errors),
         "errors": errors,
@@ -6552,23 +6887,43 @@ def run_audit_integrity_phase(args):
     }
 
 
-def write_verification_sidecar(outputs_dir: Path, verification: dict, *, report_generation_count: int, verifier_count: int):
+def write_verification_sidecar(
+    outputs_dir: Path,
+    verification: dict,
+    *,
+    report_generation_count: int,
+    verifier_count: int,
+    output_paths=None,
+):
     """Record verifier outcome without mutating or regenerating canonical output."""
     outputs_dir = Path(outputs_dir)
     report_json = outputs_dir / "ranking_validation_report.json"
     markdown = outputs_dir / "ranking_validation_report.md"
+    full_markdown = outputs_dir / "ranking_validation_report_full.md"
+    output_paths = output_paths or {}
     payload = {
         "schema_version": "2026-07-21.single-pass-verification-v1",
         "generated_at_utc": utc_now(),
         "passed": bool(verification.get("passed")),
         "strict": bool(verification.get("strict")),
+        "strict_requested": bool(verification.get("strict_requested", verification.get("strict"))),
+        "strict_executed": bool(verification.get("strict_executed", verification.get("strict"))),
+        "strict_passed": bool(
+            verification.get("strict_passed")
+            if verification.get("strict_passed") is not None
+            else verification.get("strict") and verification.get("passed")
+        ),
         "skipped": bool(verification.get("skipped")),
         "error_count": int(verification.get("error_count") or 0),
         "errors": list(verification.get("errors") or []),
-        "report_json": str(report_json),
+        "report_json": str(output_paths.get("json") or report_json),
         "report_json_sha256": sha256_file(report_json) if report_json.exists() else None,
-        "report_markdown": str(markdown),
+        "report_markdown": str(output_paths.get("concise_markdown") or markdown),
         "report_markdown_sha256": sha256_file(markdown) if markdown.exists() else None,
+        "report_full_markdown": str(output_paths.get("full_markdown") or full_markdown),
+        "report_full_markdown_sha256": (
+            sha256_file(full_markdown) if full_markdown.exists() else None
+        ),
         "report_generation_count": int(report_generation_count),
         "verifier_count": int(verifier_count),
         "canonical_report_regenerated_after_verification": False,
@@ -6576,6 +6931,197 @@ def write_verification_sidecar(outputs_dir: Path, verification: dict, *, report_
     path = outputs_dir / "audit_integrity_verification.json"
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     return {**payload, "path": str(path)}
+
+
+def _atomic_write_json(path: Path, payload: dict):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    temporary.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def _atomic_project_file(source: Path, destination: Path):
+    """Atomically project an immutable artifact without duplicating its bytes."""
+    source = Path(source)
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        os.link(source, temporary)
+        strategy = "hardlink"
+    except OSError:
+        shutil.copy2(source, temporary)
+        strategy = "copy_cross_filesystem_fallback"
+    os.replace(temporary, destination)
+    return strategy
+
+
+def final_report_paths(layout: OutputLayout):
+    return {
+        "json": layout.reports / "ranking_validation_report.json",
+        "concise_markdown": layout.reports / "ranking_validation_report.md",
+        "full_markdown": layout.reports / "ranking_validation_report_full.md",
+        "completion": layout.reports / "run_completion.json",
+        "verification": layout.verification / "audit_integrity_verification.json",
+        "canonical_state": layout.traces / "audit_integrity" / "canonical_run_state.json",
+        "artifact_manifest": layout.traces / "audit_integrity" / "audit_manifest.json",
+    }
+
+
+def update_latest_projection(layout: OutputLayout, completion: dict):
+    paths = final_report_paths(layout)
+    layout.latest_draft.mkdir(parents=True, exist_ok=True)
+    for name, source in (
+        ("ranking_validation_report.json", paths["json"]),
+        ("ranking_validation_report.md", paths["concise_markdown"]),
+        ("ranking_validation_report_full.md", paths["full_markdown"]),
+        ("run_completion.json", paths["completion"]),
+    ):
+        if source.exists():
+            _atomic_project_file(source, layout.latest_draft / name)
+    reusable_workspace = layout.evidence / "execution_workspace"
+    pointer = {
+        "run_id": layout.run_id,
+        "run_directory": str(layout.run_dir),
+        "workspace": str(
+            reusable_workspace if reusable_workspace.exists() else layout.workspace
+        ),
+        "reports": {key: str(value) for key, value in paths.items()},
+        "client_publishable": bool(completion.get("client_publishable")),
+        "strict_verification_passed": bool(completion.get("strict_verification_passed")),
+        "updated_at_utc": utc_now(),
+    }
+    _atomic_write_json(layout.latest_draft / "run_pointer.json", pointer)
+
+    published = False
+    if completion.get("client_publishable") and completion.get("strict_verification_passed"):
+        layout.latest_published.mkdir(parents=True, exist_ok=True)
+        for name, source in (
+            ("ranking_validation_report.json", paths["json"]),
+            ("ranking_validation_report.md", paths["concise_markdown"]),
+            ("ranking_validation_report_full.md", paths["full_markdown"]),
+            ("run_completion.json", paths["completion"]),
+        ):
+            _atomic_project_file(source, layout.latest_published / name)
+        _atomic_write_json(layout.latest_published / "run_pointer.json", pointer)
+        published = True
+    return {
+        "latest_draft": str(layout.latest_draft),
+        "latest_published": str(layout.latest_published) if published else None,
+        "published": published,
+        "nonpublication_reason": (
+            None if published else
+            "strict verification did not pass" if not completion.get("strict_verification_passed") else
+            "scientific validation is incomplete or client publication blockers remain"
+        ),
+    }
+
+
+def project_run_artifacts(layout: OutputLayout, completion: dict):
+    """Project a finalized flat workspace into the immutable run structure."""
+    if not layout.structured:
+        return {
+            "run_directory": str(layout.run_dir),
+            "latest_draft": str(layout.latest_draft),
+            "latest_published": None,
+            "published": False,
+            "nonpublication_reason": "legacy_flat_output_mode",
+        }
+    paths = final_report_paths(layout)
+    for destination in (
+        layout.reports, layout.candidates, layout.evidence,
+        layout.traces, layout.verification, layout.logs,
+    ):
+        destination.mkdir(parents=True, exist_ok=True)
+    projection_strategies = []
+    for name, destination in (
+        ("ranking_validation_report.json", paths["json"]),
+        ("ranking_validation_report.md", paths["concise_markdown"]),
+        ("ranking_validation_report_full.md", paths["full_markdown"]),
+        ("run_completion.json", paths["completion"]),
+    ):
+        source = layout.workspace / name
+        if source.exists():
+            projection_strategies.append(_atomic_project_file(source, destination))
+
+    for source in layout.workspace.glob("*_evidence_audit_backend.json"):
+        candidate = source.name.removesuffix("_evidence_audit_backend.json")
+        destination = layout.candidates / candidate
+        destination.mkdir(parents=True, exist_ok=True)
+        projection_strategies.append(
+            _atomic_project_file(source, destination / "evidence_audit.json")
+        )
+        for suffix, target in (
+            ("_evidence_audit.md", "evidence_audit.md"),
+            ("_short_description.txt", "short_description.txt"),
+            ("_run_manifest.json", "run_manifest.json"),
+        ):
+            companion = layout.workspace / f"{candidate}{suffix}"
+            if companion.exists():
+                projection_strategies.append(
+                    _atomic_project_file(companion, destination / target)
+                )
+
+    artifacts = layout.workspace / "audit_integrity_artifacts"
+    if artifacts.exists():
+        os.replace(artifacts, layout.traces / "audit_integrity")
+    for name in (
+        "evidence_need_plan.json", "fetch_attempt_manifest.json",
+        "database_attempts.jsonl", "query_budget_accounting.json",
+    ):
+        source = layout.workspace / name
+        if source.exists():
+            projection_strategies.append(
+                _atomic_project_file(source, layout.traces / name)
+            )
+    for name in (
+        "evidence_pipeline_run.json", "pipeline_timing_report.json",
+        "pipeline_execution_context.json",
+    ):
+        source = layout.workspace / name
+        if source.exists():
+            projection_strategies.append(
+                _atomic_project_file(source, layout.logs / name)
+            )
+    for directory in ("targeted_fetch_metadata", "targeted_genome_database_metadata"):
+        source = layout.workspace / directory
+        if source.exists():
+            os.replace(source, layout.evidence / directory)
+    sidecar = layout.workspace / "audit_integrity_verification.json"
+    if sidecar.exists():
+        projection_strategies.append(
+            _atomic_project_file(sidecar, paths["verification"])
+        )
+
+    temporary_preserved = not bool(completion.get("strict_verification_passed"))
+    reusable_workspace = layout.evidence / "execution_workspace"
+    if not temporary_preserved and layout.workspace.exists():
+        os.replace(layout.workspace, reusable_workspace)
+
+    layout_manifest = {
+        "schema_version": "2026-07-26.output-layout-v1",
+        "run_id": layout.run_id,
+        "immutable_run_directory": str(layout.run_dir),
+        "temporary_workspace": (
+            str(layout.workspace) if temporary_preserved else None
+        ),
+        "temporary_preserved_for_failed_run_diagnosis": temporary_preserved,
+        "reusable_execution_workspace": (
+            str(reusable_workspace) if reusable_workspace.exists() else None
+        ),
+        "reports": {key: str(value) for key, value in paths.items()},
+        "cache_root": str(layout.cache_root),
+        "cache_root_explicitly_external": not (
+            layout.cache_root == layout.root / "cache"
+        ),
+        "file_projection_strategies": sorted(set(projection_strategies)),
+        "byte_identical_staging_copies_retained": False,
+        "all_generated_artifacts_beneath_outputs_or_cache_root": True,
+    }
+    _atomic_write_json(layout.run_dir / "run_layout.json", layout_manifest)
+    projection = update_latest_projection(layout, completion)
+    return {"run_directory": str(layout.run_dir), **projection}
 
 
 def sync_honesty_operation_status(markdown_text: str, operation_ledger: dict):
@@ -6741,6 +7287,219 @@ def write_report_verification_status(outputs_dir: Path, validated: bool, errors:
         "validated": bool(validated and strict),
         "error_count": 0 if validated else len(errors or []),
     }
+
+
+def finalize_canonical_outputs(
+    layout: OutputLayout,
+    summary: dict,
+    verification: dict,
+    completion: dict,
+    *,
+    finalized_at_utc: str,
+):
+    """Single owner for final report state, renderings, hashes, and projections."""
+    workspace = layout.workspace
+    strict_requested = bool(verification.get("strict_requested", verification.get("strict")))
+    strict_executed = bool(verification.get("strict_executed", strict_requested))
+    strict_passed = bool(verification.get("strict_passed", strict_requested and verification.get("passed")))
+    output_paths = final_report_paths(layout)
+    publishable = bool(completion.get("client_publishable") and strict_passed)
+    completion.update({
+        "strict_verification_requested": strict_requested,
+        "strict_verification_executed": strict_executed,
+        "strict_verification_passed": strict_passed,
+        "integrity_valid": strict_passed,
+        "exit_status": 0 if publishable and completion.get("audit_complete") else 2 if strict_passed else 1,
+        "persistent_run_directory": str(layout.run_dir),
+        "report": str(output_paths["json"]),
+        "json_report": str(output_paths["json"]),
+        "concise_markdown_report": str(output_paths["concise_markdown"]),
+        "full_markdown_report": str(output_paths["full_markdown"]),
+        "latest_draft": str(layout.latest_draft),
+        "published_report": (
+            str(layout.latest_published / "ranking_validation_report.md")
+            if publishable else None
+        ),
+        "canonical_state": str(output_paths["canonical_state"]),
+        "artifact_manifest": str(output_paths["artifact_manifest"]),
+        "cache_root": str(layout.cache_root),
+        "cache_reuse_status": summary.get("cache_reuse_status") or {},
+    })
+
+    write_report_verification_status(
+        workspace,
+        bool(verification.get("passed")),
+        verification.get("errors") or [],
+        strict_requested,
+    )
+    report_path = workspace / "ranking_validation_report.json"
+    report = load_json_file(report_path) or {}
+    if not isinstance(report.get("ranked_phages"), list):
+        semantic_errors = [
+            "comparison did not produce ranking_validation_report.json with ranked_phages",
+        ]
+        completion.update({
+            "integrity_valid": False,
+            "client_publishable": False,
+            "strict_verification_passed": False,
+            "exit_status": 1,
+            "finalization_errors": semantic_errors,
+            "published_report": None,
+        })
+        write_run_completion(workspace, completion)
+        sidecar = write_verification_sidecar(
+            workspace,
+            {
+                **verification,
+                "passed": False,
+                "strict_passed": False,
+                "errors": semantic_errors,
+            },
+            report_generation_count=int(summary.get("report_generation_count") or 0),
+            verifier_count=int(summary.get("verifier_count") or 0),
+            output_paths=output_paths,
+        )
+        projection = project_run_artifacts(layout, completion)
+        return completion, projection, sidecar, semantic_errors
+    report.update({
+        "run_id": layout.run_id,
+        "current_run_id": layout.run_id,
+        "strict_verification_requested": strict_requested,
+        "strict_verification_executed": strict_executed,
+        "strict_verification_passed": strict_passed,
+        "report_validated_by_strict_verifier": strict_passed,
+        "report_valid": strict_passed,
+        "integrity_valid": strict_passed,
+        "runtime_seconds": completion.get("runtime_seconds"),
+        "exit_status": completion.get("exit_status"),
+        "publication_state": (
+            "customer_ready" if publishable else
+            "structurally_valid_draft" if strict_passed else
+            "invalid_draft"
+        ),
+        "client_publishable": bool(completion.get("client_publishable")),
+        "canonical_state_path": str(output_paths["canonical_state"]),
+        "artifact_manifest": str(output_paths["artifact_manifest"]),
+        "output_paths": {
+            key: str(value) for key, value in output_paths.items()
+        },
+        "latest_draft": str(layout.latest_draft),
+        "latest_published": (
+            str(layout.latest_published) if publishable else None
+        ),
+        "nonpublication_reason": (
+            None if publishable else
+            "strict verification failed" if not strict_passed else
+            "scientific validation is incomplete or material claims remain unresolved"
+        ),
+    })
+    source_of_truth = report.get("machine_readable_source_of_truth") or {}
+    source_of_truth.update({
+        "json_report": str(output_paths["json"]),
+        "concise_markdown": str(output_paths["concise_markdown"]),
+        "full_markdown": str(output_paths["full_markdown"]),
+        "verification_sidecar": str(output_paths["verification"]),
+        "run_completion": str(output_paths["completion"]),
+        "canonical_run_state": str(output_paths["canonical_state"]),
+        "artifact_manifest": str(output_paths["artifact_manifest"]),
+    })
+    report["machine_readable_source_of_truth"] = source_of_truth
+    report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    concise = workspace / "ranking_validation_report.md"
+    full = workspace / "ranking_validation_report_full.md"
+    compare_scores.write_markdown_report(concise, report, report_detail="summary")
+    compare_scores.write_markdown_report(full, report, report_detail="full")
+    (workspace / "run_completion.json").write_text(
+        json.dumps(completion, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    compare_scores.apply_canonical_run_state_metadata(
+        workspace,
+        final=report,
+        finalized_at_utc=finalized_at_utc,
+    )
+    sidecar = write_verification_sidecar(
+        workspace,
+        verification,
+        report_generation_count=int(summary.get("report_generation_count") or 0),
+        verifier_count=int(summary.get("verifier_count") or 0),
+        output_paths=output_paths,
+    )
+    compare_scores.apply_canonical_run_state_metadata(
+        workspace,
+        finalized_at_utc=finalized_at_utc,
+    )
+    semantic_errors = verify_audit_integrity.verify_finalization_artifacts(
+        workspace / "ranking_validation_report.json",
+        concise,
+        full,
+        workspace / "run_completion.json",
+        workspace / "audit_integrity_verification.json",
+        strict=False,
+    )
+    if semantic_errors:
+        completion.update({
+            "integrity_valid": False,
+            "client_publishable": False,
+            "strict_verification_passed": False,
+            "exit_status": 1,
+            "finalization_errors": semantic_errors,
+            "published_report": None,
+        })
+        report = load_json_file(report_path) or report
+        report.update({
+            "integrity_valid": False,
+            "report_valid": False,
+            "client_publishable": False,
+            "strict_verification_passed": False,
+            "exit_status": 1,
+            "publication_state": "invalid_draft",
+            "verifier_errors": list(report.get("verifier_errors") or []) + semantic_errors,
+        })
+        report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+        compare_scores.write_markdown_report(concise, report, report_detail="summary")
+        compare_scores.write_markdown_report(full, report, report_detail="full")
+        (workspace / "run_completion.json").write_text(
+            json.dumps(completion, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        compare_scores.apply_canonical_run_state_metadata(
+            workspace,
+            final=report,
+            finalized_at_utc=finalized_at_utc,
+        )
+        sidecar = write_verification_sidecar(
+            workspace,
+            {**verification, "passed": False, "strict_passed": False, "errors": semantic_errors},
+            report_generation_count=int(summary.get("report_generation_count") or 0),
+            verifier_count=int(summary.get("verifier_count") or 0),
+            output_paths=output_paths,
+        )
+        compare_scores.apply_canonical_run_state_metadata(
+            workspace,
+            finalized_at_utc=finalized_at_utc,
+        )
+
+    # Print exactly the state that is projected; canonical stamping may add
+    # metadata, but never changes these completion semantics.
+    write_run_completion(workspace, completion)
+    compare_scores.apply_canonical_run_state_metadata(
+        workspace,
+        finalized_at_utc=finalized_at_utc,
+    )
+    write_verification_sidecar(
+        workspace,
+        (
+            verification if not semantic_errors else
+            {**verification, "passed": False, "strict_passed": False, "errors": semantic_errors}
+        ),
+        report_generation_count=int(summary.get("report_generation_count") or 0),
+        verifier_count=int(summary.get("verifier_count") or 0),
+        output_paths=output_paths,
+    )
+    projection = project_run_artifacts(layout, completion)
+    return completion, projection, sidecar, semantic_errors
 
 
 def snapshot_last_valid_report(outputs_dir: Path):
@@ -7387,7 +8146,25 @@ def write_run_completion(outputs_dir: Path, completion: dict):
             )
         )
     print(f"Runtime: {completion['runtime_seconds']:.3f}s")
-    print(f"Report: {completion['report']}")
+    print(f"Immutable run directory: {completion.get('persistent_run_directory')}")
+    print(f"Human-readable report: {completion.get('concise_markdown_report') or completion['report']}")
+    print(f"Detailed audit report: {completion.get('full_markdown_report') or 'not generated'}")
+    print(f"JSON report: {completion.get('json_report') or completion['report']}")
+    print(f"Latest draft: {completion.get('latest_draft') or 'not projected'}")
+    print(
+        "Published report: "
+        + (
+            str(completion.get("published_report"))
+            if completion.get("published_report")
+            else "not published — "
+            + (
+                "strict verification failed"
+                if not completion.get("strict_verification_passed")
+                else "scientific validation is incomplete or material claims remain unresolved"
+            )
+        )
+    )
+    print("Cache reuse: " + json.dumps(completion.get("cache_reuse_status") or {}, sort_keys=True))
     print(f"Exit status: {completion['exit_status']}")
     return completion_path
 
@@ -7402,8 +8179,31 @@ def run_pipeline(args):
     started = time.perf_counter()
     timing_rows = []
     reports_dir = Path(args.reports_dir)
-    outputs_dir = Path(args.outputs_dir)
-    outputs_dir.mkdir(parents=True, exist_ok=True)
+    requested_outputs_root = Path(args.outputs_dir)
+    run_started_at_utc = utc_now()
+    args.current_run_started_at_utc = run_started_at_utc
+    args.current_run_id = f"run-{uuid.uuid4().hex}"
+    layout = build_output_layout(
+        requested_outputs_root,
+        args.current_run_id,
+        structured=bool(getattr(args, "structured_outputs", False)),
+        cache_root=getattr(args, "cache_root", None),
+    )
+    configure_runtime_storage(args, layout)
+    evidence_audit.reset_llm_run_resource_state(args.current_run_id)
+    evidence_audit.LLM_JUDGE_CACHE_ENABLED = not bool(getattr(args, "no_llm_judge_cache", False))
+    evidence_audit.LLM_JUDGE_REFRESH_CACHE = bool(getattr(args, "refresh_llm_judge_cache", False))
+    outputs_dir = layout.workspace
+    cache_reuse_status = (
+        seed_workspace_from_latest_draft(layout)
+        if not getattr(args, "full_clean_rebuild", False)
+        and (
+            getattr(args, "use_existing_cache", False)
+            or getattr(args, "cached_report_only", False)
+            or getattr(args, "skip_fetch", False)
+        )
+        else {"seeded": False, "reason": "clean_run_or_cache_reuse_not_requested", "files": []}
+    )
     if getattr(args, "full_clean_rebuild", False):
         targeted_snapshot_dir = outputs_dir / "targeted_fetch_metadata"
         if targeted_snapshot_dir.exists():
@@ -7422,12 +8222,6 @@ def run_pipeline(args):
         min_genomic_safety_score=getattr(args, "min_genomic_safety_score", DEFAULT_MIN_GENOMIC_SAFETY_SCORE),
     )
 
-    run_started_at_utc = utc_now()
-    args.current_run_started_at_utc = run_started_at_utc
-    args.current_run_id = f"run-{uuid.uuid4().hex}"
-    evidence_audit.reset_llm_run_resource_state(args.current_run_id)
-    evidence_audit.LLM_JUDGE_CACHE_ENABLED = not bool(getattr(args, "no_llm_judge_cache", False))
-    evidence_audit.LLM_JUDGE_REFRESH_CACHE = bool(getattr(args, "refresh_llm_judge_cache", False))
     args._llm_query_replanner_items = []
     preserved_last_valid_client_output = False
     summary = {
@@ -7435,6 +8229,9 @@ def run_pipeline(args):
         "started_at_utc": run_started_at_utc,
         "reports_dir": str(reports_dir),
         "outputs_dir": str(outputs_dir),
+        "outputs_root": str(layout.root),
+        "output_layout": layout.to_dict(),
+        "cache_reuse_status": cache_reuse_status,
         "score_files": [str(p) for p in score_files],
         "customer_scope": customer_scope,
         "phases": {},
@@ -7585,12 +8382,22 @@ def run_pipeline(args):
 
     for iteration in range(1, max_iterations + 1):
         if iterative_state.get("stop_reason") == "existing_evidence_processing_incomplete":
+            pause_reason = (
+                "Existing evidence must reach a terminal applicability/full-text judgment "
+                "before new searching."
+            )
+            evidence_need_plan = build_paused_evidence_need_plan(
+                args,
+                iteration,
+                pause_reason,
+            )
             summary["phases"]["evidence_need_plan"] = {
                 "skipped": True,
-                "reason": "Existing evidence must reach a terminal applicability/full-text judgment before new searching.",
+                "reason": pause_reason,
                 "iteration": iteration,
+                "path": str(outputs_dir / "evidence_need_plan.json"),
                 "targeted_fetch_required_count": 0,
-                "query_deduplication": {},
+                "query_deduplication": evidence_need_plan["query_deduplication"],
             }
             summary["phases"]["targeted_fetch"] = {
                 "skipped": True,
@@ -7972,20 +8779,6 @@ def run_pipeline(args):
     verifier_count = 0 if final_verification.get("skipped") else 1
     summary["report_generation_count"] = report_generation_count
     summary["verifier_count"] = verifier_count
-    summary["phases"]["verification_sidecar"] = write_verification_sidecar(
-        outputs_dir,
-        final_verification,
-        report_generation_count=report_generation_count,
-        verifier_count=verifier_count,
-    )
-    if verifier_count and not final_verification.get("passed"):
-        publication = isolate_invalid_report_and_restore_last_valid(
-            outputs_dir,
-            summary.get("last_valid_report_snapshot"),
-            final_verification.get("errors") or [],
-        )
-        final_verification["publication"] = publication
-        preserved_last_valid_client_output = publication.get("publication_state") == "last_valid_preserved"
     integrity_valid = bool(
         getattr(args, "strict_audit_integrity", False)
         and not final_verification.get("skipped")
@@ -8021,16 +8814,6 @@ def run_pipeline(args):
     )
     summary.update(completed_snapshot)
     canonical_finalized_at_utc = utc_now()
-    summary["canonical_run_state"] = (
-        {"publication_state": "last_valid_preserved"}
-        if preserved_last_valid_client_output else
-        compare_scores.apply_canonical_run_state_metadata(
-            outputs_dir,
-            finalized_at_utc=canonical_finalized_at_utc,
-        )
-    )
-    # Read the manifest only after the first canonical stamp.  This prevents
-    # run_completion.json from reporting pre-finalization report hashes.
     completion = build_run_completion(
         outputs_dir,
         summary["run_id"],
@@ -8051,15 +8834,26 @@ def run_pipeline(args):
     completion["timing_report"] = str(timing_path)
     summary["completion"] = completion
     write_pipeline_state(outputs_dir, summary, timing_rows, started, final_status)
-    write_run_completion(outputs_dir, completion)
-    if not preserved_last_valid_client_output:
-        # The final state and completion files were just rewritten.  Stamp
-        # them with the same frozen timestamp so every projection agrees with
-        # the canonical state and the completion hash reflects the manifest.
-        summary["canonical_run_state"] = compare_scores.apply_canonical_run_state_metadata(
-            outputs_dir,
-            finalized_at_utc=canonical_finalized_at_utc,
-        )
+    completion, projection, sidecar, semantic_errors = finalize_canonical_outputs(
+        layout,
+        summary,
+        final_verification,
+        completion,
+        finalized_at_utc=canonical_finalized_at_utc,
+    )
+    summary.update({
+        "integrity_valid": completion["integrity_valid"],
+        "audit_complete": completion["audit_complete"],
+        "client_publishable": completion["client_publishable"],
+        "exit_status": completion["exit_status"],
+        "completion": completion,
+        "output_projection": projection,
+        "finalization_errors": semantic_errors,
+        "canonical_run_state": load_json_file(
+            outputs_dir / "audit_integrity_artifacts" / "canonical_run_state.json"
+        ) or {},
+    })
+    summary["phases"]["verification_sidecar"] = sidecar
     return summary
 
 
@@ -8071,7 +8865,11 @@ def build_parser():
         )
     )
     parser.add_argument("--reports-dir", default=str(REPORTS_DIR), help="Directory containing *_score.json files. Default: reports/.")
-    parser.add_argument("--outputs-dir", default=str(OUTPUTS_DIR), help="Directory for audit/ranking outputs. Default: outputs/.")
+    parser.add_argument("--outputs-dir", default=str(OUTPUTS_DIR), help="Project output root. New runs are written below runs/<run_id>/ and projected to latest/.")
+    parser.add_argument("--cache-root", default=None, help="Durable cache root. Default: cache/ beneath the project output root.")
+    parser.add_argument("--legacy-flat-outputs", dest="structured_outputs", action="store_false", help="Compatibility mode for direct script integrations; new customer runs should use the default structured layout.")
+    parser.add_argument("--organize-legacy-outputs", action="store_true", help="Index legacy top-level artifacts in a non-destructive migration manifest and exit.")
+    parser.set_defaults(structured_outputs=True)
     parser.add_argument(
         "--mode",
         choices=PIPELINE_MODES,
@@ -8567,6 +9365,11 @@ def apply_pipeline_mode(args):
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
+    if getattr(args, "organize_legacy_outputs", False):
+        manifest_path, payload = organize_legacy_outputs(Path(args.outputs_dir))
+        print(f"Indexed {len(payload['artifacts'])} legacy artifact(s) without moving history.")
+        print(f"Migration manifest: {manifest_path}")
+        return 0
     started = time.perf_counter()
     try:
         summary = run_pipeline(args)

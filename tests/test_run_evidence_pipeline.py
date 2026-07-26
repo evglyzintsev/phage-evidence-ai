@@ -1891,6 +1891,7 @@ class RunEvidencePipelineTests(unittest.TestCase):
         self.assertTrue(result["strict"])
         self.assertTrue(result["passed"])
         verify.assert_called_once()
+        self.assertTrue(verify.call_args.kwargs["strict"])
 
     def test_strict_failure_preserves_last_valid_report_and_marks_new_report_invalid(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -32,6 +32,8 @@ PAPERS_DIR = BASE_DIR / "papers"
 AUTO_BASE_DIR = BASE_DIR / "papers_auto"
 AUTO_CURRENT_DIR = AUTO_BASE_DIR / "current"
 AUTO_ARCHIVE_DIR = AUTO_BASE_DIR / "archive"
+AUTO_COMPAT_CURRENT_DIRS = []
+AUTO_COMPAT_ARCHIVE_DIRS = []
 OUTPUTS_DIR = BASE_DIR / "outputs"
 CACHE_DIR = BASE_DIR / "cache"
 LLM_JUDGE_CACHE_DIR = BASE_DIR / ".cache" / "llm_judge"
@@ -311,22 +313,32 @@ def resolve_auto_evidence_dir(sample: str):
     """
     sample_safe = safe_filename(sample)
 
-    archive_dir = AUTO_ARCHIVE_DIR / sample_safe
-    archive_sample = read_metadata_sample(archive_dir)
+    archive_dirs = list(dict.fromkeys(
+        Path(root) for root in [AUTO_ARCHIVE_DIR, *AUTO_COMPAT_ARCHIVE_DIRS]
+    ))
+    current_dirs = list(dict.fromkeys(
+        Path(root) for root in [AUTO_CURRENT_DIR, *AUTO_COMPAT_CURRENT_DIRS]
+    ))
+    archive_samples = []
+    for archive_root in archive_dirs:
+        archive_dir = archive_root / sample_safe
+        archive_sample = read_metadata_sample(archive_dir)
+        archive_samples.append(archive_sample)
+        if archive_dir.exists() and sample_name_matches(archive_sample, sample):
+            print(f"Using archived auto evidence: {archive_dir}")
+            return archive_dir
 
-    if archive_dir.exists() and sample_name_matches(archive_sample, sample):
-        print(f"Using archived auto evidence: {archive_dir}")
-        return archive_dir
-
-    current_sample = read_metadata_sample(AUTO_CURRENT_DIR)
-
-    if AUTO_CURRENT_DIR.exists() and sample_name_matches(current_sample, sample):
-        print(f"Using current auto evidence: {AUTO_CURRENT_DIR}")
-        return AUTO_CURRENT_DIR
+    current_samples = []
+    for current_dir in current_dirs:
+        current_sample = read_metadata_sample(current_dir)
+        current_samples.append(current_sample)
+        if current_dir.exists() and sample_name_matches(current_sample, sample):
+            print(f"Using current auto evidence: {current_dir}")
+            return current_dir
 
     print(
         f"Warning: no matching auto evidence folder found for {sample}. "
-        f"archive_sample={archive_sample}, current_sample={current_sample}. "
+        f"archive_samples={archive_samples}, current_samples={current_samples}. "
         "Audit will use manual papers only plus score.json."
     )
 

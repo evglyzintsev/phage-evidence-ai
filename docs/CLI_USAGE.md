@@ -345,7 +345,9 @@ Optional flags:
 | Flag | Default | What it changes | Use when | Avoid when |
 |---|---:|---|---|---|
 | `--reports-dir PATH` | `~/phage-evidence-ai/reports` | Directory containing `*_score.json`. | Alternate report folder. | Default repo layout. |
-| `--outputs-dir PATH` | `~/phage-evidence-ai/outputs` | Directory for pipeline summary and compare outputs. | Alternate output folder. | Default repo layout. |
+| `--outputs-dir PATH` | `~/phage-evidence-ai/outputs` | Project output root containing immutable runs and latest projections. | Alternate output root. | Mixing unrelated projects in one root. |
+| `--cache-root PATH` | `<outputs-dir>/cache` | Explicit durable cache location. | A deliberately external cache is required. | Normal runs; keep the default cache under the output root. |
+| `--legacy-flat-outputs` | false | Uses the historical flat output layout. | Compatibility-only integrations. | New customer runs. |
 | `--skip-fetch` | false | Uses existing `papers_auto/archive` evidence instead of fetching. | Evidence already exists or network unavailable. | Evidence is stale/missing. |
 | `--skip-audit` | false | Does not regenerate per-sample audits. | Only refreshing ranking from existing audits. | Audit inputs changed. |
 | `--skip-compare` | false | Does not regenerate ranking reports. | Only fetching/auditing. | You need updated rankings. |
@@ -365,7 +367,33 @@ Optional flags:
 | `--continue-on-audit-error` | false | Continues remaining audits after one sample fails. | Batch debugging. | You want fail-fast behavior. |
 
 Important output:
-- `outputs/evidence_pipeline_run.json`
+- `outputs/runs/<run-id>/reports/ranking_validation_report.md`
+- `outputs/runs/<run-id>/reports/ranking_validation_report_full.md`
+- `outputs/runs/<run-id>/reports/ranking_validation_report.json`
+- `outputs/latest/draft/run_pointer.json`
+
+For the most reliable external-scientific-consistency result, use a clean
+strict run with local judgment enabled:
+
+```bash
+.venv/bin/python scripts/run_evidence_pipeline.py \
+  --reports-dir reports \
+  --outputs-dir outputs/customer-validation \
+  --full-clean-rebuild \
+  --precision-profile literature-90 \
+  --strict-audit-integrity \
+  --verify-audit-integrity \
+  --use-llm-judge \
+  --llm-judge-model qwen3:8b \
+  --enable-llm-borderline-triage \
+  --enable-iterative-fetch
+```
+
+The score JSONs are proposed claims, not independent evidence. The pipeline
+does not require FASTA and does not rerun DELFI. Wrong-domain records cannot
+support a claim, unresolved material claims remain visible, and optional host,
+therapeutic, or separator work requires an explicit
+`--include-optional-separator-evidence`.
 
 ## Legacy Runnable Snapshots
 

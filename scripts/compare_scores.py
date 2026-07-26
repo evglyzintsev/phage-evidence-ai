@@ -3531,6 +3531,7 @@ def reported_score_claims_from_phage(phage):
             "required_leaf_claim_ids": sorted(
                 parent.get("required_leaf_claim_ids") or []
             ),
+            "child_score_parent_ids": sorted(parent.get("child_score_parent_ids") or []),
             "aggregation_role": "compound_parent",
             "completion_blocking": bool(parent.get("positive_validation_blocked")),
         })
@@ -11090,24 +11091,43 @@ def build_unsupported_claim_routes(final, outputs_dir: Path):
             else:
                 source_terminal_reason = "literature_or_database_evidence_cannot_resolve_claim"
                 source_next_action = "retrieve the next required canonical external evidence source"
-            route = "search_budget_ended"
-            # The literature loop is complete, but its source contract says a
-            # different external source is required. This is not evidence and
-            # not a permission to inflate reliability.
-            final_state = "bounded_literature_exhausted"
-            stopping_reason = source_terminal_reason
+            current_search_executed = bool(attempted_queries)
+            route = (
+                "search_budget_ended"
+                if current_search_executed else
+                "external_source_required"
+            )
+            # A missing source contract remains pending until this run has
+            # actually executed its bounded search. Merely identifying the
+            # next source cannot manufacture an exhausted state.
+            final_state = (
+                "bounded_literature_exhausted"
+                if current_search_executed else
+                "external_source_pending"
+            )
+            stopping_reason = (
+                source_terminal_reason
+                if current_search_executed else
+                "pending_required_external_source"
+            )
             next_action = source_next_action
             can_help = True
             allowed_by_budget = False
-            route_detail["bounded_search_completed"] = True
-            route_detail["terminal_reason"] = source_terminal_reason
+            route_detail["bounded_search_completed"] = current_search_executed
+            route_detail["terminal_reason"] = stopping_reason
             route_detail["required_evidence_source_types"] = sorted(required_source_types)
             route_detail["further_search_unlikely_reason"] = (
                 "the current literature/database route cannot resolve the leaf; the required canonical external source remains missing"
+                if current_search_executed else
+                "the required canonical external source has not yet been executed in this run"
             )
             why_not_supported = (
-                "Evidence was not found by this bounded search; the claim remains unresolved. "
-                "The score leaf remains unresolved because its required external source contract was not reached; "
+                (
+                    "Evidence was not found by this bounded search; the claim remains unresolved. "
+                    if current_search_executed else
+                    "No bounded search was executed in this run; the claim remains unresolved. "
+                )
+                + "The score leaf remains unresolved because its required external source contract was not reached; "
                 f"{source_next_action}"
             )
 
@@ -11225,15 +11245,31 @@ def build_unsupported_claim_routes(final, outputs_dir: Path):
                 route_row["more_fetching_can_help"] = True
                 route_row["more_fetching_allowed_by_current_budget"] = False
                 route_row["can_confidence_be_improved_by_more_fetching"] = True
-                route_row["stopping_reason"] = source_terminal_reason
+                current_search_executed = bool(executed_queries)
+                route_row["stopping_reason"] = (
+                    source_terminal_reason
+                    if current_search_executed else
+                    "pending_required_external_source"
+                )
                 route_row["stop_reason"] = route_row["stopping_reason"]
-                route_row["terminal_reason"] = source_terminal_reason
-                route_row["final_state"] = "bounded_literature_exhausted"
+                route_row["terminal_reason"] = route_row["stopping_reason"]
+                route_row["final_state"] = (
+                    "bounded_literature_exhausted"
+                    if current_search_executed else
+                    "external_source_pending"
+                )
                 route_row["next_search_action"] = source_next_action
-                route_row["execution_state"] = "attempted"
-                route_row["literature_state"] = "exhausted"
+                route_row["execution_state"] = (
+                    "attempted" if current_search_executed else "planned"
+                )
+                route_row["literature_state"] = (
+                    "exhausted" if current_search_executed else "not_planned"
+                )
                 route_row["target_status"] = "incomplete"
-                route_row["evidence_exhaustion_reason"] = source_terminal_reason
+                route_row["bounded_search_completed"] = current_search_executed
+                route_row["evidence_exhaustion_reason"] = (
+                    source_terminal_reason if current_search_executed else None
+                )
                 route_row["why_not_supported"] = why_not_supported
             elif external_route.get("more_fetching_can_help") is False and not score_replan_pending and executed_queries:
                 route_row["more_fetching_can_help"] = False
@@ -11694,12 +11730,15 @@ def build_claim_execution_states(final):
             canonical_operations["structured_provenance_audit_attempted"]
             or canonical_operations["pairwise_audit_attempted"]
         )
+        canonical_operations["search_or_audit_attempted"] = bool(
+            canonical_operations["search_attempted"]
+            or canonical_operations["audit_attempted"]
+        )
         state_row.update(canonical_operations)
         states.append(state_row)
         ledger_row.update(state_row)
         if route:
             route.update(state_row)
-            route["search_or_audit_attempted"] = any(item["executed"] for item in canonical_routes.values())
 
         for route_name, plan_rows in plan_rows_by_route.items():
             canonical = canonical_routes[route_name]
@@ -15736,6 +15775,7 @@ def apply_canonical_run_state_metadata(outputs_dir: Path, final=None, finalized_
     outputs_dir = Path(outputs_dir)
     report_path = outputs_dir / "ranking_validation_report.json"
     markdown_path = outputs_dir / "ranking_validation_report.md"
+    full_markdown_path = outputs_dir / "ranking_validation_report_full.md"
     if final is None:
         final = load_json_if_exists(report_path, {})
     context = load_json_if_exists(outputs_dir / "pipeline_execution_context.json", {})
@@ -15749,12 +15789,18 @@ def apply_canonical_run_state_metadata(outputs_dir: Path, final=None, finalized_
     finalized_at_utc = finalized_at_utc or final.get("finalized_at_utc") or utc_now()
     state_payload = canonical_run_state_payload(final)
     state_hash = canonical_run_state_hash(state_payload)
+    requested_canonical_path = final.get("canonical_state_path")
+    public_canonical_path = (
+        Path(requested_canonical_path)
+        if requested_canonical_path and Path(requested_canonical_path).is_absolute()
+        else outputs_dir / "audit_integrity_artifacts" / "canonical_run_state.json"
+    )
     metadata = {
         "run_id": run_id,
         "canonical_state_hash": state_hash,
         "canonical_state_schema_version": CANONICAL_RUN_STATE_SCHEMA_VERSION,
         "finalized_at_utc": finalized_at_utc,
-        "canonical_state_path": "audit_integrity_artifacts/canonical_run_state.json",
+        "canonical_state_path": str(public_canonical_path),
     }
 
     canonical_path = outputs_dir / "audit_integrity_artifacts" / "canonical_run_state.json"
@@ -15777,18 +15823,19 @@ def apply_canonical_run_state_metadata(outputs_dir: Path, final=None, finalized_
         report.update(metadata)
         source_of_truth = report.get("machine_readable_source_of_truth") or {}
         source_of_truth.update({
-            "canonical_run_state": str(canonical_path),
+            "canonical_run_state": str(public_canonical_path),
             "canonical_state_hash": state_hash,
             "canonical_state_role": "frozen_execution_state_for_all_derived_artifacts",
         })
         report["machine_readable_source_of_truth"] = source_of_truth
         report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    if markdown_path.exists():
-        markdown = markdown_path.read_text(encoding="utf-8")
-        markdown = re.sub(r"^<!-- canonical_run_state:.*?-->\n?", "", markdown, flags=re.MULTILINE)
-        marker = "<!-- canonical_run_state: " + json.dumps(metadata, sort_keys=True, ensure_ascii=False) + " -->\n"
-        markdown_path.write_text(marker + markdown, encoding="utf-8")
+    for projected_markdown in (markdown_path, full_markdown_path):
+        if projected_markdown.exists():
+            markdown = projected_markdown.read_text(encoding="utf-8")
+            markdown = re.sub(r"^<!-- canonical_run_state:.*?-->\n?", "", markdown, flags=re.MULTILINE)
+            marker = "<!-- canonical_run_state: " + json.dumps(metadata, sort_keys=True, ensure_ascii=False) + " -->\n"
+            projected_markdown.write_text(marker + markdown, encoding="utf-8")
 
     # JSON and JSONL artifacts are projections of the frozen state.  Scalar
     # proposed-score audit flags remain scalar by design and are not rewritten.
@@ -15831,8 +15878,14 @@ def apply_canonical_run_state_metadata(outputs_dir: Path, final=None, finalized_
         manifest = load_json_if_exists(manifest_path, {})
         manifest.update(metadata)
         manifest["report_json_hash"] = sha256_file(report_path)
-        manifest["markdown_hash"] = sha256_file(markdown_path)
-        manifest.setdefault("artifact_files", {})["canonical_run_state"] = str(canonical_path)
+        manifest["concise_markdown_hash"] = sha256_file(markdown_path)
+        manifest["full_markdown_hash"] = (
+            sha256_file(full_markdown_path) if full_markdown_path.exists() else None
+        )
+        manifest["markdown_hash"] = (
+            manifest["full_markdown_hash"] or manifest["concise_markdown_hash"]
+        )
+        manifest.setdefault("artifact_files", {})["canonical_run_state"] = str(public_canonical_path)
         manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
 
     return {
@@ -16143,7 +16196,12 @@ def build_evidence_improvement_run_summary(ledger, relation_ledgers, timing_repo
     improvement_runtime = sum(
         float(row.get("seconds") or 0)
         for row in timing_rows
-        if str(row.get("stage") or "").startswith(("targeted_fetch", "post_fetch_audit"))
+        if str(row.get("stage") or "").startswith((
+            "existing_evidence_audit",
+            "backlog_judgment_audit",
+            "targeted_fetch",
+            "post_fetch_audit",
+        ))
     )
     total_runtime = first_present((pipeline_run or {}).get("wall_clock_runtime_seconds"), (pipeline_run or {}).get("elapsed_seconds"), (timing_report or {}).get("pipeline_elapsed_seconds"), 0.0)
     statuses = [row.get("improvement_status") for row in ledger]
@@ -21751,7 +21809,7 @@ def build_user_test_summary(final):
         ],
         "tester_action_checklist": [
             "Check raw DELFI marker tables and thresholds.",
-            "Confirm genome/input FASTA hashes and database versions.",
+            "Review available DELFI database versions and internal provenance separately; these are not requirements for the primary external-scientific-consistency audit.",
             "Review manual-review triggers.",
             "Do not rely on exact row order inside a soft-tie group.",
             "Run or collect direct separator assays if exact ordering is needed.",
@@ -22073,12 +22131,12 @@ def write_evidence_improvement_run_summary(f, final):
     f.write("## Evidence Improvement Run Summary\n\n")
     if summary.get("run_evidence_mode") == "full_clean":
         f.write("> Full-clean rebuild mode was requested; runtime/accounting below distinguishes refreshed planning/audit/cache work from fresh literature hits.\n\n")
-    elif not summary.get("new_evidence_improvement_attempted") and summary.get("run_evidence_mode") in {"reused", "none"}:
+    if not summary.get("new_evidence_improvement_attempted"):
         f.write(
-            "> This report uses reused/cached evidence artifacts. No fresh evidence-improvement search "
-            "or LLM judging was performed in this run.\n\n"
+            "> No fresh evidence-improvement search or LLM judging was performed in this run; "
+            "any loaded evidence is explicitly reported as reused context.\n\n"
         )
-    elif summary.get("run_evidence_mode") == "mixed":
+    if summary.get("run_evidence_mode") == "mixed":
         f.write("> This report uses mixed fresh + reused evidence artifacts.\n\n")
     f.write("| Metric | Value |\n")
     f.write("|---|---:|\n")
@@ -23728,6 +23786,80 @@ def write_literature_evidence_support_section(f, ranked):
         f.write("\n")
 
 
+def report_semantic_snapshot(final):
+    gate = final.get("score_leaf_publication_gate") or {}
+    counts = gate.get("required_leaf_counts") or {}
+    return {
+        "run_id": final.get("run_id") or final.get("current_run_id"),
+        "execution_complete": bool(final.get("execution_complete")),
+        "scientific_validation_complete": bool(final.get("scientific_validation_complete")),
+        "audit_complete": bool(final.get("audit_complete")),
+        "external_validation_achieved": bool(final.get("external_validation_achieved")),
+        "client_publishable": bool(final.get("client_publishable")),
+        "target_confidence_achieved": bool(final.get("target_confidence_achieved")),
+        "unresolved_required_claim_count": int(
+            counts.get("pending_work", 0)
+            + counts.get("terminal_unresolved", 0)
+            + counts.get("technical_blocker", 0)
+        ),
+        "strict_verification_requested": bool(final.get("strict_verification_requested")),
+        "strict_verification_executed": bool(final.get("strict_verification_executed")),
+        "strict_verification_passed": bool(final.get("strict_verification_passed")),
+        "exit_status": final.get("exit_status"),
+        "runtime_seconds": final.get("runtime_seconds"),
+    }
+
+
+def write_concise_scientific_evidence(f, final):
+    f.write("## Candidate Scientific Findings\n\n")
+    proof_rows = final.get("literature_database_proof_rows") or []
+    for candidate in final.get("ranked_phages") or []:
+        candidate_id = candidate.get("phage_id")
+        rows = [
+            row for row in proof_rows
+            if (row.get("candidate_name") or row.get("source_candidate_name")) == candidate_id
+            and row.get("claim_relevance") in {"direct", "partial", "weakens", "contradicts"}
+        ]
+        f.write(f"### {candidate_id}\n\n")
+        if not rows:
+            f.write("- No directly applicable external evidence was resolved for a material score claim.\n\n")
+            continue
+        for row in rows[:4]:
+            source_id = first_present(
+                row.get("pmid"), row.get("doi"), row.get("pmcid"), row.get("accession"),
+                "source identifier unavailable",
+            )
+            finding = first_present(
+                row.get("judgment_passage"), row.get("snippet_or_finding"),
+                row.get("why_it_supports_weakens_or_contradicts"), "finding unavailable",
+            )
+            review = " Pending required review." if row.get("full_text_review_required") else ""
+            f.write(
+                f"- **{row.get('claim_id')} — {row.get('verdict')}:** "
+                f"{truncate_cell(finding, 260)} "
+                f"({row.get('source_title')}; {source_id}).{review}\n"
+            )
+        f.write("\n")
+
+    f.write("## Unresolved Material Claims\n\n")
+    gate = final.get("score_leaf_publication_gate") or {}
+    unresolved = [
+        row for row in gate.get("canonical_material_leaf_ledger") or []
+        if row.get("state") not in {
+            "resolved_support", "resolved_weakening", "resolved_contradiction",
+        }
+    ]
+    if unresolved:
+        for row in unresolved:
+            f.write(
+                f"- **{row.get('leaf_claim_id')}:** "
+                f"{row.get('state')}; {row.get('terminal_reason') or row.get('reason') or 'external evidence remains insufficient'}.\n"
+            )
+    else:
+        f.write("- None.\n")
+    f.write("\n")
+
+
 def write_markdown_report(path: Path, final: dict, report_detail: str = "standard"):
     report_detail = report_detail or "standard"
     ranked = final["ranked_phages"]
@@ -23743,11 +23875,24 @@ def write_markdown_report(path: Path, final: dict, report_detail: str = "standar
         return tie_aware_group_order_string(ranked)
 
     with open(path, "w", encoding="utf-8") as f:
+        f.write(
+            "<!-- artifact_semantics: "
+            + json.dumps(report_semantic_snapshot(final), sort_keys=True, ensure_ascii=False)
+            + " -->\n"
+        )
         f.write("# Ranking Validation Report\n\n")
 
         write_executive_ranking_verdict(f, final)
         write_honesty_first_summary(f, final)
         write_user_test_summary(f, final)
+        if report_detail == "summary":
+            write_why_not_customer_grade(f, final)
+            write_candidate_score_consistency(f, final)
+            write_concise_scientific_evidence(f, final)
+            write_pairwise_ranking_matrix(f, final)
+            write_ranking_relevant_evidence_summary(f, ranked)
+            write_what_breaks_tie(f)
+            return
         write_manual_review_decision_trace(f, final)
         write_literature_evidence_coverage_matrix(f, final)
         write_why_not_customer_grade(f, final)
@@ -24248,14 +24393,16 @@ def generate_report(
         augment_evidence_count_summary(final)
         json_path = outputs_dir / "ranking_validation_report.json"
         md_path = outputs_dir / "ranking_validation_report.md"
+        full_md_path = outputs_dir / "ranking_validation_report_full.md"
         with open(json_path, "w", encoding="utf-8") as f:
             json.dump(final, f, indent=2, ensure_ascii=False)
-        write_markdown_report(md_path, final, report_detail=report_detail)
+        write_markdown_report(md_path, final, report_detail="summary")
+        write_markdown_report(full_md_path, final, report_detail="full")
         write_audit_integrity_artifacts(
             final,
             outputs_dir,
             json_path,
-            md_path,
+            full_md_path,
             report_started_at,
             datetime.now(timezone.utc).isoformat(),
         )
@@ -24623,23 +24770,27 @@ def generate_report(
     final["machine_readable_source_of_truth"] = {
         "json_report": str(outputs_dir / "ranking_validation_report.json"),
         "artifacts_dir": str(outputs_dir / "audit_integrity_artifacts"),
-        "markdown_role": "view_only_not_proof",
+        "concise_markdown": str(outputs_dir / "ranking_validation_report.md"),
+        "full_markdown": str(outputs_dir / "ranking_validation_report_full.md"),
+        "markdown_role": "human projections of the same finalized JSON state",
     }
 
     validate_evidence_improvement_integrity(final)
 
     json_path = outputs_dir / "ranking_validation_report.json"
     md_path = outputs_dir / "ranking_validation_report.md"
+    full_md_path = outputs_dir / "ranking_validation_report_full.md"
 
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(final, f, indent=2, ensure_ascii=False)
 
-    write_markdown_report(md_path, final, report_detail=report_detail)
+    write_markdown_report(md_path, final, report_detail="summary")
+    write_markdown_report(full_md_path, final, report_detail="full")
     artifacts_dir = write_audit_integrity_artifacts(
         final,
         outputs_dir,
         json_path,
-        md_path,
+        full_md_path,
         report_started_at,
         datetime.now(timezone.utc).isoformat(),
     )
@@ -24647,6 +24798,7 @@ def generate_report(
     print("Saved:")
     print(json_path)
     print(md_path)
+    print(full_md_path)
     print(artifacts_dir)
 
 
