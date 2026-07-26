@@ -1585,17 +1585,19 @@ class RunEvidencePipelineTests(unittest.TestCase):
 
         self.assertTrue(args.attempt_literature_90_for_targetable_claims)
         self.assertTrue(args.fetch_missing_ranking_critical)
-        self.assertTrue(args.include_optional_separator_evidence)
+        self.assertFalse(args.include_optional_separator_evidence)
         request = plan["samples"][0]["non_fetchable_requests"][0]
         self.assertTrue(request["optional_separator_gap"])
+        self.assertFalse(request["explicit_user_requested"])
         self.assertTrue(request["product_interpretation_relevant"])
         self.assertFalse(request["literature_targetable"])
         self.assertFalse(request["structured_provenance_required"])
         self.assertEqual(request["target_confidence"], 0.9)
         self.assertFalse(request["fetched"])
-        self.assertEqual(request["why_not_fetched"], "experimental_evidence_required")
+        self.assertEqual(request["why_not_fetched"], "optional_separator_gap_not_targeted")
         self.assertEqual(context["precision_profile"], "literature-90")
         self.assertTrue(context["attempt_literature_90_for_targetable_claims"])
+        self.assertFalse(context["include_optional_separator_evidence"])
 
     def test_force_literature_fetch_records_effective_precision_attempt_source(self):
         with tempfile.TemporaryDirectory() as tmp:
