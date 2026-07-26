@@ -303,6 +303,10 @@ class Issue134FinalizationLayoutTests(unittest.TestCase):
         self.assertEqual(route["final_state"], "external_source_pending")
         self.assertFalse(route["bounded_search_completed"])
         self.assertEqual(route["queries_used"], [])
+        final["unsupported_claim_routes"] = [route]
+        compare_scores.build_claim_execution_states(final)
+        self.assertFalse(route["search_attempted"])
+        self.assertFalse(route["search_or_audit_attempted"])
 
     def test_non_executable_judgment_backlog_does_not_block_search_replanning(self):
         args = SimpleNamespace(outputs_dir="/tmp/issue134")

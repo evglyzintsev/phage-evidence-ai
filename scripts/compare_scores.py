@@ -11534,7 +11534,13 @@ def build_claim_execution_states(final):
         literature_plans = plans_by_claim_route.get((claim_id, "literature"), [])
         provenance_plans = plans_by_claim_route.get((claim_id, "provenance"), [])
         pairwise_plans = plans_by_claim_route.get((claim_id, "pairwise"), [])
-        search_attempted = bool(route.get("search_attempted") or ledger_row.get("queries_attempted"))
+        search_attempted = bool(
+            route.get("search_attempted")
+            or any(
+                query.get("executed", True)
+                for query in ledger_row.get("queries_attempted") or []
+            )
+        )
         audit_attempted = bool(route.get("audit_attempted"))
         current = clamp_confidence(ledger_row.get("confidence_after_improvement"), 0.0)
         target = clamp_confidence(ledger_row.get("target_confidence"), CUSTOMER_GRADE_THRESHOLD)
