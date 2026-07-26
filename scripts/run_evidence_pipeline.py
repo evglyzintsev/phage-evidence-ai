@@ -5683,6 +5683,7 @@ def _audit_phase_worker(job: dict):
         audit_mode=audit_mode,
         rag_context_path=job.get("rag_context_path"),
         rag_claim_ids=job.get("rag_claim_ids"),
+        reuse_llm_run_service=True,
     )
     manifest_path = None
     if audit_mode == "full" and job.get("manifest"):
@@ -5690,6 +5691,8 @@ def _audit_phase_worker(job: dict):
     seconds = round(time.time() - sample_start, 3)
     counters = backend.get("performance_counters", {}) if isinstance(backend, dict) else {}
     llm_counters = counters.get("llm_judge", {})
+    llm_attempt_events = counters.get("llm_judge_attempt_events", [])
+    llm_screen_events = counters.get("llm_judge_events", [])
     audit_subtimers = counters.get("audit_subtimers", {})
     rag_execution = counters.get("rag_execution", {})
     outputs = audit_output_paths(Path(args.outputs_dir), sample)
@@ -5731,6 +5734,8 @@ def _audit_phase_worker(job: dict):
         "llm_judge_cached_timeouts": llm_counters.get("llm_judge_cached_timeouts", 0),
         "llm_judge_cached_errors": llm_counters.get("llm_judge_cached_errors", 0),
         "llm_judge_seconds": llm_counters.get("llm_judge_seconds", 0.0),
+        "llm_judge_attempt_events": llm_attempt_events,
+        "llm_judge_events": llm_screen_events,
         "number_of_missing_evidence_requests_generated": len(
             (backend.get("iterative_evidence_requests", {}) if isinstance(backend, dict) else {}).get("requests", [])
         ),
@@ -7322,7 +7327,6 @@ def run_pipeline(args):
         max_timeouts=getattr(args, "max_llm_timeouts_per_run", 3),
         disable_after_timeout_rate=getattr(args, "disable_live_llm_after_timeout_rate", 0.75),
     )
-    evidence_audit.reset_llm_run_resource_state()
     started = time.perf_counter()
     timing_rows = []
     reports_dir = Path(args.reports_dir)
@@ -7349,6 +7353,7 @@ def run_pipeline(args):
     run_started_at_utc = utc_now()
     args.current_run_started_at_utc = run_started_at_utc
     args.current_run_id = f"run-{uuid.uuid4().hex}"
+    evidence_audit.reset_llm_run_resource_state(args.current_run_id)
     args._llm_query_replanner_items = []
     preserved_last_valid_client_output = False
     summary = {

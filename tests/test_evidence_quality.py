@@ -570,7 +570,7 @@ Bacteriophage T7 was prepared in Lysogeny broth (LB) medium with poly-L-lysine a
             limit=10,
         )
 
-        with patch.object(evidence_audit.requests, "post", return_value=FakeResponse()):
+        with patch.object(evidence_audit, "llm_judge_http_post", return_value=FakeResponse()):
             annotated = evidence_audit.annotate_claim_support(
                 matches,
                 "T7",
@@ -618,7 +618,7 @@ Bacteriophage P22 establishes lysogeny in Salmonella typhimurium through prophag
             limit=10,
         )
 
-        with patch.object(evidence_audit.requests, "post", return_value=FakeResponse()):
+        with patch.object(evidence_audit, "llm_judge_http_post", return_value=FakeResponse()):
             annotated = evidence_audit.annotate_claim_support(
                 matches,
                 "P22",
@@ -678,7 +678,7 @@ African swine fever virus p22 is a viral protein. This record is not about a bac
             "route_reason": "deterministic rejection",
         }
 
-        with patch.object(evidence_audit.requests, "post", return_value=FakeResponse()):
+        with patch.object(evidence_audit, "llm_judge_http_post", return_value=FakeResponse()):
             merged = evidence_audit.apply_optional_llm_judge(
                 item,
                 "P22",

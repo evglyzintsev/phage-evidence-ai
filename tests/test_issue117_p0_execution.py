@@ -84,7 +84,7 @@ class Issue117P0ExecutionTests(unittest.TestCase):
 
     def test_cold_call_uses_more_than_fifteen_seconds_and_timeout_gets_focused_retry(self):
         item = {"claim_id": "T3_LYSOGENY_MARKERS", "claim_text": "T3 is strictly lytic", "text": "T3 shifts to transient lysogeny."}
-        with mock.patch.object(evidence_audit.requests, "post", side_effect=[requests.Timeout("cold"), FakeResponse()]) as post:
+        with mock.patch.object(evidence_audit, "llm_judge_http_post", side_effect=[requests.Timeout("cold"), FakeResponse()]) as post:
             result = evidence_audit.llm_judge_paper_json_route(item, "T3", "lifestyle_safety", {})
         self.assertEqual([call.kwargs["timeout"] for call in post.call_args_list], [180.0, 240.0])
         self.assertEqual(result["judgment_status"], "completed_after_retry")
@@ -99,7 +99,7 @@ class Issue117P0ExecutionTests(unittest.TestCase):
             "claim_support_quality": "partial_support",
             "paper_json_route": "requires_full_text_for_score_claim",
         }
-        with mock.patch.object(evidence_audit.requests, "post", side_effect=[requests.Timeout("one"), requests.Timeout("two")]):
+        with mock.patch.object(evidence_audit, "llm_judge_http_post", side_effect=[requests.Timeout("one"), requests.Timeout("two")]):
             result = evidence_audit.apply_optional_llm_judge(item, "T3", "lifestyle_safety", {}, enabled=True)
         self.assertEqual(result["judgment_status"], "timeout_exhausted")
         self.assertIsNone(result["llm_evidence_verdict"])

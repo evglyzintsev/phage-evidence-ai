@@ -123,7 +123,7 @@ Genome analysis of bacteriophage T7 found no antibiotic resistance genes, virule
             "route_reason": "Deterministic context only.",
         }
 
-        with patch.object(evidence_audit.requests, "post", return_value=FakeResponse()):
+        with patch.object(evidence_audit, "llm_judge_http_post", return_value=FakeResponse()):
             merged = evidence_audit.apply_optional_llm_judge(
                 item,
                 "T7",
@@ -179,7 +179,7 @@ Genome analysis of bacteriophage T7 found no antibiotic resistance genes, virule
 
         with (
             patch.object(evidence_audit, "LLM_JUDGE_CACHE_ENABLED", False),
-            patch.object(evidence_audit.requests, "post", return_value=FakeResponse()) as post,
+            patch.object(evidence_audit, "llm_judge_http_post", return_value=FakeResponse()) as post,
         ):
             result = evidence_audit.apply_optional_llm_judge(
                 item,
@@ -218,6 +218,154 @@ Genome analysis of bacteriophage T7 found no antibiotic resistance genes, virule
         })
 
         self.assertEqual(result["evidence_verdict"], "contradicts_reported_claim")
+
+    def test_judge_normalizes_exact_saved_run_verdict_aliases(self):
+        unsupported = evidence_audit.validate_llm_judge_response({
+            "evidence_verdict": "does_not_support_claim",
+            "claim_support_quality": "does_not_support_claim",
+            "paper_json_route": "does_not_address_score_claim",
+            "manual_review_required": True,
+            "confidence": "low",
+        })
+        direct = evidence_audit.validate_llm_judge_response({
+            "evidence_verdict": "direct_support",
+            "claim_support_quality": "direct_support",
+            "paper_json_route": "supports_score_claim",
+            "manual_review_required": False,
+            "confidence": "high",
+        })
+
+        self.assertEqual(
+            unsupported["evidence_verdict"],
+            "does_not_validate_reported_claim",
+        )
+        self.assertEqual(direct["evidence_verdict"], "supports_reported_claim")
+
+    def test_judge_request_uses_native_bounded_schema_contract(self):
+        payload = evidence_audit.llm_judge_request_payload("qwen3:8b", "judge")
+
+        self.assertEqual(payload["format"], evidence_audit.LLM_JUDGE_RESPONSE_SCHEMA)
+        self.assertFalse(payload["think"])
+        self.assertEqual(payload["options"]["num_predict"], 700)
+        self.assertEqual(
+            payload["format"]["properties"]["evidence_verdict"]["enum"],
+            sorted(evidence_audit.LLM_EVIDENCE_VERDICTS),
+        )
+
+    def test_non_json_response_gets_one_bounded_repair_attempt(self):
+        class FakeResponse:
+            def __init__(self, response):
+                self.response = response
+
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"response": self.response}
+
+        valid = json.dumps({
+            "evidence_verdict": "does_not_validate_reported_claim",
+            "identity_scope": "exact_candidate",
+            "required_domain": "lysogeny_lifestyle",
+            "claim_support_quality": "does_not_support_claim",
+            "paper_json_route": "does_not_address_score_claim",
+            "manual_review_required": True,
+            "confidence": "low",
+            "route_reason": "The passage does not assess the material claim.",
+            "paper_fact_used": "The candidate is named.",
+            "score_json_fact_used": "No lifestyle marker was reported.",
+            "quoted_trigger": "candidate",
+            "exact_evidence_spans": ["The candidate is named."],
+            "more_fetching_needed": True,
+            "suggested_next_query": "candidate lifecycle study",
+        })
+        item = {
+            "claim_id": "FuturePhage_LIFESTYLE",
+            "claim_text": "FuturePhage lacks lysogeny markers.",
+            "text": "FuturePhage is named without a lifecycle result.",
+            "claim_support_quality": "partial_support",
+            "paper_json_route": "partially_supports_score_claim",
+        }
+        evidence_audit.reset_llm_run_resource_state("run-repair")
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                patch.object(evidence_audit, "LLM_JUDGE_CACHE_DIR", Path(tmp)),
+                patch.object(evidence_audit, "LLM_JUDGE_CACHE_ENABLED", False),
+                patch.object(
+                    evidence_audit,
+                    "llm_judge_http_post",
+                    side_effect=[FakeResponse("not json"), FakeResponse(valid)],
+                ) as post,
+            ):
+                result = evidence_audit.llm_judge_paper_json_route(
+                    item,
+                    "FuturePhage",
+                    "lifestyle_safety",
+                    {"lysogeny": False},
+                    model="test-model",
+                )
+
+        self.assertEqual(result["evidence_verdict"], "does_not_validate_reported_claim")
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(result["attempt_statuses"], [
+            "parse_error_retryable",
+            "completed_after_retry",
+        ])
+        self.assertEqual(len(evidence_audit.LLM_JUDGE_ATTEMPT_EVENTS), 2)
+        self.assertTrue(evidence_audit.LLM_JUDGE_ATTEMPT_EVENTS[0]["parse_failure"])
+
+    def test_run_scoped_timeout_hard_stop_spans_candidates(self):
+        item = {
+            "claim_id": "FuturePhage_LIFESTYLE",
+            "claim_text": "FuturePhage lacks lysogeny markers.",
+            "text": "FuturePhage lifecycle evidence.",
+            "claim_support_quality": "partial_support",
+            "paper_json_route": "partially_supports_score_claim",
+        }
+        evidence_audit.configure_llm_judge_runtime_limits(
+            max_live_calls_total=60,
+            max_timeouts=3,
+            disable_after_timeout_rate=1.0,
+        )
+        evidence_audit.reset_llm_run_resource_state("run-timeout-budget")
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                patch.object(evidence_audit, "LLM_JUDGE_CACHE_DIR", Path(tmp)),
+                patch.object(evidence_audit, "LLM_JUDGE_CACHE_ENABLED", False),
+                patch.object(
+                    evidence_audit,
+                    "llm_judge_http_post",
+                    side_effect=evidence_audit.requests.Timeout("slow model"),
+                ) as post,
+            ):
+                first = evidence_audit.llm_judge_paper_json_route(
+                    item, "FuturePhage", "lifestyle_safety", {}, model="test-model",
+                )
+                second = evidence_audit.llm_judge_paper_json_route(
+                    {**item, "claim_id": "OtherPhage_LIFESTYLE"},
+                    "OtherPhage",
+                    "lifestyle_safety",
+                    {},
+                    model="test-model",
+                )
+                third = evidence_audit.llm_judge_paper_json_route(
+                    {**item, "claim_id": "ThirdPhage_LIFESTYLE"},
+                    "ThirdPhage",
+                    "lifestyle_safety",
+                    {},
+                    model="test-model",
+                )
+
+        self.assertEqual(first["llm_status"], "timeout_exhausted")
+        self.assertEqual(second["llm_status"], "timeout_exhausted")
+        self.assertEqual(third["llm_status"], "skipped_runtime_budget")
+        self.assertEqual(post.call_count, 3)
+        self.assertEqual(evidence_audit.LLM_JUDGE_COUNTERS["llm_judge_timeouts"], 3)
+        self.assertEqual(len(evidence_audit.LLM_JUDGE_ATTEMPT_EVENTS), 3)
+        self.assertEqual(
+            len({event["call_id"] for event in evidence_audit.LLM_JUDGE_ATTEMPT_EVENTS}),
+            3,
+        )
 
     def test_judge_prompt_has_no_literal_placeholder_values(self):
         prompt = evidence_audit.build_llm_judge_prompt(
@@ -285,7 +433,7 @@ Genome analysis of bacteriophage T7 found no antibiotic resistance genes, virule
             "route_reason": "Deterministic candidate.",
         }]
 
-        with patch.object(evidence_audit.requests, "post", return_value=FakeResponse()):
+        with patch.object(evidence_audit, "llm_judge_http_post", return_value=FakeResponse()):
             result = evidence_audit.add_paper_json_consistency(
                 result,
                 "partially_supports",
@@ -334,7 +482,7 @@ Genome analysis of bacteriophage T7 found no antibiotic resistance genes, virule
         with tempfile.TemporaryDirectory() as tmp:
             with (
                 patch.object(evidence_audit, "LLM_JUDGE_CACHE_DIR", Path(tmp)),
-                patch.object(evidence_audit.requests, "post", return_value=FakeResponse()) as post,
+                patch.object(evidence_audit, "llm_judge_http_post", return_value=FakeResponse()) as post,
             ):
                 first = evidence_audit.apply_optional_llm_judge(
                     dict(item), "T7", "therapeutic_interpretation", {"host_evidence_score": None}, model="test-model", enabled=True
@@ -348,7 +496,9 @@ Genome analysis of bacteriophage T7 found no antibiotic resistance genes, virule
         self.assertTrue(second["llm_judge_used"])
         self.assertEqual(post.call_count, 1)
         self.assertEqual(evidence_audit.LLM_JUDGE_COUNTERS["llm_judge_calls"], 1)
-        self.assertEqual(evidence_audit.LLM_JUDGE_COUNTERS["llm_judge_cache_hits"], 1)
+        self.assertEqual(evidence_audit.LLM_JUDGE_COUNTERS["llm_judge_cache_hits"], 0)
+        self.assertEqual(evidence_audit.LLM_JUDGE_COUNTERS["llm_judge_run_reuses"], 1)
+        self.assertTrue(second["llm_run_reuse"])
 
     def test_llm_judge_timeout_is_retryable_and_not_cached_as_science(self):
         evidence_audit.configure_llm_judge_runtime_limits(
@@ -371,7 +521,7 @@ Genome analysis of bacteriophage T7 found no antibiotic resistance genes, virule
             with (
                 patch.object(evidence_audit, "LLM_JUDGE_CACHE_DIR", Path(tmp)),
                 patch.object(evidence_audit, "LLM_JUDGE_TIMEOUT_SECONDS", 2.0),
-                patch.object(evidence_audit.requests, "post", side_effect=evidence_audit.requests.Timeout("slow model")) as post,
+                patch.object(evidence_audit, "llm_judge_http_post", side_effect=evidence_audit.requests.Timeout("slow model")) as post,
             ):
                 first = evidence_audit.apply_optional_llm_judge(
                     dict(item), "T7", "therapeutic_interpretation", {"host_evidence_score": None}, model="test-model", enabled=True
@@ -389,7 +539,11 @@ Genome analysis of bacteriophage T7 found no antibiotic resistance genes, virule
         self.assertEqual(first["claim_support_quality"], "general_context")
         self.assertEqual(first["paper_json_route"], "supports_therapeutic_context_only")
         self.assertEqual(post.call_count, 3)
-        self.assertEqual(second["llm_status"], "skipped_runtime_budget")
+        self.assertEqual(second["llm_status"], "timeout_exhausted")
+        self.assertEqual(
+            evidence_audit.live_llm_budget_stop_reason(),
+            "llm_timeout_hard_stop_reached",
+        )
         self.assertEqual(cache_files, [])
         self.assertEqual(evidence_audit.LLM_JUDGE_COUNTERS["llm_judge_cache_hits"], 0)
         self.assertEqual(evidence_audit.LLM_JUDGE_COUNTERS["llm_judge_cached_timeouts"], 0)
