@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import compare_scores  # noqa: E402
 import evidence_audit  # noqa: E402
+import fetch_papers  # noqa: E402
 import genome_database  # noqa: E402
 import query_utils  # noqa: E402
 import run_evidence_pipeline  # noqa: E402
@@ -98,6 +99,94 @@ class Issue133ApplicabilityRuntimeTests(unittest.TestCase):
         self.assertEqual(result["candidate_system"], "engineered_or_mutant")
         self.assertEqual(result["applicability_judgment_status"], "does_not_apply")
         self.assertEqual(result["score_effect_scope"], "none")
+
+    def test_lifecycle_finding_cannot_validate_therapeutic_readiness(self):
+        finding = "FuturePhage is virulent and has no known lysogenic cycle."
+        therapeutic = compare_scores.proof_row_from_evidence_item(
+            "FuturePhage",
+            {
+                "claim_id": "FuturePhage_THERAPEUTIC_READINESS",
+                "claim_type": "therapeutic_interpretation",
+                "claim_checked": "FuturePhage therapeutic readiness",
+                "evidence_domain": "therapeutic_efficacy",
+                "identity_precision": "exact_candidate",
+                "evidence_quality": "direct_sample",
+                "claim_relevance": "direct",
+                "paper_json_route": "supports_score_claim",
+                "source_title": "Lifecycle of FuturePhage",
+                "snippet": finding,
+                "judgment_passage": finding,
+            },
+        )
+        self.assertFalse(therapeutic["exact_claim_domain_match"])
+        self.assertIn(
+            "claim_domain_incompatible",
+            therapeutic["evidence_rejection_reasons"],
+        )
+        self.assertFalse(
+            compare_scores.proof_row_counts_as_direct_attachment(therapeutic)
+        )
+        self.assertTrue(compare_scores.evidence_domain_matches_claim_type(
+            "lifestyle_safety",
+            "lysogeny_lifestyle",
+            finding,
+        ))
+
+    def test_promoter_vector_use_is_not_candidate_identity(self):
+        record = {
+            "title": "Hyperexpression of a bacterial toxin gene.",
+            "abstract": (
+                "The bacterial toxin gene was hyperexpressed using the phage "
+                "FuturePhage promoter vector system."
+            ),
+            "evidence_scope": "sample_specific",
+        }
+        screen = fetch_papers.pre_pdf_screen_record(record, "FuturePhage")
+        self.assertTrue(screen["source_is_tool_component"])
+        self.assertFalse(screen["metadata_identity_pass"])
+        self.assertEqual(screen["skip_reason"], "tool_component")
+
+    def test_stale_tool_screen_is_terminally_rejected_not_manual_review(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            outputs = Path(tmp)
+            metadata_dir = outputs / "targeted_fetch_metadata"
+            metadata_dir.mkdir()
+            leaf = "FuturePhage_AMR_VIRULENCE"
+            (metadata_dir / "FuturePhage_iter1.json").write_text(json.dumps({
+                "records": [{
+                    "title": "Hyperexpression of a bacterial toxin gene.",
+                    "abstract": (
+                        "The bacterial toxin gene was hyperexpressed using the "
+                        "phage FuturePhage promoter vector system."
+                    ),
+                    "candidate_id": "FuturePhage",
+                    "triggered_by_claim_id": leaf,
+                    "leaf_claim_id": leaf,
+                    "primary_leaf_claim_id": leaf,
+                    "slot_id": "slot-1",
+                    "query_iteration": 1,
+                    "pre_pdf_screen": {
+                        "metadata_identity_pass": True,
+                        "domain_pass": True,
+                        "directness_pass": True,
+                        "selected_for_expensive_fulltext": True,
+                    },
+                    "pdf_required": True,
+                    "full_text_available": False,
+                }],
+            }))
+            trace = compare_scores.build_post_fulltext_candidate_trace_artifact({
+                "outputs_dir": str(outputs),
+                "literature_database_proof_rows": [],
+            })
+        record = trace["records"][0]
+        self.assertEqual(record["terminal_fate"], "rejected")
+        self.assertEqual(record["evidence_terminal_fate"], "tool_component_only")
+        self.assertFalse(record["manual_review_required"])
+        self.assertEqual(
+            record["final_rejection_reason"],
+            "tool_or_component_source_does_not_describe_candidate",
+        )
 
     def test_one_t3_passage_has_separate_claim_judgments_and_no_annotation_leak(self):
         item = {

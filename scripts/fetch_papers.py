@@ -2086,19 +2086,8 @@ def pre_pdf_screen_record(record: dict, sample: str):
         "diversification",
         "host-dependent modification",
     )
-    tool_component_terms = (
-        "rna polymerase",
-        "dna polymerase",
-        "promoter system",
-        "expression system",
-        "virus-like particle",
-        "nanoparticle",
-        "prna",
-        "capsid platform",
-        "delivery vector",
-    )
     source_is_family_background = any(term in text for term in family_terms)
-    source_is_tool_component = any(term in text for term in tool_component_terms)
+    source_is_tool_component = reference_identity.source_is_tool_or_component_text(text)
     source_is_engineered_derivative = title_is_engineered_derivative(title, sample)
     source_is_distinct_variant = (
         title_is_distinct_named_variant(title, aliases)

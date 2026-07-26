@@ -855,6 +855,22 @@ def evidence_text_blob(item):
     ]))
 
 
+def evidence_finding_text_blob(item):
+    """Return scientific source text without claim/query labels."""
+    return normalize_source_text(" ".join(str(item.get(field) or "") for field in [
+        "source",
+        "source_title",
+        "title",
+        "snippet",
+        "snippet_or_finding",
+        "exact_snippet_or_concise_finding",
+        "judgment_passage",
+        "raw_abstract_or_fulltext_snippet",
+        "abstract",
+        "full_text",
+    ]))
+
+
 def text_contains_exact_candidate_name(text, sample):
     sample = str(sample or "").strip()
     if not sample:
@@ -933,33 +949,9 @@ def annotate_canonical_reference_entity(item, candidate):
     return item
 
 
-def phi29_tool_component_text(text):
-    if "phi29" not in text and "phi 29" not in text:
-        return False
-    tool_terms = (
-        "prna",
-        "pRNA".lower(),
-        "packaging rna",
-        "motor rna",
-        "motor prna",
-        "rna nanoparticle",
-        "rna nanoparticles",
-        "nanoparticle",
-        "nanoparticles",
-        "stat5b",
-        "asthma",
-        "silence",
-        "silencing",
-        "molecular motor",
-        "dna-packaging motor",
-        "bottom-up assembly",
-    )
-    return any(term in text for term in tool_terms)
-
-
 def evidence_domain_from_text(text, claim_type=None):
     text = normalize_source_text(text)
-    if phi29_tool_component_text(text):
+    if reference_identity.source_is_tool_or_component_text(text):
         return "tool_component"
     if any(term in text for term in (
         "receptor crystallization", "receptor structure", "crystal structure",
@@ -991,7 +983,7 @@ def evidence_domain_from_text(text, claim_type=None):
 
 
 def evidence_domain_for_item(item):
-    return evidence_domain_from_text(evidence_text_blob(item), item.get("claim_type"))
+    return evidence_domain_from_text(evidence_finding_text_blob(item), item.get("claim_type"))
 
 
 def evidence_domain_matches_claim_type(claim_type, evidence_domain, evidence_text=None):
@@ -1005,6 +997,9 @@ def evidence_domain_matches_claim_type(claim_type, evidence_domain, evidence_tex
     # Keep the optional text argument backwards-compatible for callers that
     # only have a preclassified domain.
     normalized_text = normalize_source_text(evidence_text)
+    finding_domain = evidence_domain_from_text(normalized_text) if normalized_text else "context"
+    if allowed and finding_domain not in {"context"} and finding_domain not in allowed:
+        return False
     if normalized_text and any(term in normalized_text for term in (
         "receptor crystallization", "receptor structure", "crystal structure",
         "x-ray crystallography", "cryo-em structure", "structural biology",
@@ -1275,7 +1270,7 @@ def canonical_evidence_link_verdict(row):
     if identity in {"irrelevant", "close_relative", "family_background", "tool_component_only", "engineered_or_recombinant_derivative"}:
         return "wrong_identity"
     domain = domain_from_claim(row)
-    if not evidence_domain_matches_claim_type(claim_type_from_proof(row), domain, evidence_text_blob(row)):
+    if not evidence_domain_matches_claim_type(claim_type_from_proof(row), domain, evidence_finding_text_blob(row)):
         return "wrong_domain"
     relevance = claim_relevance_from_proof(row)
     if raw == "context_only" or relevance == "context_only":
@@ -1472,7 +1467,7 @@ def evidence_identity_precision(item, sample=None):
 
     if any(term in f" {text} " for term in method_terms):
         return "method_reagent"
-    if phi29_tool_component_text(text) or any(term in text for term in component_terms):
+    if reference_identity.source_is_tool_or_component_text(text) or any(term in text for term in component_terms):
         return "derived_component"
     if any(term in text for term in host_terms):
         return "host_bacterium"
@@ -3573,7 +3568,7 @@ def item_can_contribute_positive_support(item, customer_grade=False):
     if not evidence_domain_matches_claim_type(
         item.get("claim_type"),
         item.get("evidence_domain") or evidence_domain_for_item(item),
-        evidence_text_blob(item),
+        evidence_finding_text_blob(item),
     ):
         return False
     if item.get("claim_relevance") not in {"direct", "partial"}:
@@ -8632,7 +8627,7 @@ def build_post_fulltext_candidate_trace_artifact(final):
             source_is_tool = bool(
                 screen.get("source_is_tool_component")
                 or screen.get("source_is_component_or_family")
-                or phi29_tool_component_text(source_text)
+                or reference_identity.source_is_tool_or_component_text(source_text)
             )
             source_is_derivative = bool(
                 screen.get("engineered_derivative")
@@ -8657,6 +8652,16 @@ def build_post_fulltext_candidate_trace_artifact(final):
                     or record.get("full_text_available") is False
                 )
             )
+            if source_is_tool:
+                failures["failed_identity"] = True
+                failed_identity = True
+                final_status = "rejected_after_fulltext"
+                final_rejection_reason = "tool_or_component_source_does_not_describe_candidate"
+                identity_result = "tool_component_only"
+                final_route = "reject"
+                manual_review_required = False
+                manual_review_possible = False
+                manual_review = False
             evidence_terminal_fate = (
                 "tool_component_only" if source_is_tool else
                 "engineered_derivative_only" if source_is_derivative else
@@ -13979,7 +13984,7 @@ def proof_row_has_traceable_identity(row):
 
 def proof_row_claim_domain_matches(row):
     return evidence_domain_matches_claim_type(
-        claim_type_from_proof(row), domain_from_claim(row), evidence_text_blob(row)
+        claim_type_from_proof(row), domain_from_claim(row), evidence_finding_text_blob(row)
     )
 
 
@@ -14067,7 +14072,7 @@ def proof_row_from_evidence_item(phage_id, item):
     domain_match = evidence_domain_matches_claim_type(
         item.get("claim_type"),
         item.get("evidence_domain") or evidence_domain_for_item(item),
-        evidence_text_blob(item),
+        evidence_finding_text_blob(item),
     )
     row = {
         "claim_id": item.get("claim_id") or f"{phage_id}_loaded_evidence",
@@ -14152,7 +14157,7 @@ def proof_row_from_evidence_item(phage_id, item):
         ))
         row["verdict"] = "not_validated" if (
             item.get("evidence_domain") == "tool_component"
-            or phi29_tool_component_text(evidence_text_blob(item))
+            or reference_identity.source_is_tool_or_component_text(evidence_finding_text_blob(item))
         ) else "context_only"
         row["effect_direction"] = "neutral"
         row["confidence_effect"] = 0.0
@@ -15029,7 +15034,7 @@ def build_raw_record_rows(proof_rows):
 def identity_tier_from_proof(row):
     identity = row.get("identity_precision")
     evidence_type = normalize_source_text(row.get("evidence_type"))
-    if row.get("evidence_domain") == "tool_component" or phi29_tool_component_text(evidence_text_blob(row)):
+    if row.get("evidence_domain") == "tool_component" or reference_identity.source_is_tool_or_component_text(evidence_finding_text_blob(row)):
         return "tool_component_only"
     if (
         row.get("identity_basis") == "canonical_reference_accession"
@@ -15271,7 +15276,7 @@ def build_evidence_link_rows(proof_rows, ledger_rows):
             reason_code = f"{reason_code}_downgraded_weak_identity"
         domain = domain_from_claim(row)
         exact_domain_match = evidence_domain_matches_claim_type(
-            claim_type_from_proof(row), domain, evidence_text_blob(row)
+            claim_type_from_proof(row), domain, evidence_finding_text_blob(row)
         )
         if row.get("evidence_rejection_reasons") or not exact_domain_match:
             continue
@@ -15341,7 +15346,7 @@ def build_rejected_evidence_link_rows(proof_rows):
         claim_type = claim_type_from_proof(row)
         domain = domain_from_claim(row)
         exact_domain_match = evidence_domain_matches_claim_type(
-            claim_type, domain, evidence_text_blob(row)
+            claim_type, domain, evidence_finding_text_blob(row)
         )
         identity = identity_tier_from_proof(row)
         relevance = claim_relevance_from_proof(row)
@@ -15395,7 +15400,7 @@ def proof_row_counts_as_direct_attachment(row):
     if row.get("evidence_rejection_reasons"):
         return False
     if not evidence_domain_matches_claim_type(
-        claim_type_from_proof(row), domain_from_claim(row), evidence_text_blob(row)
+        claim_type_from_proof(row), domain_from_claim(row), evidence_finding_text_blob(row)
     ):
         return False
     if identity in {"close_relative", "family_background", "tool_component_only", "engineered_or_recombinant_derivative"} and relevance == "direct" and verdict in {"supports", "partially_supported", "weakly_supported"}:
@@ -17138,7 +17143,7 @@ def score_leaf_evidence_rows(
         if not projected and score_leaf_claim_type(row_leaf) != expected_type:
             continue
         domain = domain_from_claim(row)
-        evidence_text = evidence_text_blob(row)
+        evidence_text = evidence_finding_text_blob(row)
         if not evidence_domain_matches_claim_type(expected_type, domain, evidence_text):
             continue
         compatible, _reason = exact_candidate_subject_compatibility(candidate, row)
@@ -17479,7 +17484,7 @@ def score_evidence_claim_links(candidate, leaf_claim_id, evidence_rows, terminal
         domain = domain_from_claim(row)
         target_claim_type = (claim_spec_row or {}).get("claim_type") or claim_type
         exact_match = evidence_domain_matches_claim_type(
-            target_claim_type, domain, evidence_text_blob(row)
+            target_claim_type, domain, evidence_finding_text_blob(row)
         )
         subject_match, subject_reason = exact_candidate_subject_compatibility(candidate, row)
         projection_ok, projection_reason, projected = evidence_projection_compatibility(

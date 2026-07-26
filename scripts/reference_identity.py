@@ -64,10 +64,37 @@ _DERIVATIVE_OR_NONREFERENCE_TERMS = (
     "refactor",
 )
 
+_TOOL_OR_COMPONENT_SOURCE_TERMS = (
+    "rna polymerase",
+    "dna polymerase",
+    "promoter system",
+    "promoter vector",
+    "expression system",
+    "packaging vector",
+    "cloning vector",
+    "delivery vector",
+    "virus-like particle",
+    "capsid platform",
+    "molecular motor",
+    "dna-packaging motor",
+    "packaging rna",
+    "motor rna",
+    "prna",
+    "rna nanoparticle",
+    "nanoparticle",
+    "recombinant protein",
+)
+
 
 def normalize_identity_name(value):
     """Normalize a name for exact catalog-alias matching only."""
     return re.sub(r"\s+", " ", str(value or "").strip().lower())
+
+
+def source_is_tool_or_component_text(value):
+    """Return whether a source uses a phage/component as a tool, not its subject."""
+    text = normalize_identity_name(value)
+    return any(term in text for term in _TOOL_OR_COMPONENT_SOURCE_TERMS)
 
 
 def canonical_reference_identity(candidate_id, identity_terms=None):
