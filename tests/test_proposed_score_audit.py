@@ -39,6 +39,19 @@ class ProposedScoreAuditTests(unittest.TestCase):
         self.assertTrue(contract["succeeded"])
         self.assertEqual(recalculation["score_logic_verdict"], "consistent")
         self.assertEqual(recalculation["score_reconstructed_from_json"], 1.0)
+        self.assertEqual(
+            recalculation["score_input_binding_status"],
+            "bound_existing_score_json",
+        )
+        self.assertEqual(
+            recalculation["score_input_source_path"],
+            str((reports / "T7_score.json").resolve()),
+        )
+        self.assertEqual(len(recalculation["score_input_sha256"]), 64)
+        self.assertEqual(
+            contract["score_input_sha256"],
+            recalculation["score_input_sha256"],
+        )
         self.assertEqual(recalculation["external_claim_validation_status"], "unresolved")
         self.assertEqual(
             audit["independent_marker_screening"]["candidates"][0]["status"],

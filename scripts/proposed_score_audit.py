@@ -6,6 +6,7 @@ download a genome, run a marker tool, or turn a missing FASTA into a failed
 audit.  Literature and Ollama validation belong to a separate external layer.
 """
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -145,6 +146,21 @@ def _score_logic_verdict(reported, reconstructed, missing):
     return "consistent" if abs(float(reported) - float(reconstructed)) <= SCORE_TOLERANCE else "inconsistent"
 
 
+def _score_input_binding(score_path):
+    score_path = Path(score_path).resolve()
+    exists = score_path.is_file()
+    return {
+        "score_input_source_path": str(score_path),
+        "score_input_sha256": (
+            hashlib.sha256(score_path.read_bytes()).hexdigest()
+            if exists else None
+        ),
+        "score_input_binding_status": (
+            "bound_existing_score_json" if exists else "missing_score_json"
+        ),
+    }
+
+
 def build_score_audit(reports_dir, outputs_dir, candidates):
     del outputs_dir  # Kept in the public signature for pipeline compatibility.
     contracts = []
@@ -157,6 +173,7 @@ def build_score_audit(reports_dir, outputs_dir, candidates):
 
     for candidate in candidates:
         score_path = Path(reports_dir) / f"{candidate}_score.json"
+        input_binding = _score_input_binding(score_path)
         score = json.loads(score_path.read_text(encoding="utf-8")) if score_path.exists() else {}
         raw = score.get("raw_fields") or {}
         reported = _reported_score(score)
@@ -169,6 +186,7 @@ def build_score_audit(reports_dir, outputs_dir, candidates):
         explanation = _score_explanation(score, raw)
         recalculation = {
             "candidate": candidate,
+            **input_binding,
             "reported_score": reported,
             "score_reconstructed_from_json": reconstructed,
             "score_delta": score_delta,
@@ -192,6 +210,7 @@ def build_score_audit(reports_dir, outputs_dir, candidates):
         }
         contract = {
             "candidate": candidate,
+            **input_binding,
             "reported_score": reported,
             "reported_hard_tier": recalculation["reported_hard_tier"],
             "hard_flags": hard_flags,
@@ -221,6 +240,7 @@ def build_score_audit(reports_dir, outputs_dir, candidates):
         recalculations.append(recalculation)
         traces.append({
             "candidate": candidate,
+            **input_binding,
             "terminal_state": contract["audit_route_terminal_state"],
             "score_logic_verdict": logic_verdict,
             "external_validation_status": external["status"],

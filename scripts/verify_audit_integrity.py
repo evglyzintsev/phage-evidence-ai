@@ -6015,6 +6015,20 @@ def verify_proposed_score_audit(audit, artifacts_dir, errors):
     for contract in (audit.get("score_audit_contract") or {}).get("candidates") or []:
         candidate = contract.get("candidate")
         row = recalculations.get(candidate) or {}
+        score_input_path = Path(str(contract.get("score_input_source_path") or ""))
+        if contract.get("score_input_binding_status") != "bound_existing_score_json":
+            add_error(errors, f"{candidate}: proposed score audit is not bound to an existing score JSON")
+        elif not score_input_path.is_file():
+            add_error(errors, f"{candidate}: proposed score audit input path does not exist")
+        elif contract.get("score_input_sha256") != sha256_file(score_input_path):
+            add_error(errors, f"{candidate}: proposed score audit input hash does not match its score JSON")
+        for field in (
+            "score_input_source_path",
+            "score_input_sha256",
+            "score_input_binding_status",
+        ):
+            if row.get(field) != contract.get(field):
+                add_error(errors, f"{candidate}: proposed score recalculation input binding disagrees with its contract")
         verdict = row.get("score_logic_verdict")
         if verdict not in allowed_verdicts:
             add_error(errors, f"{candidate}: invalid or missing score_logic_verdict")
