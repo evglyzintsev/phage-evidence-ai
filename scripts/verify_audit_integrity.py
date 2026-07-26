@@ -4003,9 +4003,19 @@ def verify_typed_score_leaf_lineage(report, errors):
     for phage in report.get("ranked_phages") or []:
         sample = phage.get("phage_id")
         score_leaf_rows = phage.get("claim_level_score_validation") or []
+        claim_contract = phage.get("claim_spec_contract") or {}
+        expected_parent_leaves = {
+            spec.get("claim_id"): sorted(spec.get("required_leaf_claim_ids") or [])
+            for spec in claim_contract.get("score_parent_claim_specs") or []
+            if spec.get("claim_id")
+        }
+        hard_safety_leaves = sorted(
+            (claim_contract.get("hard_safety_parent_claim_spec") or {})
+            .get("required_leaf_claim_ids") or []
+        )
         expected_leaf_ids = {
             spec.get("claim_id")
-            for spec in (phage.get("claim_spec_contract") or {}).get("material_claim_specs") or []
+            for spec in claim_contract.get("material_claim_specs") or []
             if spec.get("claim_id")
         }
         if not expected_leaf_ids:
@@ -4027,8 +4037,18 @@ def verify_typed_score_leaf_lineage(report, errors):
                 add_error(errors, f"{sample}/{leaf_claim_id}: score claim lacks canonical external verdict family")
             route = claim_row.get("external_evidence_route") or {}
             if is_parent:
-                if claim_row.get("required_leaf_claim_ids") != sorted(expected_leaf_ids):
+                parent_id = claim_row.get("claim_id") or leaf_claim_id
+                declared_parent_leaves = (
+                    hard_safety_leaves
+                    if claim_row.get("claim_type") == "hard_safety"
+                    else expected_parent_leaves.get(parent_id)
+                )
+                if declared_parent_leaves is None:
+                    add_error(errors, f"{sample}/{leaf_claim_id}: compound parent is absent from the adapter contract")
+                elif claim_row.get("required_leaf_claim_ids") != declared_parent_leaves:
                     add_error(errors, f"{sample}/{leaf_claim_id}: compound parent does not enumerate the adapter-declared material leaves")
+                elif not set(declared_parent_leaves) <= expected_leaf_ids:
+                    add_error(errors, f"{sample}/{leaf_claim_id}: compound parent references a non-material leaf")
                 if route.get("aggregation_state") not in SCORE_LEAF_AGGREGATION_STATES:
                     add_error(errors, f"{sample}/{leaf_claim_id}: compound parent lacks explicit aggregation state")
                 elif route.get("aggregation_state") == "terminal_inconclusive_leaf_audits" and not terminal_inconclusive_score_aggregate(route):

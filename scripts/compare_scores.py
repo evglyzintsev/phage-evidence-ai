@@ -3495,12 +3495,7 @@ def reported_score_claims_from_phage(phage):
             ),
         })
 
-    leaf_ids = [claim["leaf_claim_id"] for claim in claims]
     for parent in contract.get("score_parent_claim_specs") or ([contract.get("parent_claim_spec")] if contract.get("parent_claim_spec") else []):
-        parent_leaf_ids = [
-            claim["leaf_claim_id"] for claim in claims
-            if claim.get("parent_claim_id") == parent.get("claim_id")
-        ]
         claims.append({
             **parent,
             "leaf_claim_id": None,
@@ -3510,7 +3505,9 @@ def reported_score_claims_from_phage(phage):
             "score_basis": parent.get("claim_text"),
             "requires_external_validation": True,
             "external_validation_required": True,
-            "required_leaf_claim_ids": sorted(parent_leaf_ids),
+            "required_leaf_claim_ids": sorted(
+                parent.get("required_leaf_claim_ids") or []
+            ),
             "aggregation_role": "compound_parent",
             "completion_blocking": bool(parent.get("positive_validation_blocked")),
         })

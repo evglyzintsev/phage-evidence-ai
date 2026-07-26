@@ -416,6 +416,67 @@ class Issue133ApplicabilityRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(topology["root_score_parent_ids"], [overall_parent])
 
+    def test_reported_score_parents_preserve_adapter_declared_membership(self):
+        candidate = "FuturePhage"
+        safety_leaf = f"{candidate}_LIFECYCLE_BEHAVIOUR"
+        quality_leaf = f"{candidate}_GENOME_QUALITY"
+        safety_parent = f"{candidate}_GENOMIC_SAFETY_SCORE"
+        quality_parent = f"{candidate}_GENOME_QUALITY_SCORE"
+        contract = {
+            "schema_adapter_version": "test",
+            "material_claim_specs": [
+                {
+                    "claim_id": safety_leaf,
+                    "parent_claim_id": safety_parent,
+                    "semantic_domain": "lysogeny_lifestyle",
+                    "claim_direction": "presence",
+                    "reported_score_effect": "supports_reported_score",
+                    "material_to_score_parent": True,
+                    "required_for_positive_validation": True,
+                },
+                {
+                    "claim_id": quality_leaf,
+                    "parent_claim_id": quality_parent,
+                    "semantic_domain": "genome_quality",
+                    "claim_direction": "presence",
+                    "reported_score_effect": "supports_reported_score",
+                    "material_to_score_parent": True,
+                    "required_for_positive_validation": True,
+                },
+            ],
+            "score_parent_claim_specs": [
+                {
+                    "claim_id": safety_parent,
+                    "required_leaf_claim_ids": [safety_leaf],
+                },
+                {
+                    "claim_id": quality_parent,
+                    "required_leaf_claim_ids": [quality_leaf],
+                },
+            ],
+            "hard_safety_parent_claim_spec": {
+                "required_leaf_claim_ids": [safety_leaf],
+            },
+        }
+        with (
+            mock.patch.object(
+                compare_scores,
+                "claim_spec_contract_from_phage",
+                return_value=contract,
+            ),
+            mock.patch.object(compare_scores, "ranking_separators", return_value=[]),
+        ):
+            claims = compare_scores.reported_score_claims_from_phage({
+                "phage_id": candidate,
+            })
+        parents = {
+            row["claim_id"]: row["required_leaf_claim_ids"]
+            for row in claims
+            if row.get("aggregation_role") == "compound_parent"
+        }
+        self.assertEqual(parents[safety_parent], [safety_leaf])
+        self.assertEqual(parents[quality_parent], [quality_leaf])
+
     @staticmethod
     def database_request(leaf, claim_type="lifestyle_safety", screen=None):
         return {
