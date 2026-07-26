@@ -11770,8 +11770,6 @@ def build_canonical_budget_ledger(logical_query_records, query_slot_records, max
                 group["backend_ids"].add(backend_id)
 
     for slot in query_slot_records or []:
-        if not _budget_slot_is_granted(slot):
-            continue
         leaf_id = slot.get("leaf_claim_id") or slot.get("claim_id")
         if not leaf_id:
             continue
@@ -11784,6 +11782,8 @@ def build_canonical_budget_ledger(logical_query_records, query_slot_records, max
             "logical_ids": set(),
             "backend_ids": set(),
         })
+        if not _budget_slot_is_granted(slot):
+            continue
         if slot.get("budget_source") == "adaptive_extension":
             group["extension_slots"] += 1
         else:
@@ -17951,6 +17951,11 @@ def score_leaf_route(candidate, leaf_claim_id, evidence_rows, query_lineage, led
         ),
         None,
     )
+    if next_required_source_type is None and not resolving_source_obtained:
+        next_required_source_type = next(
+            iter(source_contract["resolving_source_types"]),
+            None,
+        )
     iteration_traces = score_leaf_iteration_traces(leaf_claim_id, ledger_row, loaded_lineage)
     literature_lineage = [
         row for row in current_executed_lineage

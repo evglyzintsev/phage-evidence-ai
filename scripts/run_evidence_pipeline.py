@@ -969,12 +969,18 @@ def classify_request_gap_type(request: dict):
 
 def required_route_for_request(request: dict) -> str:
     claim_type = request.get("claim_type")
+    semantic_domain = request.get("semantic_domain")
     request_type = request.get("request_type") or classify_request_gap_type(request)
     if request_type == "schema_adapter_gap" or request.get("semantic_domain") == "unmapped_material":
         return "manual_review_route"
     if request_type == "manual_review_gap":
         return "manual_review"
-    # Required score leaves execute both evidence channels.  This request is
+    if (
+        semantic_domain in {"genome_quality", "annotation"}
+        or claim_type in {"genome_quality", "annotation_completeness", "core_phage_biology"}
+    ):
+        return "external_database_route"
+    # Biological score leaves execute both evidence channels. This request is
     # the literature action; build_evidence_need_plan independently emits the
     # authoritative database action using the same leaf identity.
     if request.get("database_evidence_required") and request.get("required_leaf_execution"):
@@ -4349,10 +4355,10 @@ def build_evidence_need_plan(args, score_files, iteration=1, prior_iteration_out
             if database_executor["available"] is True
             and (
                 request.get("required_evidence_route") == "external_database_route"
-                # Every required score leaf has a literature route *and* an
-                # authoritative genome-annotation route.  The two actions
-                # deliberately use distinct execution records; a successful
-                # database lookup never satisfies literature coverage.
+                # Biological score leaves have literature and authoritative
+                # database routes. Technical genome/annotation leaves are
+                # already database-routed above and must not create a parallel
+                # literature job.
                 or (
                     request_is_score_critical(request)
                     and request.get("leaf_registry_key") in {

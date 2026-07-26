@@ -817,6 +817,92 @@ class Issue133ApplicabilityRuntimeTests(unittest.TestCase):
         self.assertTrue(args.use_qwen8_judge)
         self.assertTrue(args.llm_triage_enabled)
 
+    def test_technical_material_claims_route_only_to_authoritative_database(self):
+        request = {
+            "claim_id": "FuturePhage_GENOME_QUALITY",
+            "leaf_claim_id": "FuturePhage_GENOME_QUALITY",
+            "claim_type": "genome_quality",
+            "semantic_domain": "genome_quality",
+            "request_type": "fetchable_literature_gap",
+            "required_leaf_execution": True,
+            "database_evidence_required": True,
+            "priority": "high",
+            "suggested_queries": [{"query": "FuturePhage genome quality"}],
+        }
+        self.assertEqual(
+            run_evidence_pipeline.required_route_for_request(request),
+            "external_database_route",
+        )
+        annotated = run_evidence_pipeline.annotate_request_fetchability(
+            "FuturePhage",
+            request,
+        )
+        self.assertEqual(
+            annotated["required_evidence_route"],
+            "external_database_route",
+        )
+        self.assertFalse(annotated["fetch_allowed"])
+
+    def test_unresolved_technical_route_names_still_required_resolving_source(self):
+        leaf = "FuturePhage_GENOME_QUALITY"
+        route = compare_scores.score_leaf_route(
+            "FuturePhage",
+            leaf,
+            [],
+            [{
+                "leaf_claim_id": leaf,
+                "scope": "current_run",
+                "state": "executed",
+                "executed": True,
+                "action_type": "authoritative_database_lookup",
+                "action_result_trace": [{
+                    "source_type": "authoritative_genome_annotation_database",
+                    "result_status": "no_records",
+                }],
+                "query_iteration": 1,
+            }],
+            {},
+            claim_spec_row={
+                "claim_id": leaf,
+                "claim_type": "genome_quality",
+                "semantic_domain": "genome_quality",
+                "required_evidence_source_types": [
+                    "authoritative_external_database_record",
+                    "published_genome_annotation",
+                ],
+                "resolving_evidence_source_types": [
+                    "authoritative_external_database_record",
+                    "published_genome_annotation",
+                ],
+            },
+        )
+        self.assertFalse(route["resolving_source_obtained"])
+        self.assertFalse(route["target_reachable_under_current_plan"])
+        self.assertEqual(
+            route["next_required_source_type"],
+            "authoritative_external_database_record",
+        )
+
+    def test_skipped_optional_route_has_visible_zero_capacity_budget_entry(self):
+        leaf = "FuturePhage_THERAPEUTIC_READINESS"
+        entries = compare_scores.build_canonical_budget_ledger(
+            [],
+            [{
+                "slot_id": "optional-slot",
+                "claim_id": leaf,
+                "leaf_claim_id": leaf,
+                "candidate_id": "FuturePhage",
+                "state": "skipped",
+                "skip_reason": "optional_separator_not_requested",
+            }],
+        )
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["claim_or_leaf_id"], leaf)
+        self.assertEqual(entries[0]["base_slots_granted"], 0)
+        self.assertEqual(entries[0]["logical_queries_executed"], 0)
+        self.assertEqual(entries[0]["backend_requests_executed"], 0)
+        self.assertTrue(entries[0]["within_budget"])
+
 
 if __name__ == "__main__":
     unittest.main()
