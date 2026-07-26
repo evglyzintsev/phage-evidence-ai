@@ -11839,12 +11839,27 @@ def build_query_budget_accounting(final):
                 logical_id = query.get("logical_query_id") or query.get("query_hash") or hashlib.sha256(
                     f"{ledger_row.get('claim_id')}|{iteration}|{normalize_source_text(query.get('query'))}".encode("utf-8")
                 ).hexdigest()
-                logical_key = (scope, run_id, logical_id)
+                primary_leaf_claim_id = (
+                    query.get("primary_leaf_claim_id")
+                    or query.get("leaf_claim_id")
+                    or ledger_row.get("leaf_claim_id")
+                    or ledger_row.get("claim_id")
+                )
+                # Legacy/current artifacts can reuse one text-derived logical
+                # ID across independent leaves. Slot identity and its canonical
+                # owner prevent a skipped route from overwriting an executed
+                # route that happened to use the same query text.
+                logical_key = (
+                    scope,
+                    run_id,
+                    primary_leaf_claim_id,
+                    query.get("slot_id") or logical_id,
+                )
                 record = logical.setdefault(logical_key, {
                     "logical_query_id": logical_id,
                     "claim_id": ledger_row.get("claim_id"),
                     "leaf_claim_id": ledger_row.get("leaf_claim_id") or query.get("leaf_claim_id") or ledger_row.get("claim_id"),
-                    "primary_leaf_claim_id": query.get("primary_leaf_claim_id") or query.get("leaf_claim_id") or ledger_row.get("leaf_claim_id") or ledger_row.get("claim_id"),
+                    "primary_leaf_claim_id": primary_leaf_claim_id,
                     "candidate_id": query.get("candidate_id") or claim_sample_hint(ledger_row.get("claim_id")),
                     "required_domain": canonical_budget_required_domain(
                         query.get("leaf_claim_id") or ledger_row.get("leaf_claim_id") or ledger_row.get("claim_id"),
@@ -12009,6 +12024,14 @@ def build_query_budget_accounting(final):
                     record["executed"] = False
                     record["state"] = plan_state
                     record["scope"] = "current_run"
+            # Planned slots with a terminal skipped/failed fate belong only
+            # to query_slot_records. They are not logical actions and must
+            # not duplicate the ID of the executed action that superseded
+            # them during cross-claim deduplication.
+            records = [
+                record for record in records
+                if record.get("state") in {"generated", "executed"}
+            ]
             logical_query_records.extend(records)
             logical_count = sum(
                 1 for record in records
@@ -12091,16 +12114,16 @@ def build_query_budget_accounting(final):
                 "duplicate_record_count": sum(int(query.get("duplicate_record_count") or 0) for query in queries),
                 "novelty_stop": any(query.get("novelty_stop") for query in queries),
             })
-    # A plan-only or intentionally fetch-skipped run still has canonical
-    # planner output. Keep unexecuted generated/skipped slots in accounting,
-    # but never synthesize an executed backend call from planner state alone.
-    # Actual calls must be present in the execution ledger above.
+    # A plan-only run may have generated logical actions with no backend call.
+    # Materialize those generated actions here. Terminal skipped/failed slots
+    # remain exclusively in query_slot_records below; they are capacity fates,
+    # not logical actions.
     known_slot_ids = {
         record.get("slot_id") for record in logical_query_records
         if record.get("slot_id") and record.get("scope") == "current_run"
     }
     for slot in plan_query_counts.get("query_slot_records") or []:
-        if slot.get("state") not in {"generated", "executed", "skipped", "failed"} or slot.get("slot_id") in known_slot_ids:
+        if slot.get("state") not in {"generated", "executed"} or slot.get("slot_id") in known_slot_ids:
             continue
         if slot.get("state") == "executed":
             # The planner can mark a child slot executed when its candidate-
