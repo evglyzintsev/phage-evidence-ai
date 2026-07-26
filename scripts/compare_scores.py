@@ -1057,7 +1057,12 @@ def evidence_direction_confidence(row, *, judgment_method, passage):
     relevance = str(row.get("claim_relevance") or "")
     directness = 1.0 if relevance in {"direct", "weakens", "contradicts"} else 0.75
     snippet_type = snippet_source_type_for_evidence_item(row)
-    canonical_source_quality_tier = source_quality_tier_for_evidence_item(row)
+    recorded_source_quality_tier = row.get("source_quality_tier")
+    canonical_source_quality_tier = (
+        recorded_source_quality_tier
+        if recorded_source_quality_tier in SOURCE_QUALITY_TIERS
+        else source_quality_tier_for_evidence_item(row)
+    )
     if row.get("independent_sequence_screen_completed") is True:
         # A completed, provenance-bearing external screen is a primary result,
         # not an abstract-only literature finding.  Its candidate identity is
