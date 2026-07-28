@@ -18,6 +18,37 @@ import verify_audit_integrity  # noqa: E402
 
 
 class Issue134FinalizationLayoutTests(unittest.TestCase):
+    def test_empty_run_scoped_llm_ledger_does_not_relabel_reused_screens_as_live(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            outputs = Path(tmp)
+            (outputs / "evidence_pipeline_run.json").write_text(
+                json.dumps({
+                    "run_id": "run-current",
+                    "llm_attempt_ledger": {
+                        "schema_version": "2026-07-26.run-scoped-llm-attempt-ledger-v1",
+                        "run_id": "run-current",
+                        "events": [],
+                        "counters": {},
+                    },
+                }),
+                encoding="utf-8",
+            )
+            ledger = compare_scores.build_llm_event_ledger({
+                "outputs_dir": str(outputs),
+                "llm_screening_events": [{
+                    "event_id": "prior-screen",
+                    "attempted": True,
+                    "live": True,
+                    "response_parsed": True,
+                }],
+            })
+        self.assertEqual(ledger["events"], [])
+        self.assertEqual(ledger["totals"]["live_attempted"], 0)
+        self.assertEqual(
+            ledger["source_of_truth"],
+            "run_scoped_llm_attempt_ledger",
+        )
+
     def test_strict_leaf_reconstruction_keeps_unfinished_review_pending(self):
         row = verify_audit_integrity.reconstruct_leaf_state_for_verification(
             "FuturePhage",

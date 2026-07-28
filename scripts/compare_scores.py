@@ -9838,7 +9838,9 @@ def build_llm_event_ledger(final):
         seen.add(event_id)
         events.append(event)
 
-    actual_attempts = list((pipeline_run.get("llm_attempt_ledger") or {}).get("events") or [])
+    actual_attempt_ledger = pipeline_run.get("llm_attempt_ledger")
+    actual_attempt_ledger_present = isinstance(actual_attempt_ledger, dict)
+    actual_attempts = list((actual_attempt_ledger or {}).get("events") or [])
     for attempt in actual_attempts:
         status = str(attempt.get("status") or "")
         append_event({
@@ -9871,7 +9873,7 @@ def build_llm_event_ledger(final):
         })
 
     legacy_reconstructed = False
-    if not actual_attempts:
+    if not actual_attempt_ledger_present:
         for row_index, row in enumerate(timing_report.get("rows") or [], start=1):
             calls = max(0, int(row.get("llm_judge_calls") or 0))
             if not calls or row.get("skipped") or row.get("skipped_unchanged_sample"):
@@ -9972,7 +9974,11 @@ def build_llm_event_ledger(final):
             })
 
     screening_events = list(final.get("llm_screening_events") or [])
-    if "final_judge" not in stages_with_attempts and not legacy_reconstructed:
+    if (
+        "final_judge" not in stages_with_attempts
+        and not legacy_reconstructed
+        and not actual_attempt_ledger_present
+    ):
         for index, screen in enumerate(screening_events, start=1):
             attempted = bool(screen.get("attempted"))
             parsed = bool(screen.get("response_parsed"))
@@ -10005,7 +10011,7 @@ def build_llm_event_ledger(final):
         "prior_run_events_included": False,
         "source_of_truth": (
             "run_scoped_llm_attempt_ledger"
-            if actual_attempts else
+            if actual_attempt_ledger_present else
             "legacy_phase_counter_reconstruction"
             if legacy_reconstructed else
             "current_run_llm_projections"
