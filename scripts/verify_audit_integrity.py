@@ -3543,10 +3543,16 @@ def verify_iterative_fetch_trace(iterative_trace, run_summary, report, errors):
             }
             if independent_screen_boundary:
                 explicit_early_terminal_stops.add("terminal_unresolved")
+            bounded_budget_terminal = bool(
+                final_stop == "query_budget_exhausted"
+                and ledger_row.get("more_fetching_allowed_by_current_budget") is False
+                and ledger_row.get("evidence_exhaustion_reason") == "bounded_search_exhausted"
+            )
             if (
                 configured_iterations
                 and actual_iteration_count < configured_iterations
                 and final_stop not in explicit_early_terminal_stops
+                and not bounded_budget_terminal
             ):
                 add_error(errors, f"{ledger_row.get('claim_id')}: search called exhausted before configured iterations without explicit terminal rule")
         if claim_iterations:

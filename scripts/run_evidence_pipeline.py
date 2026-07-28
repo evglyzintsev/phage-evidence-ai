@@ -7665,6 +7665,8 @@ def write_pipeline_state(outputs_dir: Path, summary: dict, timing_rows: list, st
         "schema_version": "2026-07-26.run-scoped-llm-attempt-ledger-v1",
         "run_id": snapshot.get("run_id"),
         "events": list(evidence_audit.LLM_JUDGE_ATTEMPT_EVENTS),
+        "selection_plan_events": list(evidence_audit.LLM_JUDGE_PLAN_EVENTS),
+        "screening_events": list(evidence_audit.LLM_JUDGE_EVENTS),
         "counters": dict(evidence_audit.LLM_JUDGE_COUNTERS),
         "source_of_truth": "run_scoped_llm_execution_service",
     }

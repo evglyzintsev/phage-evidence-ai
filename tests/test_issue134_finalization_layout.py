@@ -595,6 +595,42 @@ class Issue134FinalizationLayoutTests(unittest.TestCase):
             },
         ]
         final = {
+            "llm_plan_events": [
+                {
+                    "plan_event_id": "plan-1",
+                    "candidate_id": "FuturePhage",
+                    "claim_id": "FuturePhage_LIFESTYLE",
+                    "claim_type": "lifestyle_safety",
+                    "evidence_id": "evidence-live",
+                    "target_type": "manual_review",
+                    "identity_tier": "direct_sample",
+                    "evidence_domain": "lysogeny_lifestyle",
+                    "claim_domain": "lifestyle_safety",
+                    "directness": "ambiguous_exact_candidate_screen",
+                    "rejection_status": "accepted_manual_review_screen",
+                    "should_judge": True,
+                    "skip_reason": None,
+                    "source_selection_path": "test",
+                    "planned_before_execution": True,
+                },
+                {
+                    "plan_event_id": "plan-2",
+                    "candidate_id": "FuturePhage",
+                    "claim_id": "FuturePhage_LIFESTYLE",
+                    "claim_type": "lifestyle_safety",
+                    "evidence_id": "evidence-reuse",
+                    "target_type": "manual_review",
+                    "identity_tier": "direct_sample",
+                    "evidence_domain": "lysogeny_lifestyle",
+                    "claim_domain": "lifestyle_safety",
+                    "directness": "ambiguous_exact_candidate_screen",
+                    "rejection_status": "accepted_manual_review_screen",
+                    "should_judge": True,
+                    "skip_reason": None,
+                    "source_selection_path": "test",
+                    "planned_before_execution": True,
+                },
+            ],
             "llm_screening_events": screening_events,
             "llm_event_ledger": {
                 "events": [
@@ -603,6 +639,7 @@ class Issue134FinalizationLayoutTests(unittest.TestCase):
                         "stage": "final_judge",
                         "candidate_id": "FuturePhage",
                         "target": "FuturePhage_LIFESTYLE",
+                        "plan_event_id": "plan-1",
                         "attempted": True,
                         "live": True,
                         "status": "completed",
@@ -612,6 +649,7 @@ class Issue134FinalizationLayoutTests(unittest.TestCase):
                         "stage": "final_judge",
                         "candidate_id": "FuturePhage",
                         "target": "FuturePhage_LIFESTYLE",
+                        "plan_event_id": "plan-2",
                         "attempted": True,
                         "live": True,
                         "status": "completed",
@@ -621,6 +659,7 @@ class Issue134FinalizationLayoutTests(unittest.TestCase):
             "evidence_improvement_run_summary": {
                 "llm_judge_enabled": True,
                 "llm_live_call_budget_total": 4,
+                "llm_live_calls_planned": 2,
                 "llm_live_calls_attempted": 2,
             },
         }

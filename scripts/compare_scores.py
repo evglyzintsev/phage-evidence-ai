@@ -7750,6 +7750,18 @@ def load_llm_screening_events(outputs_dir: Path) -> list[dict]:
     return rows
 
 
+def load_llm_plan_events(outputs_dir: Path) -> list[dict]:
+    pipeline = load_json_if_exists(Path(outputs_dir) / "evidence_pipeline_run.json", {})
+    ledger = pipeline.get("llm_attempt_ledger")
+    if isinstance(ledger, dict) and "selection_plan_events" in ledger:
+        return [
+            dict(event)
+            for event in ledger.get("selection_plan_events") or []
+            if isinstance(event, dict)
+        ]
+    return []
+
+
 def apply_llm_screening_summary(final):
     """Reconcile local LLM screens without converting them to score proof."""
     events = list(final.get("llm_screening_events") or [])
@@ -7857,8 +7869,31 @@ def llm_plan_item_from_proof(row, index, summary):
 
 def build_llm_judge_plan_artifact(final):
     summary = final.get("evidence_improvement_run_summary") or {}
+    selection_plan_events = list(final.get("llm_plan_events") or [])
     screening_events = list(final.get("llm_screening_events") or [])
-    if screening_events:
+    if selection_plan_events:
+        plan_items = [
+            {
+                "plan_item_id": event.get("plan_event_id"),
+                "evidence_id": event.get("evidence_id"),
+                "claim_id": event.get("claim_id"),
+                "target_type": event.get("target_type") or "manual_review",
+                "allowed_by_judge_finalists_only": True,
+                "identity_tier": event.get("identity_tier") or "unknown",
+                "evidence_domain": event.get("evidence_domain") or "unknown",
+                "claim_domain": event.get("claim_domain") or event.get("claim_type") or "unknown",
+                "directness": event.get("directness") or "ambiguous_exact_candidate_screen",
+                "rejection_status": event.get("rejection_status") or "accepted_manual_review_screen",
+                "should_judge": event.get("should_judge") is True,
+                "skip_reason": event.get("skip_reason"),
+                "source_selection_path": event.get("source_selection_path"),
+                "llm_judge_used": None,
+                "screening_only": True,
+                "planned_before_execution": event.get("planned_before_execution") is True,
+            }
+            for event in selection_plan_events
+        ]
+    elif screening_events:
         plan_items = []
         for index, event in enumerate(screening_events, start=1):
             attempted = bool(event.get("attempted"))
@@ -7886,7 +7921,10 @@ def build_llm_judge_plan_artifact(final):
         ]
     should_judge_items = [item for item in plan_items if item.get("should_judge")]
     budget = int(summary.get("llm_live_call_budget_total") or summary.get("llm_live_calls_budget_total") or 0)
-    planned = min(len(should_judge_items), budget) if summary.get("llm_judge_enabled") else 0
+    planned = (
+        int(summary.get("llm_live_calls_planned") or 0)
+        if summary.get("llm_judge_enabled") else 0
+    )
     by_evidence_claim = {
         (item.get("evidence_id"), item.get("claim_id")): item
         for item in plan_items
@@ -7905,8 +7943,17 @@ def build_llm_judge_plan_artifact(final):
             available_by_claim.setdefault(str(item.get("claim_id") or ""), []).append(item)
         for event in authoritative_live_events:
             claim_id = str(event.get("target") or event.get("claim_id") or "")
-            candidates = available_by_claim.get(claim_id) or []
-            item = candidates.pop(0) if candidates else None
+            plan_event_id = event.get("plan_event_id")
+            item = next(
+                (
+                    candidate for candidate in should_judge_items
+                    if candidate.get("plan_item_id") == plan_event_id
+                ),
+                None,
+            )
+            if item is None:
+                candidates = available_by_claim.get(claim_id) or []
+                item = candidates.pop(0) if candidates else None
             live_call_records.append({
                 "plan_item_id": item.get("plan_item_id") if item else None,
                 "evidence_id": item.get("evidence_id") if item else None,
@@ -9880,6 +9927,7 @@ def build_llm_event_ledger(final):
             "phase": attempt.get("phase"),
             "target": attempt.get("claim_id"),
             "candidate_id": attempt.get("candidate_id"),
+            "plan_event_id": attempt.get("plan_event_id"),
             "planned": True,
             "attempted": True,
             "succeeded": bool(attempt.get("response_parsed")),
@@ -24744,6 +24792,7 @@ def generate_report(
     final["post_fulltext_candidate_trace"] = build_post_fulltext_candidate_trace_artifact(final)
     final["post_fulltext_candidate_summary"] = final["post_fulltext_candidate_trace"]["summary"]
     final["llm_screening_events"] = load_llm_screening_events(outputs_dir)
+    final["llm_plan_events"] = load_llm_plan_events(outputs_dir)
     apply_llm_screening_summary(final)
     final["candidate_evidence_flow"] = build_candidate_evidence_flow(final)
     final["candidate_score_consistency"] = build_candidate_score_consistency(

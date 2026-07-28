@@ -90,6 +90,12 @@ class Issue117P0ExecutionTests(unittest.TestCase):
         self.assertEqual(result["judgment_status"], "completed_after_retry")
         self.assertEqual(result["attempt_statuses"], ["timeout_retryable", "completed_after_retry"])
         self.assertIsNone(evidence_audit.LLM_JUDGE_COUNTERS["llm_judge_live_disabled_reason"])
+        self.assertEqual(len(evidence_audit.LLM_JUDGE_PLAN_EVENTS), 1)
+        self.assertTrue(evidence_audit.LLM_JUDGE_PLAN_EVENTS[0]["planned_before_execution"])
+        self.assertTrue(all(
+            event["plan_event_id"] == evidence_audit.LLM_JUDGE_PLAN_EVENTS[0]["plan_event_id"]
+            for event in evidence_audit.LLM_JUDGE_ATTEMPT_EVENTS
+        ))
 
     def test_exhausted_timeout_never_becomes_scientific_verdict(self):
         item = {

@@ -88,6 +88,7 @@ _LLM_RUN_LIVE_CALLS = 0
 _LLM_JUDGE_RUN_ID = None
 _LLM_JUDGE_RUN_RESULTS = {}
 LLM_JUDGE_ATTEMPT_EVENTS = []
+LLM_JUDGE_PLAN_EVENTS = []
 
 
 # ============================================================
@@ -3758,7 +3759,7 @@ def configure_llm_judge_runtime_limits(
 
 def reset_llm_run_resource_state(run_id=None):
     global _LLM_RUN_LIVE_CALLS, _LLM_JUDGE_RUN_ID, _LLM_JUDGE_RUN_RESULTS
-    global LLM_JUDGE_COUNTERS, LLM_JUDGE_EVENTS, LLM_JUDGE_ATTEMPT_EVENTS
+    global LLM_JUDGE_COUNTERS, LLM_JUDGE_EVENTS, LLM_JUDGE_ATTEMPT_EVENTS, LLM_JUDGE_PLAN_EVENTS
     global _LLM_JUDGE_SEEN_KEYS, _LLM_JUDGE_READY_MODELS
     _LLM_RUN_LIVE_CALLS = 0
     _LLM_JUDGE_RUN_ID = run_id
@@ -3766,6 +3767,7 @@ def reset_llm_run_resource_state(run_id=None):
     LLM_JUDGE_COUNTERS = new_llm_judge_counters()
     LLM_JUDGE_EVENTS = []
     LLM_JUDGE_ATTEMPT_EVENTS = []
+    LLM_JUDGE_PLAN_EVENTS = []
     _LLM_JUDGE_SEEN_KEYS = set()
     _LLM_JUDGE_READY_MODELS = set()
 
@@ -4018,6 +4020,7 @@ def record_llm_judge_attempt(
         "candidate_id": sample,
         "claim_id": item.get("claim_id"),
         "claim_type": claim_type,
+        "plan_event_id": item.get("llm_plan_event_id"),
         "cache_key": cache_key,
         "model": model,
         "attempt_number": attempt + 1,
@@ -4039,6 +4042,48 @@ def record_llm_judge_attempt(
     return call_id
 
 
+def record_llm_judge_plan_event(
+    item: dict,
+    sample: str,
+    claim_type: str,
+    report_values: dict,
+    model: str,
+) -> str:
+    """Persist the selected evidence/claim operation before any live call."""
+    cache_key = llm_judge_cache_key(item, sample, claim_type, report_values, model)
+    plan_event_id = (
+        f"{_LLM_JUDGE_RUN_ID or 'run-unscoped'}:"
+        f"llm-plan-{len(LLM_JUDGE_PLAN_EVENTS) + 1:06d}"
+    )
+    evidence_text = item.get("text") or item.get("excerpt") or item.get("summary") or ""
+    evidence_id = "llm-screen-" + hashlib.sha256(json.dumps({
+        "source": item.get("source") or item.get("source_path") or item.get("citation"),
+        "chunk_id": item.get("chunk_id"),
+        "text": str(evidence_text)[:1000],
+    }, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:20]
+    LLM_JUDGE_PLAN_EVENTS.append({
+        "plan_event_id": plan_event_id,
+        "run_id": _LLM_JUDGE_RUN_ID,
+        "candidate_id": sample,
+        "claim_id": item.get("claim_id"),
+        "claim_type": claim_type,
+        "evidence_id": evidence_id,
+        "target_type": "manual_review",
+        "identity_tier": item.get("identity_scope") or item.get("evidence_quality") or "unknown",
+        "evidence_domain": item.get("required_domain") or required_evidence_domain(claim_type),
+        "claim_domain": claim_type,
+        "directness": "ambiguous_exact_candidate_screen",
+        "rejection_status": "accepted_manual_review_screen",
+        "should_judge": True,
+        "skip_reason": None,
+        "source_selection_path": "evidence_audit.optional_llm_manual_review_screen",
+        "cache_key": cache_key,
+        "model": model,
+        "planned_before_execution": True,
+    })
+    return plan_event_id
+
+
 def run_scoped_llm_json_call(
     *,
     stage: str,
@@ -4055,6 +4100,7 @@ def run_scoped_llm_json_call(
     num_predict: int = 500,
     request_key: str = None,
     cache_metadata: dict = None,
+    plan_event_id: str = None,
 ) -> dict:
     """Execute an auxiliary JSON call through the run's one LLM lifecycle."""
     request_key = request_key or hashlib.sha256(json.dumps({
@@ -4129,7 +4175,10 @@ def run_scoped_llm_json_call(
             "attempt_statuses": [],
         }
 
-    item = {"claim_id": claim_id}
+    item = {
+        "claim_id": claim_id,
+        "llm_plan_event_id": plan_event_id,
+    }
     attempt_ids = []
     attempt_statuses = []
     working_prompt = prompt
@@ -4340,6 +4389,14 @@ def run_scoped_llm_json_call(
 
 def llm_judge_paper_json_route(item: dict, sample: str, claim_type: str, report_values: dict, model: str = None) -> dict:
     model = model or LLM_JUDGE_MODEL
+    if not item.get("llm_plan_event_id"):
+        item["llm_plan_event_id"] = record_llm_judge_plan_event(
+            item,
+            sample,
+            claim_type,
+            report_values,
+            model,
+        )
     cache_key = llm_judge_cache_key(item, sample, claim_type, report_values, model)
     cache_path = llm_judge_cache_path(cache_key)
     outcome = run_scoped_llm_json_call(
@@ -4356,6 +4413,7 @@ def llm_judge_paper_json_route(item: dict, sample: str, claim_type: str, report_
         timeout_seconds=LLM_JUDGE_TIMEOUT_SECONDS,
         num_predict=700,
         request_key=cache_key,
+        plan_event_id=item.get("llm_plan_event_id"),
         cache_metadata={
             "cache_key": cache_key,
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -4660,6 +4718,7 @@ def record_llm_judge_event(item: dict, sample: str, claim_type: str) -> None:
         "candidate_id": sample,
         "claim_id": item.get("claim_id"),
         "claim_type": claim_type,
+        "plan_event_id": item.get("llm_plan_event_id"),
         "evidence_id": evidence_id,
         "evidence_source": evidence_key["source"],
         "target_type": "manual_review",
