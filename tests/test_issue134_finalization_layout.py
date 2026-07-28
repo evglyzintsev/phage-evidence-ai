@@ -18,6 +18,35 @@ import verify_audit_integrity  # noqa: E402
 
 
 class Issue134FinalizationLayoutTests(unittest.TestCase):
+    def test_reused_judgment_links_do_not_claim_current_llm_operation_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = compare_scores.build_operation_execution_ledger({
+                "outputs_dir": tmp,
+                "evidence_improvement_run_summary": {
+                    "claim_evidence_judgment_link_count": 3,
+                    "llm_judgments_total_used": 3,
+                },
+                "llm_usage": {
+                    "stages": {
+                        "final_judge": {
+                            "planned": 0,
+                            "live_calls_attempted": 0,
+                            "succeeded": 0,
+                        },
+                    },
+                },
+                "claim_execution_states": {"claims": []},
+                "query_budget_accounting": {},
+                "ranking_validation": {},
+            })
+        operation = next(
+            row for row in ledger["operations"]
+            if row["operation_id"] == "llm_finalist_judge"
+        )
+        self.assertFalse(operation["executed"])
+        self.assertFalse(operation["achieved_target"])
+        self.assertEqual(operation["actuals"]["decisions_used"], 0)
+
     def test_empty_run_scoped_llm_ledger_does_not_relabel_reused_screens_as_live(self):
         with tempfile.TemporaryDirectory() as tmp:
             outputs = Path(tmp)

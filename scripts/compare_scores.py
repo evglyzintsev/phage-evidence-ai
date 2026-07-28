@@ -13051,6 +13051,11 @@ def build_operation_execution_ledger(final):
     llm_planned = int(final_judge_stage.get("planned") or 0)
     llm_executed = int(final_judge_stage.get("live_calls_attempted") or 0)
     llm_succeeded = int(final_judge_stage.get("succeeded") or 0)
+    current_llm_decisions_used = (
+        int(summary.get("claim_evidence_judgment_link_count") or 0)
+        if llm_executed > 0 else
+        0
+    )
     triage_planned = int(triage_stage.get("planned") or 0)
     triage_executed = int(triage_stage.get("live_calls_attempted") or 0)
     triage_succeeded = int(triage_stage.get("succeeded") or 0)
@@ -13154,8 +13159,7 @@ def build_operation_execution_ledger(final):
             succeeded=llm_executed > 0 and llm_succeeded > 0,
             achieved_target=bool(
                 llm_succeeded > 0
-                and int(summary.get("llm_judgments_total_used") or 0) > 0
-                and int(summary.get("claim_evidence_judgment_link_count") or 0) > 0
+                and current_llm_decisions_used > 0
             ),
             skipped_reason=summary.get("llm_no_live_call_reason") if llm_executed == 0 else None,
             failure_reason=("all planned LLM evidence screens failed" if llm_executed > 0 and llm_succeeded == 0 else None),
@@ -13167,11 +13171,12 @@ def build_operation_execution_ledger(final):
                 "failed_calls": int(final_judge_stage.get("failed_calls") or 0),
                 "timeout_calls": int(final_judge_stage.get("timeout_calls") or 0),
                 "parse_failure_calls": int(final_judge_stage.get("parse_failure_calls") or 0),
-                "decisions_used": int(summary.get("claim_evidence_judgment_link_count") or 0),
+                "decisions_used": current_llm_decisions_used,
                 "decision_effect": (
                     "manual_review_screening_no_confidence_delta"
-                    if int(summary.get("llm_manual_review_screen_count") or 0)
-                    else "finalist_only_bounded" if int(summary.get("claim_evidence_judgment_link_count") or 0) else "none"
+                    if current_llm_decisions_used
+                    and int(summary.get("llm_manual_review_screen_count") or 0)
+                    else "finalist_only_bounded" if current_llm_decisions_used else "none"
                 ),
             },
         ),

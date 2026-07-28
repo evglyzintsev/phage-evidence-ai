@@ -2888,7 +2888,9 @@ def verify_operation_execution_ledger(ledger_artifact, report, markdown_text, er
         add_error(errors, "LLM requested state contradicts runtime summary")
     if llm.get("executed") != (int(run_summary.get("llm_live_calls_attempted") or 0) > 0):
         add_error(errors, "LLM executed state contradicts live-call count")
-    if llm.get("achieved_target") != (int(run_summary.get("claim_evidence_judgment_link_count") or 0) > 0):
+    if llm.get("achieved_target") != (
+        int((llm.get("actuals") or {}).get("decisions_used") or 0) > 0
+    ):
         add_error(errors, "LLM decision-used state contradicts judgment links")
     provenance = by_id.get("structured_provenance_audit") or {}
     attempted_provenance = sum(
