@@ -7773,6 +7773,11 @@ def apply_llm_screening_summary(final):
     cached = [event for event in attempted if event.get("cache_hit")]
     parsed = [event for event in attempted if event.get("response_parsed")]
     consumed = [event for event in parsed if event.get("verdict_consumed")]
+    reused_count = min(
+        len(consumed),
+        int(summary.get("llm_successful_judge_cache_hits") or 0),
+    )
+    created_count = max(0, len(consumed) - reused_count)
     # An explicit manual-review screen is an allowed finalist-policy target:
     # it routes ambiguous exact-phage material without granting confidence.
     # In particular, it is not developer-only non-finalist debug judging.
@@ -7785,8 +7790,8 @@ def apply_llm_screening_summary(final):
         "llm_screening_verdicts_consumed": len(consumed),
         "llm_screening_verdicts_unconsumed": max(0, len(parsed) - len(consumed)),
         "llm_manual_review_screen_count": len(consumed),
-        "llm_judgments_created": len(consumed),
-        "llm_judgments_reused": sum(1 for event in consumed if event.get("cache_hit")),
+        "llm_judgments_created": created_count,
+        "llm_judgments_reused": reused_count,
         "llm_judgments_total_used": len(consumed),
         "claim_evidence_judgment_link_count": len(consumed),
         "finalist_judgment_count": 0,

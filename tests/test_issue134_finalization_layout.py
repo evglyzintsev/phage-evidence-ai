@@ -671,6 +671,52 @@ class Issue134FinalizationLayoutTests(unittest.TestCase):
         )
         self.assertTrue(all(row["allowed_by_plan"] for row in plan["live_call_records"]))
 
+    def test_screening_summary_separates_current_creation_from_cache_reuse(self):
+        reused = {
+            "llm_screening_events": [
+                {
+                    "attempted": True,
+                    "run_reuse": True,
+                    "response_parsed": True,
+                    "verdict_consumed": True,
+                },
+                {
+                    "attempted": True,
+                    "run_reuse": True,
+                    "response_parsed": True,
+                    "verdict_consumed": True,
+                },
+            ],
+            "evidence_improvement_run_summary": {
+                "llm_successful_judge_cache_hits": 2,
+            },
+        }
+        compare_scores.apply_llm_screening_summary(reused)
+        self.assertEqual(
+            reused["evidence_improvement_run_summary"]["llm_judgments_created"],
+            0,
+        )
+        self.assertEqual(
+            reused["evidence_improvement_run_summary"]["llm_judgments_reused"],
+            2,
+        )
+
+        created = {
+            "llm_screening_events": reused["llm_screening_events"],
+            "evidence_improvement_run_summary": {
+                "llm_successful_judge_cache_hits": 0,
+            },
+        }
+        compare_scores.apply_llm_screening_summary(created)
+        self.assertEqual(
+            created["evidence_improvement_run_summary"]["llm_judgments_created"],
+            2,
+        )
+        self.assertEqual(
+            created["evidence_improvement_run_summary"]["llm_judgments_reused"],
+            0,
+        )
+
     def test_backlog_audit_runtime_counts_as_evidence_improvement_runtime(self):
         summary = compare_scores.build_evidence_improvement_run_summary(
             [],
