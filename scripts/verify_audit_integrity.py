@@ -6674,6 +6674,18 @@ def verify_finalization_artifacts(
         add_error(errors, "concise Markdown publication wording contradicts JSON")
     if concise_semantics != full_semantics:
         add_error(errors, "concise and full Markdown semantic envelopes differ")
+    transient_reference = re.compile(r"/runs/[^/\s]+/temporary/")
+    if any(
+        transient_reference.search(text)
+        for text in (
+            json.dumps(report, ensure_ascii=False),
+            json.dumps(completion, ensure_ascii=False),
+            json.dumps(sidecar, ensure_ascii=False),
+            concise_text,
+            full_text,
+        )
+    ):
+        add_error(errors, "final artifacts reference transient staging paths")
 
     actual_hashes = {
         "report_json": sha256_file(Path(report_json_path)),

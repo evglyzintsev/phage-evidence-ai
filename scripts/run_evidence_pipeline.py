@@ -7339,6 +7339,72 @@ def write_report_verification_status(outputs_dir: Path, validated: bool, errors:
     }
 
 
+def rebase_workspace_path_value(value, staging_workspace: Path, reusable_workspace: Path):
+    staging = str(Path(staging_workspace))
+    reusable = str(Path(reusable_workspace))
+    if isinstance(value, dict):
+        return {
+            key: rebase_workspace_path_value(child, staging_workspace, reusable_workspace)
+            for key, child in value.items()
+        }
+    if isinstance(value, list):
+        return [
+            rebase_workspace_path_value(child, staging_workspace, reusable_workspace)
+            for child in value
+        ]
+    if isinstance(value, str) and (value == staging or value.startswith(staging + os.sep)):
+        return reusable + value[len(staging):]
+    return value
+
+
+def rebase_workspace_artifact_paths(staging_workspace: Path, reusable_workspace: Path):
+    """Replace transient staging paths before canonical artifacts are frozen."""
+    staging_workspace = Path(staging_workspace)
+    reusable_workspace = Path(reusable_workspace)
+    if staging_workspace.resolve() == reusable_workspace.resolve():
+        return
+    staging_text = str(staging_workspace)
+    reusable_text = str(reusable_workspace)
+    for path in sorted(staging_workspace.rglob("*.json")):
+        payload = load_json_file(path)
+        if payload is None:
+            continue
+        rebased = rebase_workspace_path_value(
+            payload,
+            staging_workspace,
+            reusable_workspace,
+        )
+        if rebased != payload:
+            path.write_text(json.dumps(rebased, indent=2, ensure_ascii=False), encoding="utf-8")
+    for path in sorted(staging_workspace.rglob("*.jsonl")):
+        lines = []
+        changed = False
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                lines.append(line)
+                continue
+            try:
+                payload = json.loads(line)
+            except json.JSONDecodeError:
+                lines.append(line)
+                continue
+            rebased = rebase_workspace_path_value(
+                payload,
+                staging_workspace,
+                reusable_workspace,
+            )
+            changed = changed or rebased != payload
+            lines.append(json.dumps(rebased, ensure_ascii=False))
+        if changed:
+            path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    for pattern in ("*.md", "*.txt"):
+        for path in sorted(staging_workspace.rglob(pattern)):
+            text = path.read_text(encoding="utf-8")
+            rebased = text.replace(staging_text + os.sep, reusable_text + os.sep)
+            if rebased != text:
+                path.write_text(rebased, encoding="utf-8")
+
+
 def finalize_canonical_outputs(
     layout: OutputLayout,
     summary: dict,
@@ -7349,6 +7415,23 @@ def finalize_canonical_outputs(
 ):
     """Single owner for final report state, renderings, hashes, and projections."""
     workspace = layout.workspace
+    reusable_workspace = (
+        layout.evidence / "execution_workspace"
+        if layout.structured else workspace
+    )
+    if layout.structured:
+        rebase_workspace_artifact_paths(workspace, reusable_workspace)
+        summary = rebase_workspace_path_value(summary, workspace, reusable_workspace)
+        verification = rebase_workspace_path_value(
+            verification,
+            workspace,
+            reusable_workspace,
+        )
+        completion = rebase_workspace_path_value(
+            completion,
+            workspace,
+            reusable_workspace,
+        )
     strict_requested = bool(verification.get("strict_requested", verification.get("strict")))
     strict_executed = bool(verification.get("strict_executed", strict_requested))
     strict_passed = bool(verification.get("strict_passed", strict_requested and verification.get("passed")))
