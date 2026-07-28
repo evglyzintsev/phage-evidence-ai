@@ -6668,6 +6668,31 @@ def verify_finalization_artifacts(
         add_error(errors, "concise Markdown publication wording contradicts JSON")
     if concise_semantics != full_semantics:
         add_error(errors, "concise and full Markdown semantic envelopes differ")
+
+    actual_hashes = {
+        "report_json": sha256_file(Path(report_json_path)),
+        "concise_markdown": sha256_file(Path(concise_markdown_path)),
+        "full_markdown": sha256_file(Path(full_markdown_path)),
+    }
+    completion_hashes = completion.get("artifact_hashes") or {}
+    for field, actual in actual_hashes.items():
+        if not completion_hashes.get(field):
+            add_error(errors, f"run completion missing {field} artifact hash")
+        elif completion_hashes.get(field) != actual:
+            add_error(errors, f"run completion {field} artifact hash mismatch")
+    if completion_hashes.get("markdown") != actual_hashes["full_markdown"]:
+        add_error(errors, "run completion markdown artifact hash mismatch")
+
+    sidecar_hashes = {
+        "report_json_sha256": actual_hashes["report_json"],
+        "report_markdown_sha256": actual_hashes["concise_markdown"],
+        "report_full_markdown_sha256": actual_hashes["full_markdown"],
+    }
+    for field, actual in sidecar_hashes.items():
+        if not sidecar.get(field):
+            add_error(errors, f"verification sidecar missing {field}")
+        elif sidecar.get(field) != actual:
+            add_error(errors, f"verification sidecar {field} mismatch")
     if errors and strict:
         raise AuditIntegrityError("\n".join(errors))
     return errors

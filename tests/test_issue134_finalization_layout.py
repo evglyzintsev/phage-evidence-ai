@@ -268,6 +268,55 @@ class Issue134FinalizationLayoutTests(unittest.TestCase):
             )
         self.assertIn("completion mismatch for exit_status", errors)
 
+    def test_finalization_hash_mismatch_fails_closed(self):
+        snapshot = {
+            "run_id": "run-134",
+            "execution_complete": True,
+            "scientific_validation_complete": False,
+            "audit_complete": False,
+            "external_validation_achieved": False,
+            "client_publishable": False,
+            "target_confidence_achieved": False,
+            "strict_verification_requested": True,
+            "strict_verification_executed": True,
+            "strict_verification_passed": True,
+            "exit_status": 2,
+            "runtime_seconds": 3.0,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report = root / "report.json"
+            completion = root / "completion.json"
+            concise = root / "concise.md"
+            full = root / "full.md"
+            sidecar = root / "sidecar.json"
+            report.write_text(json.dumps(snapshot), encoding="utf-8")
+            marker = "<!-- artifact_semantics: " + json.dumps(snapshot, sort_keys=True) + " -->\n"
+            concise.write_text(marker + "concise\n", encoding="utf-8")
+            full.write_text(marker + "full\n", encoding="utf-8")
+            hashes = {
+                "report_json": run_evidence_pipeline.sha256_file(report),
+                "markdown": run_evidence_pipeline.sha256_file(full),
+                "concise_markdown": run_evidence_pipeline.sha256_file(concise),
+                "full_markdown": "stale-hash",
+            }
+            completion.write_text(
+                json.dumps({**snapshot, "artifact_hashes": hashes}),
+                encoding="utf-8",
+            )
+            sidecar.write_text(json.dumps({
+                "strict_requested": True,
+                "strict_executed": True,
+                "strict_passed": True,
+                "report_json_sha256": run_evidence_pipeline.sha256_file(report),
+                "report_markdown_sha256": run_evidence_pipeline.sha256_file(concise),
+                "report_full_markdown_sha256": run_evidence_pipeline.sha256_file(full),
+            }), encoding="utf-8")
+            errors = verify_audit_integrity.verify_finalization_artifacts(
+                report, concise, full, completion, sidecar,
+            )
+        self.assertIn("run completion full_markdown artifact hash mismatch", errors)
+
     def test_legacy_organizer_indexes_without_moving_or_publishing(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

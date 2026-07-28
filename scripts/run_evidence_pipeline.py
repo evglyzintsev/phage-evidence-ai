@@ -7421,6 +7421,17 @@ def finalize_canonical_outputs(
         final=report,
         finalized_at_utc=finalized_at_utc,
     )
+    completion = load_json_file(workspace / "run_completion.json") or completion
+    completion["artifact_hashes"] = {
+        "report_json": sha256_file(report_path),
+        "markdown": sha256_file(full),
+        "concise_markdown": sha256_file(concise),
+        "full_markdown": sha256_file(full),
+    }
+    (workspace / "run_completion.json").write_text(
+        json.dumps(completion, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
     sidecar = write_verification_sidecar(
         workspace,
         verification,
@@ -7432,6 +7443,9 @@ def finalize_canonical_outputs(
         workspace,
         finalized_at_utc=finalized_at_utc,
     )
+    completion = load_json_file(workspace / "run_completion.json") or completion
+    sidecar = load_json_file(workspace / "audit_integrity_verification.json") or sidecar
+    sidecar["path"] = str(workspace / "audit_integrity_verification.json")
     semantic_errors = verify_audit_integrity.verify_finalization_artifacts(
         workspace / "ranking_validation_report.json",
         concise,
@@ -7471,6 +7485,17 @@ def finalize_canonical_outputs(
             final=report,
             finalized_at_utc=finalized_at_utc,
         )
+        completion = load_json_file(workspace / "run_completion.json") or completion
+        completion["artifact_hashes"] = {
+            "report_json": sha256_file(report_path),
+            "markdown": sha256_file(full),
+            "concise_markdown": sha256_file(concise),
+            "full_markdown": sha256_file(full),
+        }
+        (workspace / "run_completion.json").write_text(
+            json.dumps(completion, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
         sidecar = write_verification_sidecar(
             workspace,
             {**verification, "passed": False, "strict_passed": False, "errors": semantic_errors},
@@ -7482,24 +7507,13 @@ def finalize_canonical_outputs(
             workspace,
             finalized_at_utc=finalized_at_utc,
         )
+        completion = load_json_file(workspace / "run_completion.json") or completion
+        sidecar = load_json_file(workspace / "audit_integrity_verification.json") or sidecar
+        sidecar["path"] = str(workspace / "audit_integrity_verification.json")
 
-    # Print exactly the state that is projected; canonical stamping may add
-    # metadata, but never changes these completion semantics.
+    # Print and project the exact frozen state.  No writer may mutate report
+    # artifacts or their hash-bearing sidecars after this point.
     write_run_completion(workspace, completion)
-    compare_scores.apply_canonical_run_state_metadata(
-        workspace,
-        finalized_at_utc=finalized_at_utc,
-    )
-    write_verification_sidecar(
-        workspace,
-        (
-            verification if not semantic_errors else
-            {**verification, "passed": False, "strict_passed": False, "errors": semantic_errors}
-        ),
-        report_generation_count=int(summary.get("report_generation_count") or 0),
-        verifier_count=int(summary.get("verifier_count") or 0),
-        output_paths=output_paths,
-    )
     projection = project_run_artifacts(layout, completion)
     return completion, projection, sidecar, semantic_errors
 
