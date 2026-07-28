@@ -490,6 +490,148 @@ class Issue134FinalizationLayoutTests(unittest.TestCase):
             refreshed["pending"],
         )
 
+    def test_judgment_candidate_limit_is_terminal_for_replanning_not_scientific_resolution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            outputs = Path(tmp)
+            sample = "FuturePhage"
+            metadata_dir = outputs / "metadata"
+            metadata_dir.mkdir()
+            (metadata_dir / "metadata.json").write_text(json.dumps({
+                "records": [{
+                    "title": "Unjudged exact-candidate record",
+                    "triggered_by_claim_id": f"{sample}_LIFESTYLE",
+                    "triggered_by_claim_type": "lifestyle_safety",
+                    "pre_pdf_screen": {
+                        "metadata_identity_pass": True,
+                        "directness_pass": True,
+                        "llm_judgment_candidate": True,
+                    },
+                }],
+            }), encoding="utf-8")
+            backend = {
+                "models": {
+                    "llm_judge_max_candidates_global": 1,
+                    "llm_judge_max_candidates_by_claim_type": {"safety": 1},
+                },
+                "claim_audits": [{
+                    "claim_id": f"{sample}_LIFESTYLE",
+                    "claim_type": "lifestyle_safety",
+                    "paper_evidence_used": [{
+                        "source_title": "Different judged record",
+                        "llm_judge_used": True,
+                        "paper_json_route": "does_not_address_score_claim",
+                    }],
+                }],
+            }
+            Path(run_evidence_pipeline.audit_output_paths(outputs, sample)["backend_json"]).write_text(
+                json.dumps(backend),
+                encoding="utf-8",
+            )
+            phase = {
+                "completed": [{
+                    "sample": sample,
+                    "archive_dir": str(metadata_dir),
+                }],
+            }
+            backlog = run_evidence_pipeline.evidence_processing_backlog(outputs, phase)
+            self.assertEqual(
+                backlog["pending"][0]["state"],
+                "judgment_candidate_limit_exhausted",
+            )
+            self.assertEqual(
+                backlog["pending"][0]["terminal_reason"],
+                "bounded_llm_candidates_per_claim_exhausted",
+            )
+
+            args = SimpleNamespace(
+                outputs_dir=str(outputs),
+                use_llm_judge=True,
+                use_qwen8_judge=False,
+                disable_llm_judge=False,
+                max_live_llm_calls_total=60,
+                max_llm_calls_per_claim=1,
+                max_llm_judgments_per_claim=1,
+            )
+            with mock.patch.object(
+                run_evidence_pipeline,
+                "run_audit_phase",
+                return_value={"completed": [], "failures": [], "timing": []},
+            ):
+                result = run_evidence_pipeline.process_evidence_processing_backlog(
+                    args,
+                    backlog,
+                    phase,
+                    {"future.json": Path("future.json")},
+                )
+            self.assertTrue(result["clear_for_replan"])
+            self.assertEqual(result["blocking_after"], [])
+            self.assertEqual(
+                result["deferred_non_executable_judgments"][0]["execution_state"],
+                "deferred_resource_limit",
+            )
+
+    def test_llm_plan_uses_authoritative_run_scoped_live_attempts(self):
+        screening_events = [
+            {
+                "event_id": "screen-live",
+                "candidate_id": "FuturePhage",
+                "claim_id": "FuturePhage_LIFESTYLE",
+                "claim_type": "lifestyle_safety",
+                "evidence_id": "evidence-live",
+                "attempted": True,
+                "live": True,
+                "response_parsed": True,
+            },
+            {
+                "event_id": "screen-reuse",
+                "candidate_id": "FuturePhage",
+                "claim_id": "FuturePhage_LIFESTYLE",
+                "claim_type": "lifestyle_safety",
+                "evidence_id": "evidence-reuse",
+                "attempted": True,
+                "live": False,
+                "run_reuse": True,
+                "response_parsed": True,
+            },
+        ]
+        final = {
+            "llm_screening_events": screening_events,
+            "llm_event_ledger": {
+                "events": [
+                    {
+                        "event_id": "call-1",
+                        "stage": "final_judge",
+                        "candidate_id": "FuturePhage",
+                        "target": "FuturePhage_LIFESTYLE",
+                        "attempted": True,
+                        "live": True,
+                        "status": "completed",
+                    },
+                    {
+                        "event_id": "call-2",
+                        "stage": "final_judge",
+                        "candidate_id": "FuturePhage",
+                        "target": "FuturePhage_LIFESTYLE",
+                        "attempted": True,
+                        "live": True,
+                        "status": "completed",
+                    },
+                ],
+            },
+            "evidence_improvement_run_summary": {
+                "llm_judge_enabled": True,
+                "llm_live_call_budget_total": 4,
+                "llm_live_calls_attempted": 2,
+            },
+        }
+        plan = compare_scores.build_llm_judge_plan_artifact(final)
+        self.assertEqual(len(plan["live_call_records"]), 2)
+        self.assertEqual(
+            [row["event_id"] for row in plan["live_call_records"]],
+            ["call-1", "call-2"],
+        )
+        self.assertTrue(all(row["allowed_by_plan"] for row in plan["live_call_records"]))
+
     def test_backlog_audit_runtime_counts_as_evidence_improvement_runtime(self):
         summary = compare_scores.build_evidence_improvement_run_summary(
             [],

@@ -554,9 +554,13 @@ def evidence_processing_backlog(outputs_dir: Path, targeted_fetch_phase: dict):
         metadata = load_json_file(metadata_path) or {}
         backend = load_json_file(Path(audit_output_paths(outputs_dir, sample)["backend_json"])) or {}
         judged_titles = set()
+        judged_count_by_claim = {}
+        claim_type_by_id = {}
         resolved_claim_ids = set()
         pending_claim_ids = set()
         for claim in backend.get("claim_audits") or []:
+            claim_id = str(claim.get("claim_id") or "")
+            claim_type_by_id[claim_id] = str(claim.get("claim_type") or "")
             consistency_status = str(
                 (claim.get("paper_json_consistency") or {}).get("status")
                 or claim.get("literature_consistency")
@@ -565,6 +569,8 @@ def evidence_processing_backlog(outputs_dir: Path, targeted_fetch_phase: dict):
             if consistency_status in {"supports", "weakens", "contradicts"}:
                 resolved_claim_ids.add(str(claim.get("claim_id") or ""))
             for item in (claim.get("paper_evidence_used") or []):
+                if item.get("llm_judge_used"):
+                    judged_count_by_claim[claim_id] = judged_count_by_claim.get(claim_id, 0) + 1
                 item_route = str(
                     item.get("llm_paper_json_route")
                     or item.get("deterministic_paper_json_route")
@@ -611,11 +617,38 @@ def evidence_processing_backlog(outputs_dir: Path, targeted_fetch_phase: dict):
                     "state": "fulltext_attempt_pending",
                 })
             elif screen.get("directness_pass") and title and title not in judged_titles:
+                claim_id = str(record.get("triggered_by_claim_id") or "")
+                models = backend.get("models") or {}
+                limits = models.get("llm_judge_max_candidates_by_claim_type") or {}
+                claim_bucket = evidence_audit.llm_judge_bucket_for_claim_type(
+                    claim_type_by_id.get(claim_id) or record.get("triggered_by_claim_type") or ""
+                )
+                candidate_limit = int(
+                    limits.get(
+                        claim_bucket,
+                        models.get("llm_judge_max_candidates_global", 0),
+                    )
+                    or 0
+                )
+                candidate_limit_exhausted = bool(
+                    screen.get("llm_judgment_candidate")
+                    and judged_count_by_claim.get(claim_id, 0) >= candidate_limit
+                )
                 pending.append({
                     "sample": sample,
                     "record_title": record.get("title"),
-                    "claim_id": record.get("triggered_by_claim_id"),
-                    "state": "claim_judgment_pending",
+                    "claim_id": claim_id or None,
+                    "state": (
+                        "judgment_candidate_limit_exhausted"
+                        if candidate_limit_exhausted else
+                        "claim_judgment_pending"
+                    ),
+                    "terminal_reason": (
+                        "bounded_llm_candidates_per_claim_exhausted"
+                        if candidate_limit_exhausted else None
+                    ),
+                    "llm_candidate_limit": candidate_limit,
+                    "llm_candidates_judged": judged_count_by_claim.get(claim_id, 0),
                 })
     for sample in sorted({str(item.get("sample")) for item in (targeted_fetch_phase or {}).get("completed") or [] if item.get("sample")}):
         saved_manifest = load_json_file(manifest_path_for_sample(outputs_dir, sample)) or {}
@@ -655,6 +688,7 @@ LLM_DEPENDENT_BACKLOG_STATES = {
     "unjudged_material_applicability",
     "unjudged_material_passage",
     "unresolved_manual_review",
+    "judgment_candidate_limit_exhausted",
 }
 
 
@@ -892,6 +926,19 @@ def process_evidence_processing_backlog(args, gate: dict, targeted_fetch_phase: 
         {"skipped": True, "completed": [], "failures": [], "timing": []}
     )
     refreshed = evidence_processing_backlog(Path(args.outputs_dir), targeted_fetch_phase)
+    terminal_deferred = [
+        {
+            **item,
+            "execution_state": "deferred_resource_limit",
+            "technical_blocker_reason": item.get("terminal_reason"),
+        }
+        for item in refreshed.get("pending") or []
+        if item.get("state") == "judgment_candidate_limit_exhausted"
+    ]
+    actionable_pending = [
+        item for item in refreshed.get("pending") or []
+        if item.get("state") != "judgment_candidate_limit_exhausted"
+    ]
     llm_stop_reason = evidence_audit.live_llm_budget_stop_reason()
     judgment_executable = bool(
         judgment_capacity["eligible_ambiguous_material_evidence"]
@@ -901,7 +948,7 @@ def process_evidence_processing_backlog(args, gate: dict, targeted_fetch_phase: 
     )
     if llm_stop_reason:
         blocking_pending, deferred_judgments = partition_non_executable_llm_backlog(
-            refreshed.get("pending") or [],
+            actionable_pending,
             llm_stop_reason,
         )
     elif judgment_capacity["eligible_ambiguous_material_evidence"] and not judgment_executable:
@@ -913,16 +960,17 @@ def process_evidence_processing_backlog(args, gate: dict, targeted_fetch_phase: 
             "llm_live_budget_unavailable"
         )
         deferred_judgments = [
-            item for item in refreshed.get("pending") or []
+            item for item in actionable_pending
             if item.get("state") in LLM_DEPENDENT_BACKLOG_STATES
         ]
         blocking_pending = [
-            item for item in refreshed.get("pending") or []
+            item for item in actionable_pending
             if item not in deferred_judgments
         ]
     else:
-        blocking_pending = list(refreshed.get("pending") or [])
+        blocking_pending = list(actionable_pending)
         deferred_judgments = []
+    deferred_judgments = terminal_deferred + deferred_judgments
     return {
         "priority_order": [
             "unjudged_relevant_passages", "retryable_judgment_failures", "manual_review_candidates",

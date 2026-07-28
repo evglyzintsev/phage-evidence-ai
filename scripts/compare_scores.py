@@ -7892,7 +7892,37 @@ def build_llm_judge_plan_artifact(final):
         for item in plan_items
     }
     live_call_records = []
-    if screening_events:
+    authoritative_live_events = [
+        event
+        for event in ((final.get("llm_event_ledger") or {}).get("events") or [])
+        if event.get("stage") == "final_judge"
+        and event.get("attempted")
+        and event.get("live")
+    ]
+    if authoritative_live_events:
+        available_by_claim = {}
+        for item in should_judge_items:
+            available_by_claim.setdefault(str(item.get("claim_id") or ""), []).append(item)
+        for event in authoritative_live_events:
+            claim_id = str(event.get("target") or event.get("claim_id") or "")
+            candidates = available_by_claim.get(claim_id) or []
+            item = candidates.pop(0) if candidates else None
+            live_call_records.append({
+                "plan_item_id": item.get("plan_item_id") if item else None,
+                "evidence_id": item.get("evidence_id") if item else None,
+                "claim_id": claim_id or None,
+                "candidate_id": event.get("candidate_id"),
+                "target_type": item.get("target_type") if item else "manual_review",
+                "source_selection_path": (
+                    item.get("source_selection_path")
+                    if item else "run_scoped_llm_attempt_ledger"
+                ),
+                "allowed_by_plan": bool(item),
+                "screening_only": True,
+                "event_id": event.get("event_id"),
+                "attempt_status": event.get("status"),
+            })
+    elif screening_events:
         for event, item in zip(screening_events, plan_items):
             if not event.get("live"):
                 continue
