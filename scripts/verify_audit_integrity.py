@@ -1089,6 +1089,7 @@ def reconstruct_leaf_state_for_verification(candidate, leaf_id, route, target):
     )
     pending = bool(
         outstanding
+        or route.get("pending_material_review_items")
         or route.get("leaf_audits_terminal") is not True
         or route.get("more_fetching_can_help") is True
         or terminal_state in {

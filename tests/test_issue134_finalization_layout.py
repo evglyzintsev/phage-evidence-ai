@@ -18,6 +18,24 @@ import verify_audit_integrity  # noqa: E402
 
 
 class Issue134FinalizationLayoutTests(unittest.TestCase):
+    def test_strict_leaf_reconstruction_keeps_unfinished_review_pending(self):
+        row = verify_audit_integrity.reconstruct_leaf_state_for_verification(
+            "FuturePhage",
+            "FuturePhage_LIFECYCLE_BEHAVIOUR",
+            {
+                "terminal_state": "weakened",
+                "leaf_audits_terminal": True,
+                "more_fetching_can_help": False,
+                "pending_material_review_items": [{
+                    "evidence_id": "future-evidence",
+                    "judgment_pending": True,
+                }],
+            },
+            0.9,
+        )
+        self.assertEqual(row["state"], "pending_work")
+        self.assertFalse(row["execution_terminal"])
+
     def test_strict_request_executes_verifier_in_strict_mode(self):
         args = SimpleNamespace(
             outputs_dir="/tmp/issue134",
