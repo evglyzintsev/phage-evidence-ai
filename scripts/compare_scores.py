@@ -23900,8 +23900,23 @@ def write_markdown_report(path: Path, final: dict, report_detail: str = "standar
             write_candidate_score_consistency(f, final)
             write_concise_scientific_evidence(f, final)
             write_pairwise_ranking_matrix(f, final)
-            write_ranking_relevant_evidence_summary(f, ranked)
             write_what_breaks_tie(f)
+            f.write("## Operational Unresolved-Order Groups\n\n")
+            display_groups = ranking_validation.get("operational_group_interpretation_groups", [])
+            if display_groups:
+                for group in display_groups:
+                    status = (
+                        " (soft tie; internal order display-only)"
+                        if group.get("status") == "soft_tie" else
+                        ""
+                    )
+                    f.write(
+                        f"- Group {group.get('tie_group')}: "
+                        f"{' / '.join(group.get('members', []))}{status}\n"
+                    )
+            else:
+                f.write("- No operational groups generated.\n")
+            f.write("\n")
             return
         write_manual_review_decision_trace(f, final)
         write_literature_evidence_coverage_matrix(f, final)
@@ -24256,6 +24271,7 @@ def generate_report(
     speed_profile: str = "standard",
     report_audience: str = "client",
     reports_dir: Path | None = None,
+    concise_primary: bool = False,
 ):
     report_started_at = datetime.now(timezone.utc).isoformat()
     report_detail = report_detail or "standard"
@@ -24407,7 +24423,11 @@ def generate_report(
         full_md_path = outputs_dir / "ranking_validation_report_full.md"
         with open(json_path, "w", encoding="utf-8") as f:
             json.dump(final, f, indent=2, ensure_ascii=False)
-        write_markdown_report(md_path, final, report_detail="summary")
+        write_markdown_report(
+            md_path,
+            final,
+            report_detail="summary" if concise_primary else report_detail,
+        )
         write_markdown_report(full_md_path, final, report_detail="full")
         write_audit_integrity_artifacts(
             final,
@@ -24795,7 +24815,11 @@ def generate_report(
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(final, f, indent=2, ensure_ascii=False)
 
-    write_markdown_report(md_path, final, report_detail="summary")
+    write_markdown_report(
+        md_path,
+        final,
+        report_detail="summary" if concise_primary else report_detail,
+    )
     write_markdown_report(full_md_path, final, report_detail="full")
     artifacts_dir = write_audit_integrity_artifacts(
         final,
