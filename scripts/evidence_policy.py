@@ -101,7 +101,7 @@ PIPELINE_PROVENANCE_REQUESTS = [
     "database versions",
     "search thresholds",
     "annotation tool versions",
-    "manual review of borderline or hypothetical hits",
+    "automated adjudication of borderline or hypothetical hits",
 ]
 
 HOST_EVIDENCE_REQUESTS = [

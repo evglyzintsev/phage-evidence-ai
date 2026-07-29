@@ -180,9 +180,9 @@ class Issue133ApplicabilityRuntimeTests(unittest.TestCase):
                 "literature_database_proof_rows": [],
             })
         record = trace["records"][0]
-        self.assertEqual(record["terminal_fate"], "rejected")
-        self.assertEqual(record["evidence_terminal_fate"], "tool_component_only")
-        self.assertFalse(record["manual_review_required"])
+        self.assertEqual(record["terminal_fate"], "rejected_wrong_identity")
+        self.assertEqual(record["evidence_terminal_fate"], "rejected_wrong_identity")
+        self.assertNotIn("manual_review_required", record)
         self.assertEqual(
             record["final_rejection_reason"],
             "tool_or_component_source_does_not_describe_candidate",
@@ -738,7 +738,22 @@ class Issue133ApplicabilityRuntimeTests(unittest.TestCase):
 
     def test_specialized_screen_executes_separately_while_fasta_is_reused(self):
         cache = {}
-        screen = {"amrfinder_executable": "/mock/amrfinder"}
+        screen = {
+            "capability_snapshot": {
+                "capabilities": {
+                    "amr_virulence_screen": {
+                        "available": True,
+                        "executable": "/mock/amrfinder",
+                        "tool_version": "4.2.7",
+                        "database": {
+                            "path": "/mock/database",
+                            "version": "fixture-db",
+                            "release_date": "2026-01-01",
+                        },
+                    },
+                },
+            },
+        }
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
             genome_database, "resolve_accession",
             return_value={"status": "resolved", "accession": "NC_003298.1"},
@@ -935,7 +950,7 @@ class Issue133ApplicabilityRuntimeTests(unittest.TestCase):
             "leaf_claim_id": leaf,
             "claim_type": "lifestyle_safety",
             "claim_checked": f"{candidate} has no known lysogenic cycle.",
-            "verdict": "supported",
+            "verdict": "directly_supported",
             "paper_json_route": "supports_score_claim",
             "claim_support_quality": "direct_support",
             "claim_relevance": "direct",
@@ -999,7 +1014,7 @@ class Issue133ApplicabilityRuntimeTests(unittest.TestCase):
             {"exact_phage_experimental_characterization"},
         ))
 
-    def test_consumed_exact_reference_support_owns_leaf_resolution(self):
+    def test_rejected_weak_reference_support_does_not_own_leaf_resolution(self):
         candidate = "FuturePhage"
         leaf = f"{candidate}_LIFECYCLE_BEHAVIOUR"
         proof = compare_scores.proof_row_from_evidence_item(candidate, {
@@ -1007,7 +1022,7 @@ class Issue133ApplicabilityRuntimeTests(unittest.TestCase):
             "leaf_claim_id": leaf,
             "claim_type": "lifestyle_safety",
             "claim_checked": f"{candidate} has no known lysogenic cycle.",
-            "verdict": "supported",
+            "verdict": "directly_supported",
             "paper_json_route": "supports_score_claim",
             "claim_support_quality": "direct_support",
             "claim_relevance": "direct",
@@ -1020,6 +1035,7 @@ class Issue133ApplicabilityRuntimeTests(unittest.TestCase):
             "source_title": f"{candidate} lifecycle study",
             "pmid": "99999999",
             "snippet_source_type": "abstract",
+            "confidence_in_literature_verdict": 0.95,
             "snippet": f"{candidate} is a virulent phage with no known lysogenic cycle.",
             "judgment_passage": f"{candidate} is a virulent phage with no known lysogenic cycle.",
             "strict_evidence_validated": True,
@@ -1052,9 +1068,9 @@ class Issue133ApplicabilityRuntimeTests(unittest.TestCase):
         )
         canonical = compare_scores.canonical_material_leaf_state(leaf, route, 0.9)
 
-        self.assertEqual(route["status"], "externally_supported")
-        self.assertEqual(route["terminal_state"], "target_reached")
-        self.assertEqual(canonical["state"], "resolved_support")
+        self.assertEqual(route["status"], "partially_supported")
+        self.assertEqual(route["terminal_state"], "pending_replan")
+        self.assertEqual(canonical["state"], "pending_automated_action")
 
     def test_unfinished_review_action_cannot_be_terminal_unresolved(self):
         leaf = "FuturePhage_LIFECYCLE_BEHAVIOUR"
@@ -1070,7 +1086,7 @@ class Issue133ApplicabilityRuntimeTests(unittest.TestCase):
             "evidence_claim_links": [],
         }, 0.9)
 
-        self.assertEqual(state["state"], "pending_work")
+        self.assertEqual(state["state"], "pending_automated_action")
         self.assertFalse(state["execution_terminal"])
         self.assertEqual(state["next_action"], "fulltext_retrieval")
         self.assertEqual(state["next_action_state"], "executable_next_action")
@@ -1091,7 +1107,7 @@ class Issue133ApplicabilityRuntimeTests(unittest.TestCase):
             "evidence_claim_links": [],
         }, 0.9)
 
-        self.assertEqual(state["state"], "pending_work")
+        self.assertEqual(state["state"], "pending_automated_action")
         self.assertEqual(state["next_action"], "authoritative_database_lookup")
         self.assertEqual(state["next_action_state"], "executable_next_action")
 

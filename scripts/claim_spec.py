@@ -269,6 +269,8 @@ class DelfiReportedFieldsV1Adapter:
         diagnostic_only: bool = False,
         ranking_materiality: bool = True,
         llm_judge_allowed: bool = True,
+        required_evidence_source_types: list[str] | None = None,
+        resolving_evidence_source_types: list[str] | None = None,
         extra_synonyms: list[str] | None = None,
         extra_rules: list[str] | None = None,
     ) -> ClaimSpec:
@@ -284,8 +286,16 @@ class DelfiReportedFieldsV1Adapter:
             score_materiality="material",
             reported_score_effect=score_effect,
             ranking_materiality=ranking_materiality,
-            required_evidence_source_types=list(policy["required"]),
-            resolving_evidence_source_types=list(policy["resolving"]),
+            required_evidence_source_types=list(
+                policy["required"]
+                if required_evidence_source_types is None
+                else required_evidence_source_types
+            ),
+            resolving_evidence_source_types=list(
+                policy["resolving"]
+                if resolving_evidence_source_types is None
+                else resolving_evidence_source_types
+            ),
             synonyms=list(dict.fromkeys([*policy["synonyms"], *(extra_synonyms or [])])),
             deterministic_rules=list(dict.fromkeys([*policy["rules"], *(extra_rules or [])])),
             llm_judge_allowed=llm_judge_allowed,
@@ -427,6 +437,15 @@ class DelfiReportedFieldsV1Adapter:
                 claim_scope="genomic_marker_screen",
                 identity_scope_required="canonical_reference_for_presence_exact_input_or_independent_screen_for_absence",
                 hard_safety_relevant=True,
+                required_evidence_source_types=[
+                    "authoritative_genome_annotation_database",
+                    "independent_sequence_screen",
+                ],
+                resolving_evidence_source_types=[
+                    "authoritative_genome_annotation_database",
+                    "independent_sequence_screen",
+                    "exact_phage_experimental_characterization",
+                ],
             ))
 
         marker_values = {
@@ -447,6 +466,17 @@ class DelfiReportedFieldsV1Adapter:
                 claim_scope="genomic_marker_screen",
                 identity_scope_required="canonical_reference_for_presence_exact_input_or_independent_screen_for_absence",
                 hard_safety_relevant=True,
+                required_evidence_source_types=[
+                    "authoritative_genome_annotation_database",
+                    "independent_genomic_marker_screen",
+                    "peer_reviewed_literature",
+                ],
+                resolving_evidence_source_types=[
+                    "authoritative_genome_annotation_database",
+                    "independent_genomic_marker_screen",
+                    "exact_phage_experimental_characterization",
+                    "peer_reviewed_full_text",
+                ],
             ))
 
         lifecycle_values = {
@@ -467,6 +497,11 @@ class DelfiReportedFieldsV1Adapter:
                 claim_scope="observed_lifecycle_behavior",
                 identity_scope_required="canonical_reference_entity",
                 hard_safety_relevant=True,
+                required_evidence_source_types=["peer_reviewed_literature"],
+                resolving_evidence_source_types=[
+                    "exact_phage_experimental_characterization",
+                    "peer_reviewed_full_text",
+                ],
             ))
 
         transduction_values = {
@@ -834,6 +869,20 @@ def leaf_claim_specs(payload: dict) -> list[dict]:
 
 def required_leaf_claim_ids(payload: dict) -> list[str]:
     return [spec["claim_id"] for spec in leaf_claim_specs(payload)]
+
+
+def score_parent_required_leaf_ids(payload: dict, score_family: str) -> list[str]:
+    """Return only the active schema's declared children for one score parent."""
+    normalized_family = SCORE_FAMILY_ALIASES.get(
+        str(score_family or "").strip().lower()
+    )
+    if normalized_family is None:
+        return []
+    contract = extract_material_claim_specs(payload)
+    for parent in contract.get("score_parent_claim_specs") or []:
+        if parent.get("score_family") == normalized_family:
+            return sorted(set(parent.get("required_leaf_claim_ids") or []))
+    return []
 
 
 def claim_spec_inventory(payloads: list[dict]) -> dict:

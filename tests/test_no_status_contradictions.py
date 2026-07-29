@@ -352,7 +352,7 @@ class NoStatusContradictionsTests(unittest.TestCase):
                     "llm_triage_calls_planned": 1,
                     "llm_triage_calls_attempted": 1,
                     "llm_triage_to_finalist": 0,
-                    "llm_triage_to_manual_review": 0,
+                    "llm_triage_to_automated_terminal": 0,
                     "llm_triage_to_rejected": 0,
                     "llm_triage_skip_reason": None,
                     "items": [{
@@ -363,7 +363,7 @@ class NoStatusContradictionsTests(unittest.TestCase):
                         "deterministic_prefilter_reason": "passed cheap gates",
                         "ambiguity_type": "exact_canonical_name_ambiguity",
                         "excerpt_used": "host range assay",
-                        "llm_triage_decision": "direct_candidate",
+                        "llm_triage_decision": "accepted_resolving_evidence",
                         "llm_triage_reason": "possibly direct",
                         "route_after_triage": "candidate_for_reaudit",
                         "terminal_result": None,
@@ -382,7 +382,7 @@ class NoStatusContradictionsTests(unittest.TestCase):
                     "claim_id": "T7_HOST_EVIDENCE",
                     "evidence_id": "reaudit-1",
                     "title": "T7 host range",
-                    "final_route": "finalist",
+                    "final_route": "resolving_evidence",
                     "exact_rejection_reason": None,
                     "final_rejection_reason": None,
                 }]},
@@ -391,8 +391,8 @@ class NoStatusContradictionsTests(unittest.TestCase):
 
         item = trace["items"][0]
         self.assertEqual(item["route_after_triage"], "candidate_for_reaudit")
-        self.assertEqual(item["terminal_result"], "finalist")
-        self.assertEqual(item["final_route"], "finalist")
+        self.assertEqual(item["terminal_result"], "accepted_resolving_evidence")
+        self.assertEqual(item["final_route"], "accepted_resolving_evidence")
         self.assertEqual(trace["summary"]["llm_triage_to_finalist"], 1)
         self.assertEqual(trace["summary"]["llm_total_live_calls_attempted"], 1)
 
@@ -1412,12 +1412,12 @@ class NoStatusContradictionsTests(unittest.TestCase):
         self.assertEqual(trace["summary"]["finalist_records"], 0)
         row = trace["records"][0]
         self.assertTrue(row["pdf_or_fulltext_checked"])
-        self.assertEqual(row["final_status"], "rejected_after_fulltext")
+        self.assertEqual(row["final_status"], "rejected_insufficient_claim_relevance")
         self.assertTrue(row["failed_proof_strength"])
         self.assertEqual(row["final_rejection_reason"], "insufficient_proof_strength_after_fulltext")
         self.assertEqual(row["identity_result"], "prefilter_identity_passed_no_final_claim_link")
         self.assertEqual(row["domain_result"], "passed")
-        self.assertEqual(row["final_route"], "reject")
+        self.assertEqual(row["final_route"], "rejected")
         self.assertEqual(row["exact_rejection_reason"], row["final_rejection_reason"])
 
     def test_pairwise_search_attempt_requires_query_trace_ids(self):

@@ -1,0 +1,3 @@
+##gff-version 3
+NC_FIXTURE.1	Pharokka	CDS	100	900	.	+	0	ID=cds1;product=site-specific integrase;phrog=PHROG_123;top_hit=temperate phage integrase
+NC_FIXTURE.1	Pharokka	CDS	1100	1450	.	-	0	ID=cds2;product=transposase;phrog=PHROG_456

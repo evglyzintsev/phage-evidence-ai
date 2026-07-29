@@ -219,6 +219,50 @@ class FetchPapersGatingTests(unittest.TestCase):
         self.assertTrue(all(row["metadata_manual_review"] for row in rejected))
         self.assertEqual(counters["fresh_records_metadata_conflict"], 1)
 
+    def test_identical_cross_query_duplicate_is_not_metadata_conflict(self):
+        first = record(
+            "High murine blood persistence of phage T3",
+            "The infectivity of lytic podophage T3 was measured.",
+            doi="10.1234/t3-duplicate",
+            pmid="31488211",
+            pmcid="PMC6729040",
+            year="2019",
+            triggered_by_claim_type="temperate_lifestyle_risk",
+            expected_confidence_gain=0.05,
+        )
+        second = dict(first)
+        second["database"] = "PubMed"
+        counters = fetch_papers.new_pre_pdf_counters()
+        accepted, rejected, missing, seen = [], [], [], set()
+        metadata_registry = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                patch.object(fetch_papers, "AUTO_DIR", Path(tmp) / "auto"),
+                patch.object(fetch_papers, "PAPERS_CACHE_DIR", Path(tmp) / "cache"),
+                patch.object(fetch_papers.evidence_registry, "load_record", return_value=None),
+                patch.object(fetch_papers.evidence_registry, "store_record", return_value={"paper_id": "test"}),
+                patch.object(fetch_papers, "try_download_for_record", side_effect=lambda record, raw_europe_pmc_record, record_index: record),
+            ):
+                fetch_papers.ensure_dirs(Path(tmp) / "auto")
+                index = fetch_papers.process_record(
+                    first, None, "T3", {"sample": "T3", "raw_fields": {}}, 1,
+                    seen, accepted, rejected, missing, counters, metadata_registry,
+                )
+                fetch_papers.process_record(
+                    second, None, "T3", {"sample": "T3", "raw_fields": {}}, index,
+                    seen, accepted, rejected, missing, counters, metadata_registry,
+                )
+
+        self.assertFalse(first["metadata_conflict"])
+        self.assertFalse(second["metadata_conflict"])
+        self.assertFalse(first["metadata_blocked"])
+        self.assertNotEqual(
+            (first.get("pre_pdf_screen") or {}).get("skip_reason"),
+            "metadata_conflict",
+        )
+        self.assertEqual(counters["fresh_records_metadata_conflict"], 0)
+        self.assertEqual(counters["fresh_records_duplicate"], 1)
+
     def test_wrong_domain_record_does_not_trigger_pdf_download(self):
         rec = record(
             "Bacteriophage T7 production purity and endotoxin control",

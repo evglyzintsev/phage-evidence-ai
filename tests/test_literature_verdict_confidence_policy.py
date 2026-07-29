@@ -194,10 +194,11 @@ class LiteratureVerdictConfidencePolicyTests(unittest.TestCase):
         self.assertEqual(proof["verdict"], "weakened")
         self.assertEqual(proof["confidence_delta"], 0.0)
         self.assertEqual(proof["effect_direction"], "weakens")
-        self.assertEqual(proof["status_effect"], "manual_review_required")
-        self.assertTrue(proof["manual_review_triggered"])
+        self.assertEqual(proof["status_effect"], "none")
+        self.assertFalse(proof["manual_review_triggered"])
+        self.assertTrue(proof["automated_adjudication_required"])
 
-    def test_t3_style_manual_review_source_is_not_positive_support_count(self):
+    def test_t3_style_unconsumed_manual_review_source_is_not_counted(self):
         item = compare_scores.build_literature_evidence_item({
             "claim_id": "T3_AMR_VIRULENCE_ABSENCE",
             "claim": "T3 lacks AMR or virulence markers.",
@@ -218,9 +219,10 @@ class LiteratureVerdictConfidencePolicyTests(unittest.TestCase):
         summary = compare_scores.candidate_literature_summary([{"phage_id": "T3"}], [proof])[0]
 
         self.assertEqual(summary["direct_exact_candidate_supporting_sources"], 0)
-        self.assertEqual(summary["direct_exact_candidate_weakening_sources"], 1)
-        self.assertEqual(summary["direct_exact_candidate_manual_review_sources"], 1)
-        self.assertEqual(summary["literature_proof_quality"], "manual_review_triggered")
+        self.assertEqual(summary["direct_exact_candidate_weakening_sources"], 0)
+        self.assertEqual(summary["direct_exact_candidate_manual_review_sources"], 0)
+        self.assertEqual(summary["literature_proof_quality"], "insufficient")
+        self.assertEqual(summary["source_of_truth"], "canonical_EvidenceClaimLinks")
 
     def test_unresolved_name_only_candidate_is_demoted_to_manual_review(self):
         item = compare_scores.build_literature_evidence_item({
@@ -239,8 +241,10 @@ class LiteratureVerdictConfidencePolicyTests(unittest.TestCase):
 
         self.assertEqual(proof["identity_basis"], "exact_candidate_name_only")
         self.assertNotEqual(proof["verdict"], "supported")
-        self.assertTrue(proof["manual_review_triggered"])
-        self.assertEqual(proof["proof_strength"], "manual_review_only")
+        self.assertFalse(proof["manual_review_triggered"])
+        self.assertTrue(proof["automated_adjudication_required"])
+        self.assertEqual(proof["proof_strength"], "moderate")
+        self.assertEqual(proof["final_route"], "reject")
 
     def test_strict_verifier_rejects_title_metadata_only_strong_proof(self):
         def mutate_report(report):
@@ -256,7 +260,7 @@ class LiteratureVerdictConfidencePolicyTests(unittest.TestCase):
 
     def test_strict_verifier_catches_coverage_matrix_count_mismatch(self):
         def mutate_report(report):
-            report["literature_evidence_coverage_matrix"][0]["direct_exact_candidate_supporting_sources"] = 0
+            report["literature_evidence_coverage_matrix"][0]["direct_exact_candidate_supporting_sources"] = 99
 
         with tempfile.TemporaryDirectory() as tmp:
             report_json, markdown, artifacts = write_case(Path(tmp), report_mutator=mutate_report)

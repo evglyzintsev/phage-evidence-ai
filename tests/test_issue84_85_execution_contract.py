@@ -424,8 +424,10 @@ class Issue85RequiredLeafTests(unittest.TestCase):
         })
         for leaf in by_leaf.values():
             self.assertEqual(leaf["request_type"], "fetchable_literature_gap")
-            self.assertTrue(leaf["database_evidence_required"])
             self.assertEqual(len(leaf["suggested_queries"]), 2)
+        self.assertTrue(by_leaf["T7_AMR_VIRULENCE"]["database_evidence_required"])
+        self.assertTrue(by_leaf["T7_GENOMIC_LYSOGENY_MARKERS"]["database_evidence_required"])
+        self.assertFalse(by_leaf["T7_LIFECYCLE_BEHAVIOUR"]["database_evidence_required"])
 
     def test_unplanned_leaf_remains_a_scheduler_obligation(self):
         route = compare_scores.score_leaf_route(

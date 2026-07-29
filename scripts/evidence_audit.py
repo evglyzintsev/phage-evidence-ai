@@ -444,7 +444,10 @@ def sha256_file(path: Path):
 
 
 def write_chunk_manifest(evidence_files, chunks):
-    manifest_dir = BASE_DIR / ".cache" / "evidence_chunks"
+    # CACHE_DIR is rebound by the pipeline to the run's explicit cache root.
+    # Keeping the manifest beneath it prevents an otherwise-contained run
+    # from writing a hidden cache into the repository root.
+    manifest_dir = CACHE_DIR / "evidence_chunks"
     manifest_dir.mkdir(parents=True, exist_ok=True)
     chunks_by_path = {}
     for chunk in chunks:
@@ -1248,7 +1251,11 @@ def evidence_status_from_chunks(chunks):
 # ============================================================
 
 def normalize_for_search(text: str) -> str:
-    return re.sub(r"\s+", " ", str(text or "").lower()).strip()
+    return re.sub(
+        r"\s+",
+        " ",
+        str(text or "").lower().replace("φ", "phi"),
+    ).strip()
 
 
 def phrase_in_text(phrase: str, text: str) -> bool:
@@ -1316,6 +1323,11 @@ def parse_evidence_header(text: str) -> dict:
             start = match.end()
             end = matches[idx + 1].start() if idx + 1 < len(matches) else len(collapsed)
             value = collapsed[start:end].strip()
+            # Chunk normalization may collapse the blank line separating a
+            # metadata header from full text.  Identifier fields are scalar;
+            # never let the following article body become part of an ID.
+            if key in {"year", "doi", "pmid", "pmcid"}:
+                value = value.split()[0] if value else value
             if key and value:
                 parsed[key] = value
 
@@ -1360,9 +1372,31 @@ def evidence_body_text(text: str) -> str:
     starts = [idx for idx in starts if idx >= 0]
 
     if not starts:
-        flattened_marker = re.search(r"\b(Abstract|Full text|Body|Text):\s*", raw_text, flags=re.IGNORECASE)
+        flattened_marker = re.search(
+            r"\bAbstract(?!\s+sufficiency)\s*:?\s+",
+            raw_text,
+            flags=re.IGNORECASE,
+        )
+        if not flattened_marker:
+            flattened_marker = re.search(
+                r"\b(Full text|Body|Text):\s*",
+                raw_text,
+                flags=re.IGNORECASE,
+            )
         if flattened_marker:
             return raw_text[flattened_marker.end():].strip()
+        if "full text source:" in raw_text.lower():
+            # Retrieved full-text chunks can be flattened and may not retain
+            # an ABSTRACT label.  The fetcher header ends at its last scalar
+            # article identifier; start scientific text immediately after it.
+            header_prefix = raw_text[:1000]
+            identifier_matches = list(re.finditer(
+                r"\b(?:PMCID|PMID|DOI):\s*\S+",
+                header_prefix,
+                flags=re.IGNORECASE,
+            ))
+            if identifier_matches:
+                return raw_text[identifier_matches[-1].end():].strip()
         return raw_text
 
     start = min(starts)
@@ -1606,10 +1640,23 @@ def assess_evidence_quality(chunk: dict, sample: str, claim_type: str = None) ->
     related_hit = any(phrase_in_text(term, normalized) for term in profile["related_terms"])
     source_alias_hit = any(phrase_in_text(alias, source) for alias in profile["aliases"])
     query_or_header_alias_hit = any(phrase_in_text(alias, full_normalized) for alias in profile["aliases"])
-    related_language_hit = any(phrase_in_text(term, normalized) for term in [
-        "similarity to", "similar to", "related to", "relative of", "derived from",
-        "p22-like", "t3-like", "t7-like", "lambda-like",
-    ])
+    normalized_sentences = re.split(r"(?<=[.!?])\s+", normalized)
+    related_language_hit = any(
+        any(phrase_in_text(alias, sentence) for alias in profile["aliases"])
+        and any(phrase_in_text(term, sentence) for term in [
+            "similarity to", "similar to", "related to", "relative of",
+            "derived from", "p22-like", "t3-like", "t7-like", "lambda-like",
+        ])
+        for sentence in normalized_sentences
+    )
+    sample_phage_subject_hit = any(
+        any(phrase_in_text(alias, sentence) for alias in profile["aliases"])
+        and any(
+            phrase_in_text(term, sentence)
+            for term in profile["phage_context_terms"]
+        )
+        for sentence in normalized_sentences
+    )
     general_hit = any(phrase_in_text(term, normalized) for term in [
         "phage therapy", "bacteriophage therapy", "quality and safety",
         "safety requirements", "therapeutic bacteriophage",
@@ -1639,7 +1686,11 @@ def assess_evidence_quality(chunk: dict, sample: str, claim_type: str = None) ->
     elif related_language_hit and alias_hit:
         tier = "related_context"
         downgrade_reasons.append("paper discusses similarity/relationship to the target phage")
-    elif (title_alias_hit and title_context_hit) or (source_alias_hit and alias_hit and context_hit):
+    elif (
+        (title_alias_hit and title_context_hit)
+        or (source_alias_hit and alias_hit and context_hit)
+        or (alias_hit and context_hit and sample_phage_subject_hit)
+    ):
         tier = "direct_sample"
     elif related_hit and context_hit:
         tier = "related_context"
@@ -2237,6 +2288,7 @@ def audit_score_reliability(score_json: dict, chunks, claim_results, llm_counter
 def extract_claims_from_score(score_json: dict):
     contract = claim_spec.extract_material_claim_specs(score_json)
     sample = contract["candidate_id"]
+    candidate_identity = dict(score_json.get("_scientific_candidate_identity") or {})
     claims = []
     type_by_domain = {
         "amr_virulence": "amr_virulence",
@@ -2255,6 +2307,8 @@ def extract_claims_from_score(score_json: dict):
             report_values = dict(reported)
         else:
             report_values = {"reported_value": reported}
+        if candidate_identity:
+            report_values["_scientific_candidate_identity"] = candidate_identity
         claims.append({
             **spec,
             "leaf_claim_id": spec["claim_id"],
@@ -2333,7 +2387,7 @@ def internal_consistency_checks(score_json: dict):
             "scope": "annotation_quality",
             "message": (
                 "Portal/connector protein was not detected. This may be an annotation issue "
-                "and should trigger manual review."
+                "and should trigger automated adjudication."
             )
         })
 
@@ -2857,7 +2911,7 @@ def missing_evidence_request_type(claim_result: dict, queries=None):
     return "non_fetchable_metadata_gap"
 
 
-def schema_claim_queries(sample: str, claim: dict) -> list[str]:
+def schema_claim_queries(sample: str, claim: dict) -> list:
     """Generate candidate-agnostic queries from CandidateIdentity + ClaimSpec.
 
     Absence claims deliberately search for the positive hazard as a
@@ -2872,12 +2926,74 @@ def schema_claim_queries(sample: str, claim: dict) -> list[str]:
         synonyms = [domain.replace("_", " ")]
     identity = f'"bacteriophage {sample}"'
     queries = []
+    claim_scope = str(claim.get("claim_scope") or "")
+    if claim_scope == "genomic_marker_screen":
+        # Stage marker retrieval: first retrieve the exact genome analysis,
+        # then search explicit hazard-marker terminology. Do not overload the
+        # marker claim with an observed-lifecycle-only query.
+        queries.append(
+            f'{identity} ("complete genome" OR "genome sequence" OR "genome annotation")'
+        )
+        if domain == "amr_virulence":
+            queries.append(
+                f"{identity} "
+                "(antibiotic resistance OR virulence OR toxin) detected present risk"
+            )
+        else:
+            queries.append(
+                f'{identity} (integrase OR repressor OR lysogeny OR prophage)'
+            )
+        return list(dict.fromkeys(queries))
+    if domain == "lysogeny_lifestyle":
+        # Stage observed-lifecycle retrieval separately from genomic-marker
+        # retrieval.  The first query intentionally matches ordinary wording
+        # such as "the lytic cycle of phi29" instead of requiring the paper to
+        # use a narrow phrase such as "obligately lytic".  Backend field
+        # syntax is explicit so PubMed and Europe PMC do not have to interpret
+        # one overconstrained cross-backend query.
+        phage_alias = f"phage {sample}"
+        bacteriophage_alias = f"bacteriophage {sample}"
+        return [
+            {
+                "label": "exact-candidate-lifecycle-terminology",
+                "europe_pmc_query": (
+                    f'(TITLE:"{phage_alias}" OR ABSTRACT:"{phage_alias}") AND '
+                    '(TITLE:"lytic cycle" OR ABSTRACT:"lytic cycle" OR '
+                    'TITLE:lysogeny OR ABSTRACT:lysogeny OR '
+                    'TITLE:lysogenic OR ABSTRACT:lysogenic)'
+                ),
+                "pubmed_query": (
+                    f'("{phage_alias}"[Title/Abstract]) AND '
+                    '("lytic cycle"[Title/Abstract] OR '
+                    'lysogeny[Title/Abstract] OR lysogenic[Title/Abstract])'
+                ),
+                "identity_filter_mode": "already_scoped",
+                "strategy_class": "exact_candidate_lifecycle_terminology",
+            },
+            {
+                "label": "exact-candidate-lifecycle-direction",
+                "europe_pmc_query": (
+                    f'(TITLE:"{bacteriophage_alias}" OR '
+                    f'ABSTRACT:"{bacteriophage_alias}" OR '
+                    f'TITLE:"{sample}" OR ABSTRACT:"{sample}") AND '
+                    '(TITLE:virulent OR ABSTRACT:virulent OR '
+                    'TITLE:"lytic phage" OR ABSTRACT:"lytic phage" OR '
+                    'TITLE:temperate OR ABSTRACT:temperate)'
+                ),
+                "pubmed_query": (
+                    f'("{bacteriophage_alias}"[Title/Abstract] OR '
+                    f'"{sample}"[Title/Abstract]) AND '
+                    '(virulent[Title/Abstract] OR '
+                    '"lytic phage"[Title/Abstract] OR '
+                    'temperate[Title/Abstract])'
+                ),
+                "identity_filter_mode": "already_scoped",
+                "strategy_class": "exact_candidate_lifecycle_direction",
+            },
+        ]
+
     domain_terms = {
         "amr_virulence": "genome antibiotic resistance virulence toxin",
-        # Search both directions. An absence claim needs contradiction
-        # retrieval, but an exact paper explicitly calling the phage
-        # obligately lytic/virulent is also direct consistency evidence.
-        "lysogeny_lifestyle": '("obligately lytic" OR "obligatory lytic" OR "strictly lytic" OR "virulent phage")',
         "transduction_safety": "generalized transduction horizontal gene transfer packaging",
         "genome_quality": "complete genome assembly annotation",
         "annotation": "published genome annotation coding sequences",
@@ -2999,6 +3115,19 @@ def matches_to_paper_evidence(matches):
             "pmcid": metadata.get("pmcid"),
             "year": metadata.get("year"),
             "evidence_scope": match.get("evidence_scope", "unknown"),
+            "canonical_reference_accession": match.get(
+                "canonical_reference_accession"
+            ),
+            "candidate_accession": match.get("candidate_accession"),
+            "exact_delfi_input_identity_proven": bool(
+                match.get("exact_delfi_input_identity_proven")
+            ),
+            "exact_delfi_input_hash": match.get("exact_delfi_input_hash"),
+            "identity_precision": match.get("identity_precision"),
+            "claim_relevance": match.get("claim_relevance"),
+            "manual_review_required": bool(
+                match.get("manual_review_required")
+            ),
             "summary": snippet,
             "snippet": snippet,
             "snippet_or_finding": snippet,
@@ -3088,6 +3217,7 @@ def claim_addressing_passage(text: str, claim_type: str | None, sample: str | No
     ]
     lifestyle_terms = [
             "strictly lytic", "obligately lytic", "virulent phage",
+            "lytic cycle", "lytic-cycle", "lytic lifecycle", "lytic life cycle",
             "no known lysogenic cycle", "no lysogeny", "does not form lysogens",
             # A reported ability to enter a lysogenic state directly weakens
             # a DELFI no-temperate-risk claim, even when the paper does not
@@ -3131,6 +3261,28 @@ def claim_addressing_passage(text: str, claim_type: str | None, sample: str | No
         if sample_terms and not any(term in normalized for term in sample_terms):
             continue
         return sentence
+    if str(claim_type or "") in {
+        "lifestyle_safety",
+        "temperate_lifestyle_risk",
+        "temperate_lifestyle_risk_absence",
+    }:
+        # Some papers declare the virulent class in one sentence and name the
+        # natural wild-type candidate in the immediately following sentence.
+        # Preserve both sentences as one evidence passage rather than
+        # inferring direction from a retrieval header.
+        for index, sentence in enumerate(sentences):
+            normalized = normalize_for_search(sentence)
+            if not (
+                "wild-type" in normalized
+                and "phage" in normalized
+                and any(term in normalized for term in sample_terms)
+            ):
+                continue
+            if index == 0:
+                continue
+            prior = normalize_for_search(sentences[index - 1])
+            if any(normalize_for_search(term) in prior for term in lifestyle_terms):
+                return f"{sentences[index - 1]} {sentence}"
     return None
 
 
@@ -3636,7 +3788,7 @@ def build_llm_judge_prompt(item: dict, sample: str, claim_type: str, report_valu
         "\"paper_fact_used\":\"The cited passage names the candidate.\","
         f"\"score_json_fact_used\":{json.dumps(exact_claim)},"
         "\"quoted_trigger\":\"candidate name\","
-        "\"exact_evidence_spans\":[\"verbatim passage from PAPER_EVIDENCE\"],"
+        "\"exact_evidence_spans\":[],"
         "\"more_fetching_needed\":true,"
         "\"suggested_next_query\":\"exact candidate host range study\""
         "}\n\n"
@@ -4035,7 +4187,14 @@ def record_llm_judge_attempt(
             "parse_error_exhausted",
             "request_error",
         },
+        "transport_succeeded": status in {"completed", "completed_after_retry"},
+        "structured_output_parsed": status in {"completed", "completed_after_retry"},
         "response_parsed": status in {"completed", "completed_after_retry"},
+        # Terminalized by ``record_llm_judge_event`` only after applicability,
+        # direction, merge-policy, and durable-consumer checks.
+        "scientific_judgment_accepted": False,
+        "scientific_work_completed": False,
+        "durable_consumer": None,
         "elapsed_seconds": round(float(elapsed_seconds or 0.0), 3),
         "error": str(error or "")[:600] or None,
     })
@@ -4553,10 +4712,37 @@ def merge_llm_judge_result(item: dict, llm_result: dict, model: str) -> dict:
         })
         warnings.append("llm_support_wrong_required_domain")
     evidence_spans = list(llm_result.get("evidence_spans") or [])
-    verdict_consumed = bool(
+    normalized_evidence_text = normalize_for_search(evidence_text)
+    invalid_span_markers = {
+        "verbatim passage from paper evidence",
+        "exact passage from paper evidence",
+        "candidate name",
+        "quoted trigger",
+    }
+    valid_evidence_spans = []
+    invalid_evidence_spans = []
+    for span in evidence_spans:
+        span_text = str(
+            span.get("text") if isinstance(span, dict) else span
+        ).strip()
+        normalized_span = normalize_for_search(span_text)
+        if (
+            len(normalized_span) >= 8
+            and normalized_span not in invalid_span_markers
+            and normalized_span in normalized_evidence_text
+        ):
+            valid_evidence_spans.append(span)
+        else:
+            invalid_evidence_spans.append(span)
+    verdict_has_scientific_direction = evidence_verdict in {
+        "supports_reported_claim",
+        "weakens_reported_claim",
+        "contradicts_reported_claim",
+    }
+    verdict_consumable = bool(
         item.get("claim_id")
-        and evidence_verdict in LLM_EVIDENCE_VERDICTS
-        and evidence_spans
+        and verdict_has_scientific_direction
+        and valid_evidence_spans
     )
     default_effects = LLM_EVIDENCE_EFFECTS.get(evidence_verdict, ("unchanged", "unresolved_manual_review"))
     pipeline_fact_warnings = pipeline_fact_terms_absent_from_paper(llm_result, evidence_text)
@@ -4591,8 +4777,14 @@ def merge_llm_judge_result(item: dict, llm_result: dict, model: str) -> dict:
         ),
         "llm_cache_hit": bool(llm_result.get("llm_cache_hit")),
         "llm_run_reuse": bool(llm_result.get("llm_run_reuse")),
-        "llm_attempt_ids": list(llm_result.get("attempt_ids") or []),
-        "llm_attempt_statuses": list(llm_result.get("attempt_statuses") or []),
+        "llm_attempt_ids": list(
+            llm_result.get("attempt_ids") or item.get("llm_attempt_ids") or []
+        ),
+        "llm_attempt_statuses": list(
+            llm_result.get("attempt_statuses")
+            or item.get("llm_attempt_statuses")
+            or []
+        ),
         "llm_claim_support_quality": llm_result["claim_support_quality"],
         "llm_paper_json_route": llm_result["paper_json_route"],
         "llm_manual_review_required": llm_result["manual_review_required"],
@@ -4606,11 +4798,10 @@ def merge_llm_judge_result(item: dict, llm_result: dict, model: str) -> dict:
         "llm_evidence_verdict": evidence_verdict,
         "llm_identity_scope": identity_scope,
         "llm_required_domain": reported_domain,
-        "llm_evidence_spans": evidence_spans,
-        "llm_verdict_consumed": verdict_consumed,
-        "llm_consumption_status": (
-            "consumed" if verdict_consumed else "unconsumed_missing_claim_link_or_evidence_span"
-        ),
+        "llm_evidence_spans": valid_evidence_spans,
+        "llm_invalid_evidence_spans": invalid_evidence_spans,
+        "llm_verdict_consumed": False,
+        "llm_consumption_status": "pending_conservative_merge",
         "llm_expected_effect": {
             "score_reliability": default_effects[0],
             "ranking_reliability": default_effects[1],
@@ -4620,22 +4811,6 @@ def merge_llm_judge_result(item: dict, llm_result: dict, model: str) -> dict:
         "deterministic_material_conflict_guard_triggered": bool(deterministic_override),
         "deterministic_material_conflict_verdict": deterministic_override,
     })
-
-    LLM_JUDGE_COUNTERS["llm_judge_responses_parsed"] += 1
-    if verdict_consumed:
-        LLM_JUDGE_COUNTERS["llm_judge_verdicts_consumed"] += 1
-        if evidence_verdict == "supports_reported_claim":
-            LLM_JUDGE_COUNTERS["llm_judge_claims_supported"] += 1
-        elif evidence_verdict == "weakens_reported_claim":
-            LLM_JUDGE_COUNTERS["llm_judge_claims_weakened"] += 1
-        elif evidence_verdict == "contradicts_reported_claim":
-            LLM_JUDGE_COUNTERS["llm_judge_claims_contradicted"] += 1
-        else:
-            LLM_JUDGE_COUNTERS["llm_judge_claims_unresolved"] += 1
-        if merged["llm_more_fetching_needed"]:
-            LLM_JUDGE_COUNTERS["llm_judge_follow_up_fetches_triggered"] += 1
-    else:
-        LLM_JUDGE_COUNTERS["llm_judge_verdicts_unconsumed"] += 1
 
     det_strength = CLAIM_SUPPORT_STRENGTH.get(deterministic_quality, 0)
     llm_strength = CLAIM_SUPPORT_STRENGTH.get(llm_result["claim_support_quality"], 0)
@@ -4671,7 +4846,8 @@ def merge_llm_judge_result(item: dict, llm_result: dict, model: str) -> dict:
     }:
         accept_llm = True
 
-    if accept_llm and verdict_consumed:
+    scientific_acceptance = bool(accept_llm and verdict_consumable)
+    if scientific_acceptance:
         merged["claim_support_quality"] = llm_result["claim_support_quality"]
         merged["paper_json_route"] = llm_result["paper_json_route"]
         merged["route_reason"] = llm_result["route_reason"] or deterministic_reason
@@ -4681,12 +4857,47 @@ def merge_llm_judge_result(item: dict, llm_result: dict, model: str) -> dict:
         merged["llm_merge_rejected"] = True
         merged.setdefault(
             "llm_merge_rejection_reason",
-            "LLM verdict was not consumed because it lacked a claim link or exact evidence span."
-            if not verdict_consumed
+            "LLM verdict was not consumed because it lacked a material direction, claim link, or verbatim evidence span."
+            if not verdict_consumable
             else "LLM upgrade was not accepted by conservative merge policy.",
         )
-        if not verdict_consumed:
+        if not verdict_consumable:
             merged["llm_requested_manual_review"] = True
+
+    merged["llm_verdict_consumed"] = scientific_acceptance
+    merged["llm_consumption_status"] = (
+        "consumed_by_material_claim"
+        if scientific_acceptance else
+        "unconsumed_non_material_verdict"
+        if not verdict_has_scientific_direction else
+        "unconsumed_invalid_or_missing_evidence_span"
+        if not valid_evidence_spans else
+        "unconsumed_conservative_merge_rejected"
+    )
+    merged["llm_scientific_judgment_accepted"] = scientific_acceptance
+    merged["llm_durable_consumer"] = (
+        {
+            "consumer_type": "material_leaf",
+            "consumer_id": item.get("claim_id"),
+        }
+        if scientific_acceptance else None
+    )
+
+    LLM_JUDGE_COUNTERS["llm_judge_responses_parsed"] += 1
+    if scientific_acceptance:
+        LLM_JUDGE_COUNTERS["llm_judge_verdicts_consumed"] += 1
+        if evidence_verdict == "supports_reported_claim":
+            LLM_JUDGE_COUNTERS["llm_judge_claims_supported"] += 1
+        elif evidence_verdict == "weakens_reported_claim":
+            LLM_JUDGE_COUNTERS["llm_judge_claims_weakened"] += 1
+        elif evidence_verdict == "contradicts_reported_claim":
+            LLM_JUDGE_COUNTERS["llm_judge_claims_contradicted"] += 1
+    else:
+        LLM_JUDGE_COUNTERS["llm_judge_verdicts_unconsumed"] += 1
+    if merged["llm_more_fetching_needed"]:
+        # A non-directional verdict can legitimately request more evidence.
+        # That operational follow-up is not scientific consumption.
+        LLM_JUDGE_COUNTERS["llm_judge_follow_up_fetches_triggered"] += 1
 
     return merged
 
@@ -4712,6 +4923,29 @@ def record_llm_judge_event(item: dict, sample: str, claim_type: str) -> None:
     evidence_id = "llm-screen-" + hashlib.sha256(
         json.dumps(evidence_key, sort_keys=True, ensure_ascii=False).encode("utf-8")
     ).hexdigest()[:20]
+    scientific_judgment_accepted = bool(item.get("llm_scientific_judgment_accepted"))
+    durable_consumer = item.get("llm_durable_consumer") if scientific_judgment_accepted else None
+    for attempt_id in item.get("llm_attempt_ids") or []:
+        attempt = next(
+            (
+                row for row in LLM_JUDGE_ATTEMPT_EVENTS
+                if row.get("call_id") == attempt_id
+            ),
+            None,
+        )
+        if attempt is None:
+            continue
+        attempt.update({
+            "evidence_id": evidence_id,
+            "scientific_judgment_accepted": scientific_judgment_accepted,
+            "scientific_work_completed": bool(
+                scientific_judgment_accepted and durable_consumer
+            ),
+            "durable_consumer": durable_consumer,
+            "scientific_verdict": item.get("llm_evidence_verdict"),
+            "consumption_status": item.get("llm_consumption_status"),
+            "evidence_spans": list(item.get("llm_evidence_spans") or []),
+        })
     index = len(LLM_JUDGE_EVENTS) + 1
     LLM_JUDGE_EVENTS.append({
         "event_id": f"llm-screen-{index:04d}",
@@ -4739,7 +4973,14 @@ def record_llm_judge_event(item: dict, sample: str, claim_type: str) -> None:
             "error",
         },
         "response_parsed": bool(item.get("llm_response_parsed")),
-        "verdict_consumed": bool(item.get("llm_verdict_consumed")),
+        "transport_succeeded": attempted and not bool(item.get("llm_judge_error")),
+        "structured_output_parsed": bool(item.get("llm_response_parsed")),
+        "scientific_judgment_accepted": scientific_judgment_accepted,
+        "scientific_work_completed": bool(
+            scientific_judgment_accepted and durable_consumer
+        ),
+        "durable_consumer": durable_consumer,
+        "verdict_consumed": scientific_judgment_accepted,
         "consumption_status": item.get("llm_consumption_status"),
         "evidence_verdict": item.get("llm_evidence_verdict"),
         "paper_json_route": item.get("llm_paper_json_route"),
@@ -4886,15 +5127,31 @@ def is_packaging_or_engineering_context(text: str) -> bool:
 
 
 def has_direct_lytic_absence_text(text: str) -> bool:
-    terms = [
+    strong_terms = [
         "strictly lytic", "obligately lytic", "obligate lytic",
-        "virulent phage", "lytic lifecycle", "lytic life cycle",
+        "virulent phage",
         "no lysogeny", "no lysogen formation", "does not form lysogens",
         "do not form lysogens", "lacks integrase", "lack integrase",
         "no integrase", "no repressor", "no prophage genes",
         "no integrase/repressor/prophage genes", "absence of lysogeny genes",
     ]
-    return text_has_any(text, terms)
+    if text_has_any(text, strong_terms):
+        return True
+    normalized = normalize_for_search(text)
+    generic_lytic_terms = [
+        "lytic cycle", "lytic-cycle", "lytic lifecycle", "lytic life cycle",
+    ]
+    physiological_arrest_terms = [
+        "lytic cycle is suppressed", "lytic cycle was suppressed",
+        "infection is suppressed", "infection was suppressed",
+        "genome becomes trapped", "genome is trapped", "trapped into the spore",
+        "trapped in the spore", "dormant infection", "quiescent infection",
+        "shift from a lytic infection",
+    ]
+    return (
+        any(term in normalized for term in generic_lytic_terms)
+        and not any(term in normalized for term in physiological_arrest_terms)
+    )
 
 
 def has_direct_lifestyle_risk_text(text: str) -> bool:
@@ -5028,9 +5285,61 @@ def classify_lifecycle_applicability(text: str, sample: str, claim_id: str | Non
         "engineered", "recombinant", "display vector", "phage display",
         "packaging vector", "cloning vector", "synthetic derivative",
     ]
+
+    def explicitly_names_virulent_or_lytic_candidate(sentence):
+        """Recognize list grammar such as ``virulent ΦX174 and T7 phages``."""
+        if not any(alias and alias in sentence for alias in aliases):
+            return False
+        direction_terms = (
+            r"virulent|strictly\s+lytic|obligately\s+lytic|"
+            r"lytic\s+(?:life\s*cycle|cycle)"
+        )
+        for alias in aliases:
+            if not alias:
+                continue
+            escaped = re.escape(alias)
+            if re.search(
+                rf"\b(?:{direction_terms})\b.{{0,80}}\b{escaped}\b"
+                rf"(?:.{{0,24}}\b(?:bacterio)?phages?\b)?",
+                sentence,
+            ):
+                return True
+            if re.search(
+                rf"\b{escaped}\b.{{0,40}}\b(?:bacterio)?phages?\b"
+                rf".{{0,60}}\b(?:{direction_terms})\b",
+                sentence,
+            ):
+                return True
+        return False
+
+    physiological_persistence_terms = [
+        "transient lysogenic infection", "transient lysogenic state",
+        "transient persistence", "glucose starvation", "starvation",
+        "lytic cycle is suppressed", "lytic cycle was suppressed",
+        "infection is suppressed", "infection was suppressed",
+        "genome becomes trapped", "genome is trapped", "trapped into the spore",
+        "trapped in the spore", "dormant infection", "quiescent infection",
+    ]
+
+    def is_physiological_persistence_sentence(sentence):
+        return (
+            any(term in sentence for term in physiological_persistence_terms)
+            or bool(
+                re.search(
+                    r"\blytic\s+cycle\b.{0,60}\b(?:is|was|becomes?)\s+"
+                    r"(?:suppressed|arrested|dormant)\b",
+                    sentence,
+                )
+            )
+        )
+
     natural_lytic_sentences = [
         sentence for sentence in sentences
-        if has_direct_lytic_absence_text(sentence)
+        if (
+            has_direct_lytic_absence_text(sentence)
+            or explicitly_names_virulent_or_lytic_candidate(sentence)
+        )
+        and not is_physiological_persistence_sentence(sentence)
         and not any(term in sentence for term in derivative_terms)
         and not any(
             re.search(rf"\b{re.escape(alias)}(?:[- ]\w+)?\s+mutant\b", sentence)
@@ -5038,6 +5347,31 @@ def classify_lifecycle_applicability(text: str, sample: str, claim_id: str | Non
         )
     ]
     if natural_lytic_sentences:
+        return {
+            **base,
+            "lifecycle_phenomenon": "strictly_lytic_or_virulent",
+            "score_effect_scope": "observed_lifecycle_behavior_claim",
+        }
+    if any(term in scoped for term in physiological_persistence_terms):
+        return {
+            **base,
+            "lifecycle_phenomenon": "transient_physiological_persistence",
+        }
+
+    metadata = parse_evidence_header(text)
+    title = normalize_for_search(metadata.get("title", ""))
+    title_or_lead = title or normalized[:300]
+    title_declares_virulent_phage_scope = bool(
+        "virulent phage" in title_or_lead
+        or "virulent bacteriophage" in title_or_lead
+    )
+    named_wild_type_subject = any(
+        "wild-type" in sentence
+        and "phage" in sentence
+        and any(alias and alias in sentence for alias in aliases)
+        for sentence in sentences
+    )
+    if title_declares_virulent_phage_scope and named_wild_type_subject:
         return {
             **base,
             "lifecycle_phenomenon": "strictly_lytic_or_virulent",
@@ -5056,11 +5390,6 @@ def classify_lifecycle_applicability(text: str, sample: str, claim_id: str | Non
             "score_effect_scope": "none",
         }
 
-    if any(term in scoped for term in [
-        "transient lysogenic infection", "transient lysogenic state",
-        "transient persistence", "glucose starvation", "starvation",
-    ]):
-        return {**base, "lifecycle_phenomenon": "transient_physiological_persistence"}
     if any(term in scoped for term in [
         "pseudolysogen", "pseudo lysogen", "carrier state", "carrier-state",
     ]):
@@ -5368,7 +5697,11 @@ def assess_claim_support_quality(item: dict, sample: str, claim_type: str, repor
         text,
         sample,
         item.get("claim_id") or item.get("leaf_claim_id"),
-    ) if has_lifestyle or has_direct_lytic_absence else None
+    ) if (
+        claim_type == "lifestyle_safety"
+        or has_lifestyle
+        or has_direct_lytic_absence
+    ) else None
 
     if claim_type == "amr_virulence":
         pipeline_has_marker = any(report_values.get(k) is True for k in ["amr", "virulence"])
@@ -5462,19 +5795,30 @@ def assess_claim_support_quality(item: dict, sample: str, claim_type: str, repor
             "genomic lysogeny marker", "lysogeny marker", "integrase marker",
             "genomic marker", "temperate marker",
         ])
+        natural_candidate_lifecycle = bool(
+            lifecycle_applicability
+            and lifecycle_applicability.get("applicability_judgment_status") == "resolved"
+            and lifecycle_applicability.get("candidate_system") == "natural_wild_type"
+            and lifecycle_applicability.get("score_effect_scope")
+            == "observed_lifecycle_behavior_claim"
+        )
         if has_false_lifestyle:
             return claim_support_response(
                 "does_not_support_claim",
                 "Lifestyle hit is a false-positive methods/reagent phrase such as Lysogeny broth, LB medium, LB agar, LB culture, or poly-L-lysine.",
                 "rejected_for_this_claim",
             )
-        if has_method_context and not (has_direct_lifestyle_risk or has_direct_lytic_absence):
+        if (
+            has_method_context
+            and not natural_candidate_lifecycle
+            and not (has_direct_lifestyle_risk or has_direct_lytic_absence)
+        ):
             return claim_support_response(
                 "weak_context",
                 "Methods/reagent context does not directly support lifestyle-marker interpretation.",
                 "does_not_address_score_claim",
             )
-        if has_packaging_engineering:
+        if has_packaging_engineering and not natural_candidate_lifecycle:
             return claim_support_response(
                 "technical_context",
                 "DNA packaging, vector, plasmid transduction assay, or genetic-engineering context does not directly support natural lysogeny-marker presence or absence.",
@@ -5505,7 +5849,20 @@ def assess_claim_support_quality(item: dict, sample: str, claim_type: str, repor
                 "Direct sample-specific natural lifestyle-risk evidence supports the pipeline risk penalty.",
                 "supports_risk_penalty",
             )
-        if not pipeline_has_marker and evidence_quality == "direct_sample" and has_direct_lytic_absence:
+        if (
+            not pipeline_has_marker
+            and evidence_quality == "direct_sample"
+            and (
+                has_direct_lytic_absence
+                or (
+                    lifecycle_applicability
+                    and lifecycle_applicability.get("candidate_system")
+                    == "natural_wild_type"
+                    and lifecycle_applicability.get("score_effect_scope")
+                    == "observed_lifecycle_behavior_claim"
+                )
+            )
+        ):
             return claim_support_response(
                 "direct_support",
                 "Direct lytic/no-lysogeny/no-integrase language supports the score.json lifestyle-marker absence claim.",
@@ -5713,6 +6070,21 @@ def annotate_claim_support(
         item.setdefault("claim_type", claim_type)
         item.setdefault("required_domain", required_evidence_domain(claim_type))
         item.update(assess_claim_support_quality(item, sample, claim_type, report_values=report_values))
+        candidate_identity = dict(
+            (report_values or {}).get("_scientific_candidate_identity") or {}
+        )
+        if (
+            candidate_identity.get("status")
+            == "resolved_canonical_reference_entity"
+            and candidate_identity.get("canonical_reference_accession")
+            and item.get("evidence_quality") == "direct_sample"
+        ):
+            item.setdefault(
+                "canonical_reference_accession",
+                candidate_identity["canonical_reference_accession"],
+            )
+            item["evidence_scope"] = "canonical_reference_entity"
+            item["exact_delfi_input_identity_proven"] = False
         item = apply_metadata_warning_downgrade(item, claim_type)
         item.setdefault("deterministic_claim_support_quality", item.get("claim_support_quality", "unknown"))
         item.setdefault("deterministic_paper_json_route", item.get("paper_json_route", "does_not_address_score_claim"))
@@ -6430,7 +6802,7 @@ def judge_claim_deterministically(claim_obj, internal_warnings, evidence_chunks)
                     "AMR/virulence database names",
                     "database versions",
                     "search thresholds",
-                    "manual review of borderline or hypothetical hits"
+                    "automated adjudication of borderline or hypothetical hits"
                 ]
             })
 
@@ -7861,6 +8233,7 @@ def run_audit(
     rag_context_path=None,
     rag_claim_ids=None,
     reuse_llm_run_service=False,
+    candidate_identity=None,
 ):
     ensure_dirs()
     audit_mode = audit_mode or "full"
@@ -7901,6 +8274,8 @@ def run_audit(
     load_score_start = time.time()
     with open(score_file, "r", encoding="utf-8") as f:
         score_json = json.load(f)
+    if candidate_identity:
+        score_json["_scientific_candidate_identity"] = dict(candidate_identity)
     sub_timers["load_score_seconds"] = round(time.time() - load_score_start, 3)
 
     sample = score_json.get("sample", score_file.stem.replace("_score", ""))

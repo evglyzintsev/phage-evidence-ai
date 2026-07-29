@@ -146,7 +146,7 @@ class Issue77ReusedLineageTests(unittest.TestCase):
         self.assertFalse(gate["audit_complete"])
         self.assertFalse(gate["client_publishable"])
         self.assertTrue(any(
-            blocker["reason"] == "required_leaf_pending_work"
+            blocker["reason"] == "required_leaf_pending_automated_action"
             for blocker in gate["publication_blockers"]
         ))
 

@@ -1,0 +1,16 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Rapid and reproducible infectivity end-point titration of virulent phage in a microplate system
+Journal: Journal of Virological Methods
+Year: 2005
+DOI: 10.1016/j.jviromet.2005.04.004
+PMID: 15893387
+Source: PubMed
+Triggered by claim id: PhiX174_LIFECYCLE_BEHAVIOUR
+Triggered by claim type: lysogeny_lifestyle
+Evidence need: exact_candidate_lifecycle_behaviour
+Abstract sufficiency: sufficient_for_claim
+PDF required: False
+
+Abstract:
+An endpoint titration assay determined lytic, infectious phages in a model where susceptible Escherichia coli B6 were mixed with PhiX174. PhiX174 is the virulent phage tested in this assay.

@@ -18,6 +18,8 @@ import fetch_papers
 import genome_database
 import query_utils
 import reference_identity
+import screening_capabilities
+import scientific_run_context
 import verify_audit_integrity
 
 
@@ -51,7 +53,7 @@ FETCH_CAUTION_TERMS = {
 FETCH_CACHE_SUCCESS_STATUSES = {
     "resolved",
     "partially_resolved",
-    "manual_review_required",
+    "automated_adjudication_completed",
 }
 FETCH_CACHE_TERMINAL_STATUSES = {
     "no_useful_records",
@@ -70,7 +72,7 @@ EVIDENCE_ACTION_TYPES = {
     "authoritative_database_lookup",
     "experimental_assay_required",
     "structured_provenance_read",
-    "manual_review_required",
+    "structured_evidence_adjudication",
 }
 EVIDENCE_ACTION_EXECUTORS = {
     "keyword_literature_search": "literature_query_backend",
@@ -82,7 +84,7 @@ EVIDENCE_ACTION_EXECUTORS = {
     "authoritative_database_lookup": "authoritative_genome_database_executor",
     "experimental_assay_required": "experimental_validation_required",
     "structured_provenance_read": "local_provenance_reader",
-    "manual_review_required": "manual_review_queue",
+    "structured_evidence_adjudication": "automated_evidence_adjudicator",
 }
 
 
@@ -180,8 +182,52 @@ def build_output_layout(outputs_root: Path, run_id: str, *, structured=True, cac
     )
 
 
+def validate_output_layout_containment(layout: OutputLayout):
+    """Fail before execution if an owned generated path escapes its roots."""
+    output_root = layout.root.absolute()
+    cache_root = layout.cache_root.absolute()
+    owned = {
+        "run_dir": layout.run_dir,
+        "workspace": layout.workspace,
+        "reports": layout.reports,
+        "candidates": layout.candidates,
+        "evidence": layout.evidence,
+        "traces": layout.traces,
+        "verification": layout.verification,
+        "logs": layout.logs,
+        "latest_draft": layout.latest_draft,
+        "latest_published": layout.latest_published,
+        "cache_root": layout.cache_root,
+    }
+    escaped = {}
+    for name, path in owned.items():
+        absolute = Path(path).absolute()
+        if name == "cache_root":
+            allowed = absolute == cache_root
+        else:
+            try:
+                absolute.relative_to(output_root)
+                allowed = True
+            except ValueError:
+                allowed = False
+        if not allowed:
+            escaped[name] = str(absolute)
+    if escaped:
+        raise ValueError(
+            "generated output path escapes configured roots: "
+            + json.dumps(escaped, sort_keys=True)
+        )
+    return {
+        "contained": True,
+        "output_root": str(output_root),
+        "cache_root": str(cache_root),
+        "owned_paths_checked": sorted(owned),
+    }
+
+
 def configure_runtime_storage(args, layout: OutputLayout):
     """Resolve all mutable generated-data roots before any worker starts."""
+    args.output_containment = validate_output_layout_containment(layout)
     for path in (
         layout.workspace,
         layout.reports,
@@ -198,6 +244,8 @@ def configure_runtime_storage(args, layout: OutputLayout):
     args.cache_root = str(layout.cache_root)
     args.run_directory = str(layout.run_dir)
     args.output_layout = layout.to_dict()
+    if not getattr(args, "screening_cache_dir", None):
+        args.screening_cache_dir = str(layout.cache_root / "genome_screening")
     project_root = Path(
         getattr(args, "reports_dir", evidence_audit.BASE_DIR / "reports")
     ).resolve().parent
@@ -659,7 +707,7 @@ def evidence_processing_backlog(outputs_dir: Path, targeted_fetch_phase: dict):
         "unjudged_material_passage": 0,
         "retryable_judgment_failure": 1,
         "non_executable_judgment_failure": 1,
-        "unresolved_manual_review": 2,
+        "automated_adjudication_pending": 2,
         "required_fulltext_unfinished": 3,
         "fulltext_attempt_pending": 3,
         "pending_fulltext_action": 3,
@@ -687,7 +735,7 @@ LLM_DEPENDENT_BACKLOG_STATES = {
     "non_executable_judgment_failure",
     "unjudged_material_applicability",
     "unjudged_material_passage",
-    "unresolved_manual_review",
+    "automated_adjudication_pending",
     "judgment_candidate_limit_exhausted",
 }
 
@@ -880,8 +928,15 @@ def audit_backend_pending_work(outputs_dir: Path, sample: str, manifest: dict | 
                 }
             ):
                 pending.append({"state": "required_fulltext_unfinished", "claim_id": claim.get("claim_id")})
-            elif item.get("manual_review_required") and not item.get("llm_verdict_consumed"):
-                pending.append({"state": "unresolved_manual_review", "claim_id": claim.get("claim_id")})
+            elif (
+                item.get("manual_review_required")
+                and not item.get("llm_verdict_consumed")
+                and item.get("automated_final_fate") not in LLM_TRIAGE_DECISIONS
+            ):
+                pending.append({
+                    "state": "automated_adjudication_pending",
+                    "claim_id": claim.get("claim_id"),
+                })
             elif (
                 item.get("claim_addressing_passage")
                 and not item.get("llm_judge_used")
@@ -973,7 +1028,8 @@ def process_evidence_processing_backlog(args, gate: dict, targeted_fetch_phase: 
     deferred_judgments = terminal_deferred + deferred_judgments
     return {
         "priority_order": [
-            "unjudged_relevant_passages", "retryable_judgment_failures", "manual_review_candidates",
+            "unjudged_relevant_passages", "retryable_judgment_failures",
+            "automated_adjudication_candidates",
             "eligible_fulltext_retrieval", "citation_chaining", "authoritative_database_actions",
             "new_searches", "optional_ranking_or_therapy_work",
         ],
@@ -1001,7 +1057,7 @@ def ensure_judgment_capacity_for_pending_ambiguity(args, pending_work):
         item.get("state") in {
             "claim_judgment_pending",
             "unjudged_material_applicability", "unjudged_material_passage",
-            "unresolved_manual_review", "retryable_judgment_failure",
+            "automated_adjudication_pending", "retryable_judgment_failure",
         }
         for item in pending_work or []
     )
@@ -1240,8 +1296,9 @@ def classify_request_gap_type(request: dict):
     claim_id = request.get("claim_id", "")
     text_values = [claim_type, reason, claim_id, " ".join(map(str, needed))]
 
-    manual_terms = {
+    adjudication_terms = {
         "manual review",
+        "automated adjudication",
         "hypothetical protein",
         "hypothetical proteins",
         "borderline",
@@ -1270,8 +1327,8 @@ def classify_request_gap_type(request: dict):
         return request["request_type"]
     if request.get("semantic_domain") == "unmapped_material" or request.get("completion_blocking"):
         return "schema_adapter_gap"
-    if _contains_any_text(text_values, manual_terms):
-        return "manual_review_gap"
+    if _contains_any_text(text_values, adjudication_terms):
+        return "automated_adjudication_gap"
     if (
         claim_type in {"genome_quality", "lifestyle_safety", "amr_virulence", "annotation_completeness", "core_phage_biology"}
         or _contains_any_text(text_values, pipeline_metadata_terms)
@@ -1293,9 +1350,9 @@ def required_route_for_request(request: dict) -> str:
     semantic_domain = request.get("semantic_domain")
     request_type = request.get("request_type") or classify_request_gap_type(request)
     if request_type == "schema_adapter_gap" or request.get("semantic_domain") == "unmapped_material":
-        return "manual_review_route"
-    if request_type == "manual_review_gap":
-        return "manual_review"
+        return "automated_adjudication_route"
+    if request_type == "automated_adjudication_gap":
+        return "automated_adjudication_route"
     if (
         semantic_domain in {"genome_quality", "annotation"}
         or claim_type in {"genome_quality", "annotation_completeness", "core_phage_biology"}
@@ -1342,10 +1399,10 @@ EXECUTOR_REGISTRY = {
         "available": False,
         "execution_kind": "provenance",
     },
-    "manual_review_route": {
-        "executor": "manual_review_queue",
-        "available": False,
-        "execution_kind": "manual_review",
+    "automated_adjudication_route": {
+        "executor": "automated_evidence_adjudicator",
+        "available": True,
+        "execution_kind": "structured_judgment",
     },
 }
 
@@ -1363,7 +1420,7 @@ def blocked_route_reason(route_type: str) -> str:
         "external_database_route": "authoritative_database_lookup_required",
         "external_experimental_route": "experimental_evidence_required",
         "internal_provenance_route": "blocked_missing_provenance_executor",
-        "manual_review_route": "manual_review_required",
+        "automated_adjudication_route": "automated_adjudication_required",
     }.get(route_type, "blocked_missing_route_executor")
 
 
@@ -1373,8 +1430,8 @@ def planner_stop_reason_for_request(request: dict) -> str | None:
     request_type = request.get("request_type") or classify_request_gap_type(request)
     if request_type == "pipeline_provenance_gap":
         return "requires_structured_provenance_not_literature"
-    if request_type == "manual_review_gap":
-        return "manual_review_required"
+    if request_type == "automated_adjudication_gap":
+        return "automated_adjudication_required"
     if request_type == "non_fetchable_metadata_gap":
         return "non_ranking_or_metadata_gap_not_fetchable"
     return f"{request_type}_not_fetchable"
@@ -1468,11 +1525,40 @@ def configure_effective_literature_iteration(args):
 
 
 def independent_sequence_screen_configuration(args):
-    """Return the explicit native AMRFinderPlus screen contract for a run."""
+    """Return the explicit pinned external genome-screening contract."""
     return {
         "amrfinder_executable": getattr(args, "amrfinder_executable", None),
         "amrfinder_database": getattr(args, "amrfinder_database", None),
+        "amrfinder_database_version": getattr(
+            args, "amrfinder_database_version", None,
+        ),
+        "amrfinder_database_date": getattr(
+            args, "amrfinder_database_date", None,
+        ),
+        "amrfinder_expected_version": screening_capabilities.PINNED_AMRFINDER_VERSION,
+        "amrfinder_threads": getattr(args, "amrfinder_threads", 1),
+        "pharokka_executable": getattr(args, "pharokka_executable", None),
+        "pharokka_database": getattr(args, "pharokka_database", None),
+        "pharokka_database_version": getattr(
+            args, "pharokka_database_version", None,
+        ),
+        "pharokka_database_date": getattr(
+            args, "pharokka_database_date", None,
+        ),
+        "pharokka_expected_version": screening_capabilities.PINNED_PHAROKKA_VERSION,
+        "pharokka_threads": getattr(args, "pharokka_threads", 1),
+        "pharokka_evalue": getattr(args, "pharokka_evalue", "1e-05"),
         "timeout_seconds": getattr(args, "independent_screen_timeout", 300),
+        "lysogeny_screen_timeout": getattr(
+            args, "lysogeny_screen_timeout", 600,
+        ),
+        "screening_cache_dir": getattr(args, "screening_cache_dir", None),
+        "capability_snapshot": getattr(
+            args, "screening_capability_snapshot", None,
+        ),
+        "saved_reference_fixture_dir": getattr(
+            args, "genome_reference_fixture_dir", None,
+        ),
     }
 
 
@@ -1519,6 +1605,22 @@ def request_budget_priority(request: dict) -> int:
     if request.get("optional_separator"):
         return 2
     return 3
+
+
+def is_lifecycle_behavior_literature_request(request: dict) -> bool:
+    """Identify the observed-lifecycle leaf without admitting marker claims."""
+    leaf_claim_id = str(
+        request.get("leaf_claim_id")
+        or request.get("claim_id")
+        or ""
+    ).upper()
+    return bool(
+        leaf_claim_id.endswith("_LIFECYCLE_BEHAVIOUR")
+        or (
+            request.get("score_component_key") == "lifecycle_behaviour"
+            and request.get("semantic_domain") == "lysogeny_lifestyle"
+        )
+    )
 
 
 def apply_runtime_fetch_policy(args, request: dict) -> dict:
@@ -1726,7 +1828,7 @@ def request_type_counts(requests):
     counts = {
         "fetchable_literature_gap": 0,
         "pipeline_provenance_gap": 0,
-        "manual_review_gap": 0,
+        "automated_adjudication_gap": 0,
         "non_fetchable_metadata_gap": 0,
     }
     for request in requests or []:
@@ -1955,8 +2057,21 @@ def canonical_leaf_claim_id(request: dict, query: str = "") -> str | None:
     return claim_id or None
 
 
-def ensure_independent_score_leaf_requests(sample: str, score_payload: dict, requests: list[dict]):
-    """Materialize the adapter's actual material leaves before budget trimming."""
+def ensure_independent_score_leaf_requests(
+    sample: str,
+    score_payload: dict,
+    requests: list[dict],
+    *,
+    materialize_absent: bool = True,
+):
+    """Enrich material-leaf requests without overriding a full audit's decisions.
+
+    A plan-only audit is conservative, so the schema adapter must materialize
+    leaves that its request projection omitted.  Once a full source audit has
+    written the open gaps, however, an absent request can mean that evidence
+    resolved the leaf.  In that case this helper only enriches requests the
+    full audit retained.
+    """
     result = list(requests or [])
     contract = claim_spec.extract_material_claim_specs(score_payload or {"sample": sample})
     domain_type = {
@@ -2014,6 +2129,8 @@ def ensure_independent_score_leaf_requests(sample: str, score_payload: dict, req
                 "database_evidence_required": database_required,
                 "completion_blocking": unmapped,
             })
+            continue
+        if not materialize_absent:
             continue
         result.append({
             "claim_id": leaf_claim_id,
@@ -2494,7 +2611,7 @@ def write_targeted_query_plan(outputs_dir: Path, sample: str, requests, iteratio
     return path
 
 
-def score_identity_terms(score_payload: dict, sample: str):
+def score_identity_terms(score_payload: dict, sample: str, registry_identity=None):
     wanted_keys = {
         "alias", "aliases", "validated_alias", "validated_aliases",
         "accession", "accessions", "genome_accession", "phage_accession",
@@ -2514,6 +2631,15 @@ def score_identity_terms(score_payload: dict, sample: str):
                 terms.append(term)
 
     visit(score_payload)
+    if registry_identity:
+        for term in [
+            registry_identity.get("canonical_reference_accession"),
+            *(registry_identity.get("canonical_names") or []),
+            *(registry_identity.get("candidate_aliases") or []),
+        ]:
+            text = str(term or "").strip()
+            if text and text not in terms:
+                terms.append(text)
     # Resolve the named candidate before searching.  These terms are for
     # candidate-level external science only; they are not evidence that the
     # DELFI input genome equals the canonical reference accession.
@@ -2576,6 +2702,11 @@ def score_claim_literature_focus(request):
     """
     claim_type = str(request.get("claim_type") or "").lower()
     leaf_claim_id = str(request.get("leaf_claim_id") or request.get("claim_id") or "").upper()
+    if str(request.get("claim_scope") or "") == "genomic_marker_screen":
+        return (
+            '"complete genome" OR "genome sequence" OR "genome annotation"',
+            "integrase OR repressor OR lysogeny OR prophage",
+        )
     if claim_type in {"amr_virulence", "amr_virulence_absence"} or "AMR_VIRULENCE" in leaf_claim_id:
         return ("genome annotation", "antibiotic resistance OR virulence OR toxin")
     if claim_type in {"lifestyle_safety", "temperate_lifestyle_risk", "temperate_lifestyle_risk_absence"} or "LYSOGENY_MARKERS" in leaf_claim_id:
@@ -3555,14 +3686,14 @@ def outcome_supports_adaptive_extension(outcome):
 
 
 LLM_TRIAGE_DECISIONS = {
-    "direct_candidate",
-    "context_only",
-    "wrong_domain",
-    "wrong_identity",
-    "manual_review_required",
-    "fulltext_required",
-    "external_assay_required",
-    "reject",
+    "accepted_resolving_evidence",
+    "accepted_context_only",
+    "rejected_wrong_identity",
+    "rejected_wrong_domain",
+    "rejected_insufficient_claim_relevance",
+    "rejected_unreliable_or_low_quality",
+    "terminal_unavailable_fulltext",
+    "terminal_automated_adjudication_failure",
 }
 
 
@@ -3632,23 +3763,24 @@ def llm_triage_record_eligible(record):
 
 def llm_triage_route_after_decision(decision):
     return {
-        "direct_candidate": "candidate_for_reaudit",
-        "context_only": "context_only",
-        "wrong_domain": "rejected",
-        "wrong_identity": "rejected",
-        "manual_review_required": "manual_review",
-        "fulltext_required": "manual_review",
-        "external_assay_required": "rejected",
-        "reject": "rejected",
-    }.get(decision, "rejected")
+        "accepted_resolving_evidence": "candidate_for_reaudit",
+        "accepted_context_only": "context_only",
+        "rejected_wrong_identity": "rejected",
+        "rejected_wrong_domain": "rejected",
+        "rejected_insufficient_claim_relevance": "rejected",
+        "rejected_unreliable_or_low_quality": "rejected",
+        "terminal_unavailable_fulltext": "terminal_limitation",
+        "terminal_automated_adjudication_failure": "technical_failure",
+    }.get(decision, "technical_failure")
 
 
 def build_llm_triage_prompt(record, excerpt):
     return (
-        "You are routing one borderline bacteriophage evidence record. Return JSON only with keys "
-        "decision and reason. decision must be one of: direct_candidate, context_only, wrong_domain, "
-        "wrong_identity, manual_review_required, fulltext_required, external_assay_required, reject. "
-        "Do not assign confidence or claim support. A direct_candidate still requires deterministic final validation.\n\n"
+        "You are the automated adjudicator for one genuinely ambiguous bacteriophage evidence record. "
+        "Return JSON only and satisfy the supplied schema. Never request human or customer review. "
+        "The final_fate must be one of the eight production evidence fates. "
+        "accepted_resolving_evidence still receives deterministic final validation before consumption. "
+        "Transport or parsing problems are technical failures, never scientific evidence conclusions.\n\n"
         f"Claim: {record.get('triggered_by_claim_id')} ({record.get('triggered_by_claim_type')})\n"
         f"Title: {record.get('title')}\nSource: {record.get('database') or record.get('source')}\n"
         f"Excerpt: {excerpt}"
@@ -3658,24 +3790,114 @@ def build_llm_triage_prompt(record, excerpt):
 LLM_TRIAGE_RESPONSE_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["decision", "reason"],
+    "required": [
+        "candidate_identity_applicability",
+        "target_claim_applicability",
+        "evidence_direction",
+        "passage_sufficiency",
+        "experimental_system_relevance",
+        "confidence_strength",
+        "reason",
+        "another_automated_action_could_help",
+        "recommended_automated_action",
+        "final_fate",
+    ],
     "properties": {
-        "decision": {
+        "candidate_identity_applicability": {
+            "type": "string",
+            "enum": ["exact_candidate", "related_candidate", "not_candidate", "uncertain"],
+        },
+        "target_claim_applicability": {
+            "type": "string",
+            "enum": ["direct", "context_only", "wrong_domain", "uncertain"],
+        },
+        "evidence_direction": {
+            "type": "string",
+            "enum": ["supports", "weakens", "contradicts", "does_not_address"],
+        },
+        "passage_sufficiency": {
+            "type": "string",
+            "enum": ["sufficient", "insufficient", "requires_full_text"],
+        },
+        "experimental_system_relevance": {
+            "type": "string",
+            "enum": [
+                "natural_candidate", "engineered_derivative",
+                "method_or_reagent", "other", "uncertain",
+            ],
+        },
+        "confidence_strength": {
+            "type": "string",
+            "enum": ["high", "medium", "low"],
+        },
+        "reason": {"type": "string"},
+        "another_automated_action_could_help": {"type": "boolean"},
+        "recommended_automated_action": {
+            "type": "string",
+            "enum": [
+                "none", "fulltext_retrieval", "citation_chain",
+                "query_refinement", "retry_llm",
+            ],
+        },
+        "final_fate": {
             "type": "string",
             "enum": sorted(LLM_TRIAGE_DECISIONS),
         },
-        "reason": {"type": "string"},
     },
 }
 
 
 def validate_llm_triage_result(data):
-    decision = str(data.get("decision") or "").strip().lower()
+    required_enums = {
+        "candidate_identity_applicability": {
+            "exact_candidate", "related_candidate", "not_candidate", "uncertain",
+        },
+        "target_claim_applicability": {
+            "direct", "context_only", "wrong_domain", "uncertain",
+        },
+        "evidence_direction": {
+            "supports", "weakens", "contradicts", "does_not_address",
+        },
+        "passage_sufficiency": {
+            "sufficient", "insufficient", "requires_full_text",
+        },
+        "experimental_system_relevance": {
+            "natural_candidate", "engineered_derivative",
+            "method_or_reagent", "other", "uncertain",
+        },
+        "confidence_strength": {"high", "medium", "low"},
+        "recommended_automated_action": {
+            "none", "fulltext_retrieval", "citation_chain",
+            "query_refinement", "retry_llm",
+        },
+    }
+    normalized = {}
+    for field, allowed in required_enums.items():
+        value = str(data.get(field) or "").strip().lower()
+        if value not in allowed:
+            raise ValueError(f"invalid automated adjudication {field}: {value}")
+        normalized[field] = value
+    decision = str(data.get("final_fate") or "").strip().lower()
     if decision not in LLM_TRIAGE_DECISIONS:
-        raise ValueError(f"invalid triage decision: {decision}")
+        raise ValueError(f"invalid automated adjudication final_fate: {decision}")
+    if not isinstance(data.get("another_automated_action_could_help"), bool):
+        raise ValueError("another_automated_action_could_help must be boolean")
+    if (
+        data["another_automated_action_could_help"]
+        and normalized["recommended_automated_action"] == "none"
+    ):
+        raise ValueError("helpful automated action requires a recommended action")
+    if (
+        not data["another_automated_action_could_help"]
+        and normalized["recommended_automated_action"] != "none"
+    ):
+        raise ValueError("terminal judgment cannot retain a recommended action")
     return {
+        **normalized,
         "decision": decision,
+        "final_fate": decision,
         "reason": str(data.get("reason") or "LLM triage returned no reason")[:1000],
+        "another_automated_action_could_help": data["another_automated_action_could_help"],
     }
 
 
@@ -3718,15 +3940,24 @@ def call_llm_borderline_triage(args, record):
             "status": "ok",
         }
     return {
-        "decision": None,
+        "decision": "terminal_automated_adjudication_failure",
+        "final_fate": "terminal_automated_adjudication_failure",
+        "candidate_identity_applicability": "uncertain",
+        "target_claim_applicability": "uncertain",
+        "evidence_direction": "does_not_address",
+        "passage_sufficiency": "insufficient",
+        "experimental_system_relevance": "uncertain",
+        "confidence_strength": "low",
+        "another_automated_action_could_help": False,
+        "recommended_automated_action": "none",
         "reason": (
-            "LLM triage unavailable; deterministic route preserved: "
+            "Automated LLM adjudication failed after its retry policy: "
             + str(execution.get("error") or execution.get("status"))
         ),
         "skip_reason": (
             execution.get("error")
             if execution.get("status") == "skipped_runtime_budget"
-            else "llm_triage_runtime_error_deterministic_route_preserved"
+            else "llm_triage_runtime_error_terminal_automated_adjudication_failure"
         ),
         "excerpt": excerpt,
         "model": model,
@@ -3745,13 +3976,14 @@ def llm_triage_trace_item(record, result=None, skip_reason=None):
     decision = result.get("decision") if result else None
     route_after_triage = (
         llm_triage_route_after_decision(decision)
-        if result and result.get("status") == "ok" else
+        if result and decision else
         "deterministic_route_preserved"
     )
     terminal_result = (
         route_after_triage
         if route_after_triage in {
-            "manual_review", "context_only", "rejected", "deterministic_route_preserved",
+            "context_only", "rejected", "terminal_limitation",
+            "technical_failure", "deterministic_route_preserved",
         } else None
     )
     return {
@@ -3766,12 +3998,38 @@ def llm_triage_trace_item(record, result=None, skip_reason=None):
         "excerpt_used": result.get("excerpt") if result else llm_triage_excerpt(record),
         "llm_triage_decision": decision,
         "llm_triage_reason": result.get("reason") if result else skip_reason,
+        "structured_adjudication": {
+            field: result.get(field)
+            for field in (
+                "candidate_identity_applicability",
+                "target_claim_applicability",
+                "evidence_direction",
+                "passage_sufficiency",
+                "experimental_system_relevance",
+                "confidence_strength",
+                "another_automated_action_could_help",
+                "recommended_automated_action",
+                "final_fate",
+            )
+        } if result and result.get("status") == "ok" else None,
         "skip_reason": result.get("skip_reason") if result else skip_reason,
         "llm_skip_reason": result.get("skip_reason") if result else skip_reason,
         "route_after_triage": route_after_triage,
         "terminal_result": terminal_result,
         "final_route": terminal_result or route_after_triage,
-        "requires_deterministic_reaudit": decision == "direct_candidate",
+        "requires_deterministic_reaudit": decision == "accepted_resolving_evidence",
+        "durable_consumer": (
+            {
+                "consumer_type": "post_fulltext_deterministic_reaudit",
+                "consumer_id": record.get("triggered_by_claim_id"),
+            }
+            if decision == "accepted_resolving_evidence" else
+            {
+                "consumer_type": "terminal_evidence_record_fate",
+                "consumer_id": llm_triage_evidence_id(record),
+            }
+            if decision else None
+        ),
         "confidence_delta_allowed": False,
         "llm_status": result.get("status") if result else "skipped",
         "llm_model": result.get("model") if result else None,
@@ -3854,8 +4112,17 @@ def run_llm_borderline_triage_phase(args, targeted_fetch_phase, iteration):
         "llm_triage_calls_attempted": attempted,
         "llm_triage_cache_hits": sum(1 for item in items if item.get("cache_hit")),
         "llm_triage_to_finalist": sum(1 for item in successful if item.get("terminal_result") == "finalist"),
-        "llm_triage_to_manual_review": sum(1 for item in successful if item.get("llm_triage_decision") in {"manual_review_required", "fulltext_required"}),
-        "llm_triage_to_rejected": sum(1 for item in successful if item.get("llm_triage_decision") in {"context_only", "wrong_domain", "wrong_identity", "reject"}),
+        "llm_triage_to_automated_terminal": sum(
+            1 for item in successful
+            if item.get("terminal_result") in {
+                "context_only", "rejected", "terminal_limitation",
+                "technical_failure",
+            }
+        ),
+        "llm_triage_to_rejected": sum(
+            1 for item in successful
+            if item.get("terminal_result") in {"context_only", "rejected"}
+        ),
         "llm_triage_skip_reason": skip_reason,
         "items": items,
         "confidence_delta_allowed": False,
@@ -4131,7 +4398,7 @@ def append_fetch_attempts(outputs_dir: Path, sample: str, summary: dict, retry_a
         accepted = accepted_by_query.get(key, 0)
         useful = useful_by_query.get(key, 0)
         result_count = int(log.get("result_count") or 0)
-        manual_review = any(
+        adjudication_needed = any(
             classify_fetched_record_impact(record, unresolved_requests=unresolved_requests).get("contradiction_or_caution_candidate")
             for record in unique_records
             if (
@@ -4181,8 +4448,8 @@ def append_fetch_attempts(outputs_dir: Path, sample: str, summary: dict, retry_a
             status = "source_failure"
         elif not log.get("executed", True):
             status = log.get("status") or "skipped"
-        elif manual_review:
-            status = "manual_review_required"
+        elif adjudication_needed:
+            status = "automated_adjudication_required"
         elif useful and accepted > useful:
             status = "partially_resolved"
         elif useful:
@@ -4259,6 +4526,42 @@ def append_fetch_attempts(outputs_dir: Path, sample: str, summary: dict, retry_a
         )
         if backend_request_id and backend_request_id not in backend_request_ids:
             backend_request_ids.append(backend_request_id)
+        action_result_trace = []
+        for planned_action in canonical_record.get("action_result_trace") or []:
+            action = dict(planned_action)
+            if action.get("action_type") in {
+                "keyword_literature_search",
+                "exact_identifier_or_title_lookup",
+                "backward_citation_chain",
+                "forward_citation_chain",
+            }:
+                executed = bool(log.get("executed", True))
+                action.update({
+                    "status": "executed" if executed else "skipped",
+                    "result_status": (
+                        "backend_failure" if source_failed else
+                        "skipped" if not executed else
+                        "success" if result_count else
+                        "successful_zero_result"
+                    ),
+                    "executed": executed,
+                    "records_found": result_count,
+                    "result_record_ids": sorted(
+                        str(record.get("canonical_record_id") or record.get("evidence_id"))
+                        for record in matching_trace_records
+                        if record.get("canonical_record_id") or record.get("evidence_id")
+                    ),
+                    "terminal_reason": status if status in {
+                        "blocked_missing_database_executor",
+                        "experimental_evidence_required",
+                        "literature_route_exhausted",
+                        "source_failure",
+                    } else None,
+                    "failure_class": "backend_failure" if source_failed else None,
+                    "error": source_error,
+                })
+            action_result_trace.append(action)
+        canonical_record["action_result_trace"] = action_result_trace
         attempts.append({
             "sample": sample,
             "claim_id": claim_id,
@@ -4322,7 +4625,7 @@ def append_fetch_attempts(outputs_dir: Path, sample: str, summary: dict, retry_a
             "normalized_query_hash": canonical_record.get("normalized_query_hash"),
             "state": canonical_record.get("state"),
             "backend_request_ids": backend_request_ids,
-            "action_result_trace": canonical_record.get("action_result_trace") or [],
+            "action_result_trace": action_result_trace,
             "origin": "current_fetch",
             "backend_request_id": backend_request_id,
             "canonical_record_id": None,
@@ -4368,13 +4671,19 @@ def append_database_attempt(outputs_dir: Path, sample: str, request: dict, query
         run_id=run_id,
         scope="current_run",
     )
-    terminal_reason = result.get("terminal_reason") or "terminal_unresolved"
-    terminal_detail = (result.get("artifact") or {}).get("terminal_detail")
-    controller_stop_reason = (
-        "independent_sequence_screen_executor_not_configured"
-        if terminal_detail == "independent_sequence_screen_executor_not_configured"
-        else terminal_reason
+    terminal_reason = (
+        result.get("terminal_reason")
+        or "terminal_evidence_insufficient"
     )
+    terminal_detail = (result.get("artifact") or {}).get("terminal_detail")
+    controller_stop_reason = terminal_reason
+    failed_backend_requests = [
+        item for item in backend_requests
+        if item.get("result_status") in {
+            "timeout", "http_failure", "backend_failure",
+            "malformed_payload", "rate_limited",
+        }
+    ]
     attempt = {
         "sample": sample,
         "claim_id": request.get("claim_id"),
@@ -4400,9 +4709,26 @@ def append_database_attempt(outputs_dir: Path, sample: str, request: dict, query
         "status": terminal_reason,
         "terminal_reason": terminal_reason,
         "terminal_detail": terminal_detail,
-        # A missing screen executor is an actionable capability gap, not
-        # scientific exhaustion of the parallel literature search.
+        # Capability and backend stops retain their typed reason. They are
+        # never rewritten as a successful zero-result scientific search.
         "stop_reason": controller_stop_reason,
+        "source_failure": bool(failed_backend_requests),
+        "source_error": (
+            "; ".join(
+                f"{item.get('operation') or item.get('backend')}: "
+                f"{item.get('result_status')}"
+                for item in failed_backend_requests
+            )
+            if failed_backend_requests else None
+        ),
+        "persistent_source_failure": bool(failed_backend_requests),
+        "backend_outcome": (
+            "failure"
+            if failed_backend_requests else
+            "successful_zero_result"
+            if any(item.get("result_status") == "successful_zero_result" for item in backend_requests)
+            else "success"
+        ),
         "required_route": "external_database_route",
         "route": "external_database_route",
         "action_type": "authoritative_database_lookup",
@@ -4716,19 +5042,46 @@ def build_evidence_need_plan(args, score_files, iteration=1, prior_iteration_out
             score_payload_for_contract = json.loads(Path(score_file).read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             score_payload_for_contract = {}
-        candidate_identity_terms = score_identity_terms(score_payload_for_contract, sample)
+        registry_identity = scientific_run_context.registry_entry(
+            getattr(args, "scientific_run_context", {}) or {},
+            sample,
+        )
+        candidate_identity_terms = score_identity_terms(
+            score_payload_for_contract,
+            sample,
+            registry_identity=registry_identity,
+        )
+        full_audit_backend = load_json_file(
+            Path(audit_output_paths(outputs_dir, sample)["backend_json"])
+        ) or {}
+        full_audit_owns_open_gaps = bool(
+            full_audit_backend.get("claim_audits")
+            and full_audit_backend.get("audit_mode") != "plan_only"
+        )
         raw_requests = ensure_independent_score_leaf_requests(
             sample,
             score_payload_for_contract,
             raw_requests,
+            materialize_absent=not full_audit_owns_open_gaps,
         )
         actual_material_leaf_ids = set(claim_spec.required_leaf_claim_ids(score_payload_for_contract))
+        if getattr(args, "genomic_safety_only", False):
+            actual_material_leaf_ids = set(
+                claim_spec.score_parent_required_leaf_ids(
+                    score_payload_for_contract,
+                    "genomic_safety",
+                )
+            )
         raw_requests = [
             request for request in raw_requests
-            if not (
-                request.get("leaf_claim_id")
-                and request.get("claim_type") in set(compare_scores.canonical_score_leaf_types())
-                and request.get("leaf_claim_id") not in actual_material_leaf_ids
+            if (
+                not request.get("leaf_claim_id")
+                or request.get("leaf_claim_id") in actual_material_leaf_ids
+                or (
+                    not getattr(args, "genomic_safety_only", False)
+                    and request.get("claim_type")
+                    not in set(compare_scores.canonical_score_leaf_types())
+                )
             )
         ]
         annotated_requests = [
@@ -4738,6 +5091,26 @@ def build_evidence_need_plan(args, score_files, iteration=1, prior_iteration_out
                     **annotate_request_fetchability(request_payload.get("sample") or sample, request),
                     "candidate_id": request.get("candidate_id") or sample,
                     "candidate_identity_terms": candidate_identity_terms,
+                    "candidate_identity_contract": {
+                        "reported_input_accessions": list(
+                            (registry_identity or {}).get(
+                                "reported_input_accessions"
+                            ) or []
+                        ),
+                        "canonical_reference_accession": (
+                            (registry_identity or {}).get(
+                                "canonical_reference_accession"
+                            )
+                        ),
+                        "exact_delfi_input_identity_proven": bool(
+                            (registry_identity or {}).get(
+                                "exact_delfi_input_identity_proven"
+                            )
+                        ),
+                        "evidence_identity_scope": (
+                            (registry_identity or {}).get("identity_scope")
+                        ),
+                    },
                 },
             )
             for request in raw_requests
@@ -4769,7 +5142,23 @@ def build_evidence_need_plan(args, score_files, iteration=1, prior_iteration_out
             and request.get("fetch_allowed") is True
             and request.get("priority") == "high"
             and request.get("suggested_queries")
+            and "peer_reviewed_literature" in (
+                request.get("required_evidence_source_types") or []
+            )
         ]
+        if getattr(args, "lifecycle_literature_only", False):
+            # Keep authoritative AMR/marker database actions below so they can
+            # be satisfied by their proven cache. Restrict only fresh network
+            # literature acquisition to the three observed-lifecycle leaves.
+            fetchable = [
+                request for request in fetchable
+                if is_lifecycle_behavior_literature_request(request)
+            ]
+        if getattr(args, "offline_screening_only", False):
+            # Fixture/diagnostic mode: execute authoritative genomic actions
+            # below, but never turn an offline capability audit into a
+            # literature network crawl.
+            fetchable = []
         database_executor = executor_for_route("external_database_route")
         database_requests = [
             {
@@ -4783,6 +5172,9 @@ def build_evidence_need_plan(args, score_files, iteration=1, prior_iteration_out
             }
             for request in annotated_requests
             if database_executor["available"] is True
+            and "authoritative_genome_annotation_database" in (
+                request.get("required_evidence_source_types") or []
+            )
             and (
                 request.get("required_evidence_route") == "external_database_route"
                 # Biological score leaves have literature and authoritative
@@ -4839,8 +5231,8 @@ def build_evidence_need_plan(args, score_files, iteration=1, prior_iteration_out
                         "external_database_route": "authoritative_database_lookup",
                         "external_experimental_route": "experimental_assay_required",
                         "internal_provenance_route": "structured_provenance_read",
-                        "manual_review_route": "manual_review_required",
-                    }.get(route_type, "manual_review_required"),
+                        "automated_adjudication_route": "structured_evidence_adjudication",
+                    }.get(route_type, "structured_evidence_adjudication"),
                     "stop_reason": reason,
                     "reason": reason,
                     "skip_reason": reason,
@@ -5986,6 +6378,41 @@ def run_targeted_fetch_phase(args, evidence_need_plan: dict, score_file_by_path:
             "fetch_attempt_manifest": str(manifest_path),
             "metadata_snapshot": str(snapshot_path) if snapshot else None,
         })
+        # A fresh backend response augments, rather than replaces, already
+        # saved evidence.  Preserve report-adjacent fixtures/archives so the
+        # final audit processes existing evidence before deciding whether
+        # another search is useful.
+        legacy_files_merged = []
+        target_archive = (
+            Path(fetch_papers.ARCHIVE_DIR)
+            / evidence_audit.safe_filename(job["sample"])
+        )
+        for legacy_root in getattr(args, "legacy_auto_archive_dirs", []) or []:
+            legacy_sample = (
+                Path(legacy_root)
+                / evidence_audit.safe_filename(job["sample"])
+            )
+            if not legacy_sample.is_dir() or legacy_sample.resolve() == target_archive.resolve():
+                continue
+            for source in legacy_sample.rglob("*"):
+                if not source.is_file() or source.name == "metadata.json":
+                    continue
+                if source.suffix.lower() not in {
+                    ".txt", ".pdf", ".xml", ".html", ".htm",
+                }:
+                    continue
+                relative = source.relative_to(legacy_sample)
+                destination = target_archive / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                if destination.exists():
+                    if hashlib.sha256(destination.read_bytes()).digest() == hashlib.sha256(source.read_bytes()).digest():
+                        continue
+                    destination = destination.with_name(
+                        f"legacy_{source.name}"
+                    )
+                shutil.copy2(source, destination)
+                legacy_files_merged.append(str(destination))
+        completed[-1]["existing_evidence_files_merged"] = legacy_files_merged
         if accepted_count > 0 and impact.get("recheck_required"):
             reaudit_score_files.append(job["score_file_key"])
 
@@ -6122,6 +6549,10 @@ def _audit_phase_worker(job: dict):
         rag_context_path=job.get("rag_context_path"),
         rag_claim_ids=job.get("rag_claim_ids"),
         reuse_llm_run_service=True,
+        candidate_identity=scientific_run_context.registry_entry(
+            getattr(args, "scientific_run_context", {}) or {},
+            sample,
+        ),
     )
     manifest_path = None
     if audit_mode == "full" and job.get("manifest"):
@@ -6783,6 +7214,26 @@ def write_pipeline_execution_context(args, outputs_dir: Path):
     context = {
         "schema_version": "2026-07-18.pipeline-execution-context-v2",
         "run_id": getattr(args, "current_run_id", None),
+        "scientific_run_context": dict(
+            getattr(args, "scientific_run_context", {}) or {}
+        ),
+        "audit_scope": (
+            "genomic_safety_schema_parent_only"
+            if getattr(args, "genomic_safety_only", False)
+            else "all_schema_declared_score_parents"
+        ),
+        "genomic_safety_only": bool(
+            getattr(args, "genomic_safety_only", False)
+        ),
+        "lifecycle_literature_only": bool(
+            getattr(args, "lifecycle_literature_only", False)
+        ),
+        "include_overall_phage_quality_view": bool(
+            getattr(args, "include_overall_phage_quality_view", False)
+        ),
+        "ranking_assessment_executed": not bool(
+            getattr(args, "genomic_safety_only", False)
+        ),
         "execution_policy": policy.to_dict(),
         "resolved_research_resource_policy": dict(
             getattr(args, "resolved_resource_policy", resolved_research_resource_policy(args))
@@ -7007,6 +7458,21 @@ def _atomic_project_file(source: Path, destination: Path):
     return strategy
 
 
+def _atomic_project_tree(source: Path, destination: Path):
+    """Project a directory tree while sharing bytes on the normal same-FS path."""
+    source = Path(source)
+    destination = Path(destination)
+    strategies = []
+    for path in sorted(source.rglob("*")):
+        relative = path.relative_to(source)
+        projected = destination / relative
+        if path.is_dir():
+            projected.mkdir(parents=True, exist_ok=True)
+        elif path.is_file():
+            strategies.append(_atomic_project_file(path, projected))
+    return strategies
+
+
 def final_report_paths(layout: OutputLayout):
     return {
         "json": layout.reports / "ranking_validation_report.json",
@@ -7079,6 +7545,10 @@ def project_run_artifacts(layout: OutputLayout, completion: dict):
             "nonpublication_reason": "legacy_flat_output_mode",
         }
     paths = final_report_paths(layout)
+    staged_report = load_json_file(
+        layout.workspace / "ranking_validation_report.json"
+    ) or {}
+    description_states = staged_report.get("final_short_descriptions") or {}
     for destination in (
         layout.reports, layout.candidates, layout.evidence,
         layout.traces, layout.verification, layout.logs,
@@ -7107,6 +7577,16 @@ def project_run_artifacts(layout: OutputLayout, completion: dict):
             ("_short_description.txt", "short_description.txt"),
             ("_run_manifest.json", "run_manifest.json"),
         ):
+            if (
+                target == "short_description.txt"
+                and (
+                    description_states.get(candidate) or {}
+                ).get("publication_state") == "invalid_draft"
+            ):
+                # The warning-marked file under reports/invalid_drafts is the
+                # canonical projection.  Do not also publish the pre-verifier
+                # candidate summary as if it were a valid final description.
+                continue
             companion = layout.workspace / f"{candidate}{suffix}"
             if companion.exists():
                 projection_strategies.append(
@@ -7116,9 +7596,22 @@ def project_run_artifacts(layout: OutputLayout, completion: dict):
     artifacts = layout.workspace / "audit_integrity_artifacts"
     if artifacts.exists():
         os.replace(artifacts, layout.traces / "audit_integrity")
+    invalid_drafts = layout.workspace / "invalid_drafts"
+    if invalid_drafts.exists():
+        # The standalone verifier resolves artifact://run/invalid_drafts
+        # relative to the report directory. Keep that projection after the
+        # staging workspace moves to evidence/execution_workspace, but share
+        # the immutable bytes instead of retaining a second physical copy.
+        projection_strategies.extend(
+            _atomic_project_tree(
+                invalid_drafts,
+                layout.reports / "invalid_drafts",
+            )
+        )
     for name in (
         "evidence_need_plan.json", "fetch_attempt_manifest.json",
         "database_attempts.jsonl", "query_budget_accounting.json",
+        "screening_capabilities.json",
     ):
         source = layout.workspace / name
         if source.exists():
@@ -7134,10 +7627,10 @@ def project_run_artifacts(layout: OutputLayout, completion: dict):
             projection_strategies.append(
                 _atomic_project_file(source, layout.logs / name)
             )
-    for directory in ("targeted_fetch_metadata", "targeted_genome_database_metadata"):
-        source = layout.workspace / directory
-        if source.exists():
-            os.replace(source, layout.evidence / directory)
+    # Targeted retrieval and screening metadata have one durable owner:
+    # evidence/execution_workspace.  Canonical action records are rebased to
+    # that owner before projection, so additional evidence/<name> convenience
+    # trees would only duplicate raw scientific output.
     sidecar = layout.workspace / "audit_integrity_verification.json"
     if sidecar.exists():
         projection_strategies.append(
@@ -7166,7 +7659,10 @@ def project_run_artifacts(layout: OutputLayout, completion: dict):
             layout.cache_root == layout.root / "cache"
         ),
         "file_projection_strategies": sorted(set(projection_strategies)),
-        "byte_identical_staging_copies_retained": False,
+        "byte_identical_staging_copies_retained": (
+            "copy_cross_filesystem_fallback" in projection_strategies
+        ),
+        "targeted_metadata_owner": str(reusable_workspace),
         "all_generated_artifacts_beneath_outputs_or_cache_root": True,
     }
     _atomic_write_json(layout.run_dir / "run_layout.json", layout_manifest)
@@ -7275,15 +7771,29 @@ def write_report_verification_status(outputs_dir: Path, validated: bool, errors:
                 # operations.  A completed customer-eligible report remains a
                 # completed generation even if a later verification rejects
                 # it; otherwise the verifier contradicts its own status write.
-                report_target = bool(client_publishable)
                 row.update({
-                    "achieved_target": report_target,
+                    "achieved_target": True,
                     "execution_completed": True,
                     "execution_error": False,
-                    "objective_achieved": report_target,
-                    "usable_output_created": report_target,
+                    "objective_achieved": True,
+                    "usable_output_created": True,
+                    "target_kind": "infrastructure",
+                    "intended_artifact_produced": True,
+                    "scientific_target_achieved": bool(
+                        report.get("scientific_validation_complete")
+                    ),
+                    "client_publication_achieved": bool(
+                        structural_valid and client_publishable
+                    ),
                 })
                 row.setdefault("actuals", {}).update({
+                    "intended_report_artifacts_created": True,
+                    "scientific_target_achieved": bool(
+                        report.get("scientific_validation_complete")
+                    ),
+                    "client_publication_achieved": bool(
+                        structural_valid and client_publishable
+                    ),
                     "report_valid": structural_valid,
                     "client_ready": bool(structural_valid and client_publishable),
                 })
@@ -7352,8 +7862,19 @@ def rebase_workspace_path_value(value, staging_workspace: Path, reusable_workspa
             rebase_workspace_path_value(child, staging_workspace, reusable_workspace)
             for child in value
         ]
-    if isinstance(value, str) and (value == staging or value.startswith(staging + os.sep)):
-        return reusable + value[len(staging):]
+    if isinstance(value, str):
+        value = value.replace(staging, reusable)
+        # Bounded subprocess stderr is retained for diagnostics and may begin
+        # midway through an absolute path after tail truncation.  Such a
+        # fragment cannot be rebased exactly, but it also must not publish a
+        # run-local temporary path as durable provenance.
+        if "/temporary/" in value:
+            value = re.sub(
+                r"\S*/runs/[^/\s]+/temporary/\S+",
+                "[transient-execution-path-redacted]",
+                value,
+            )
+        return value
     return value
 
 
@@ -7537,6 +8058,39 @@ def finalize_canonical_outputs(
         "artifact_manifest": str(output_paths["artifact_manifest"]),
     })
     report["machine_readable_source_of_truth"] = source_of_truth
+    if layout.structured:
+        for candidate, descriptor in (
+            report.get("final_short_descriptions") or {}
+        ).items():
+            if not isinstance(descriptor, dict):
+                continue
+            safe_candidate = (
+                re.sub(r"[^A-Za-z0-9_.-]+", "_", str(candidate)).strip("_")
+                or "candidate"
+            )
+            if descriptor.get("publication_state") == "invalid_draft":
+                descriptor["path"] = (
+                    "artifact://run/reports/invalid_drafts/"
+                    f"{safe_candidate}_short_description.txt"
+                )
+            else:
+                descriptor["path"] = (
+                    "artifact://run/candidates/"
+                    f"{safe_candidate}/short_description.txt"
+                )
+    if report.get("requested_report_audience") == "client":
+        # Finalization adds immutable-run projections after compare_scores has
+        # already sanitized its staging report. Sanitize this final writer too
+        # so the frozen client JSON cannot regain local filesystem paths.
+        report = compare_scores.sanitize_client_report_paths(
+            report,
+            layout.run_dir if layout.structured else workspace,
+        )
+        if layout.structured:
+            report["latest_draft"] = "artifact://output/latest/draft"
+            report["latest_published"] = (
+                "artifact://output/latest/published" if publishable else None
+            )
     report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
 
     concise = workspace / "ranking_validation_report.md"
@@ -8094,7 +8648,7 @@ def build_run_completion(
         "required_score_leaves": {
             "terminal": sum(
                 1 for leaf in required_leaves
-                if leaf.get("state") != "pending_work"
+                if leaf.get("state") != "pending_automated_action"
             ),
             "scientifically_resolved": sum(
                 1 for leaf in required_leaves
@@ -8162,8 +8716,14 @@ def write_run_completion(outputs_dir: Path, completion: dict):
         f"{leaves.get('scientifically_resolved', 0)}/{leaves['total']}"
     )
     counts = completion.get("required_leaf_counts") or {}
-    print(f"Pending required leaves: {counts.get('pending_work', 0)}")
-    print(f"Terminally unresolved leaves: {counts.get('terminal_unresolved', 0)}")
+    print(
+        "Pending automated leaf actions: "
+        f"{counts.get('pending_automated_action', 0)}"
+    )
+    print(
+        "Terminal evidence-insufficient leaves: "
+        f"{counts.get('terminal_evidence_insufficient', 0)}"
+    )
     print(f"Technical blockers: {counts.get('technical_blocker', 0)}")
     print(
         "Supported / weakened / contradicted: "
@@ -8339,6 +8899,24 @@ def run_pipeline(args):
         cache_root=getattr(args, "cache_root", None),
     )
     configure_runtime_storage(args, layout)
+    screening_configuration = independent_sequence_screen_configuration(args)
+    args.screening_capability_snapshot = (
+        screening_capabilities.discover_screening_capabilities(
+            screening_configuration,
+        )
+    )
+    screening_capability_path = (
+        layout.workspace / "screening_capabilities.json"
+    )
+    screening_capability_path.write_text(
+        json.dumps(
+            args.screening_capability_snapshot,
+            indent=2,
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     evidence_audit.reset_llm_run_resource_state(args.current_run_id)
     evidence_audit.LLM_JUDGE_CACHE_ENABLED = not bool(getattr(args, "no_llm_judge_cache", False))
     evidence_audit.LLM_JUDGE_REFRESH_CACHE = bool(getattr(args, "refresh_llm_judge_cache", False))
@@ -8370,6 +8948,31 @@ def run_pipeline(args):
         score_files,
         min_genomic_safety_score=getattr(args, "min_genomic_safety_score", DEFAULT_MIN_GENOMIC_SAFETY_SCORE),
     )
+    run_context = scientific_run_context.build_scientific_run_context(
+        run_id=args.current_run_id,
+        reports_dir=reports_dir,
+        output_root=layout.root,
+        run_directory=layout.run_dir,
+        cache_root=layout.cache_root,
+        traces_dir=layout.traces,
+        score_files=scoped_score_files,
+        bounded_candidate_workers=min(
+            max(1, int(getattr(args, "targeted_fetch_workers", 1) or 1)),
+            max(1, len(scoped_score_files)),
+        ),
+        audit_scope=(
+            "genomic_safety_schema_parent_only"
+            if getattr(args, "genomic_safety_only", False)
+            else "all_schema_declared_score_parents"
+        ),
+    )
+    args.scientific_run_context = run_context.to_dict()
+    scientific_run_context_path = layout.traces / "scientific_run_context.json"
+    scientific_run_context_path.write_text(
+        json.dumps(args.scientific_run_context, indent=2, ensure_ascii=False)
+        + "\n",
+        encoding="utf-8",
+    )
 
     args._llm_query_replanner_items = []
     preserved_last_valid_client_output = False
@@ -8381,6 +8984,10 @@ def run_pipeline(args):
         "outputs_root": str(layout.root),
         "output_layout": layout.to_dict(),
         "cache_reuse_status": cache_reuse_status,
+        "screening_capabilities": args.screening_capability_snapshot,
+        "screening_capability_artifact": str(screening_capability_path),
+        "scientific_run_context": args.scientific_run_context,
+        "scientific_run_context_artifact": str(scientific_run_context_path),
         "score_files": [str(p) for p in score_files],
         "customer_scope": customer_scope,
         "phases": {},
@@ -8482,7 +9089,19 @@ def run_pipeline(args):
         metadata_path = metadata_file_for_sample(base_dir, sample)
         if metadata_path.exists():
             metadata_payload = load_json_file(metadata_path) or {}
-            if not (metadata_payload.get("records") or metadata_payload.get("accepted_records")):
+            saved_evidence_files = [
+                path for path in metadata_path.parent.rglob("*")
+                if path.is_file()
+                and path.name != "metadata.json"
+                and path.suffix.lower() in {
+                    ".txt", ".pdf", ".xml", ".html", ".htm",
+                }
+            ]
+            if not (
+                metadata_payload.get("records")
+                or metadata_payload.get("accepted_records")
+                or saved_evidence_files
+            ):
                 continue
             existing_evidence_score_files.append(score_file)
             existing_evidence_phase["completed"].append({
@@ -8490,6 +9109,7 @@ def run_pipeline(args):
                 "archive_dir": str(metadata_path.parent),
                 "auto_evidence_dir": str(metadata_path.parent),
                 "loaded_or_reused": "reused",
+                "saved_evidence_file_count": len(saved_evidence_files),
             })
     if existing_evidence_score_files:
         existing_evidence_audit = run_audit_phase(
@@ -9130,8 +9750,47 @@ def build_parser():
     parser.add_argument("--research-grade-min-confidence", type=float, default=0.75, help="Minimum research-grade provisional confidence. Default: 0.75.")
     parser.add_argument("--max-reasonable-confidence-without-direct-evidence", type=float, default=0.70, help="Confidence cap when only indirect/context evidence is available. Default: 0.70.")
     parser.add_argument("--amrfinder-executable", default=os.environ.get("AMRFINDER_EXECUTABLE"), help="Native AMRFinderPlus executable for the independent AMR/virulence screen. Defaults to AMRFINDER_EXECUTABLE.")
-    parser.add_argument("--amrfinder-database", default=os.environ.get("AMRFINDER_DATABASE"), help="Optional compatible AMRFinderPlus database directory. Defaults to AMRFINDER_DATABASE.")
+    parser.add_argument("--amrfinder-database", default=os.environ.get("AMRFINDER_DATABASE"), help="Pinned AMRFinderPlus database directory. Defaults to AMRFINDER_DATABASE.")
+    parser.add_argument("--amrfinder-database-version", default=os.environ.get("AMRFINDER_DATABASE_VERSION"), help="Declared AMRFinderPlus database version; recorded in provenance and cache identity.")
+    parser.add_argument("--amrfinder-database-date", default=os.environ.get("AMRFINDER_DATABASE_DATE"), help="Declared AMRFinderPlus database release date (YYYY-MM-DD).")
+    parser.add_argument("--amrfinder-threads", type=int, default=1, help="AMRFinderPlus threads. Default: 1.")
+    parser.add_argument("--pharokka-executable", default=os.environ.get("PHAROKKA_EXECUTABLE"), help="Pinned Pharokka 1.7.3 executable. Defaults to PHAROKKA_EXECUTABLE.")
+    parser.add_argument("--pharokka-database", default=os.environ.get("PHAROKKA_DATABASE"), help="Pinned Pharokka database directory. Defaults to PHAROKKA_DATABASE.")
+    parser.add_argument("--pharokka-database-version", default=os.environ.get("PHAROKKA_DATABASE_VERSION"), help="Declared Pharokka database version; defaults to the pinned immutable snapshot.")
+    parser.add_argument("--pharokka-database-date", default=os.environ.get("PHAROKKA_DATABASE_DATE"), help="Declared Pharokka database release date.")
+    parser.add_argument("--pharokka-threads", type=int, default=1, help="Pharokka threads. Default: 1.")
+    parser.add_argument("--pharokka-evalue", default="1e-05", help="PHROGs HMM E-value used by Pharokka. Default: 1e-05.")
     parser.add_argument("--independent-screen-timeout", type=int, default=300, help="Seconds allowed for one independent sequence-screen execution. Default: 300.")
+    parser.add_argument("--lysogeny-screen-timeout", type=int, default=600, help="Seconds allowed for one Pharokka marker screen. Default: 600.")
+    parser.add_argument("--screening-cache-dir", default=None, help="Versioned external-screen cache directory. Defaults under the run cache root.")
+    parser.add_argument("--genome-reference-fixture-dir", default=None, help="Offline saved GenBank/FASTA fixture directory for deterministic semantic regression; files are named by accession.")
+    parser.add_argument("--offline-screening-only", action="store_true", help="Execute planned authoritative genomic actions but suppress literature network acquisition; intended for bounded saved-fixture capability audits.")
+    parser.add_argument(
+        "--genomic-safety-only",
+        action="store_true",
+        help=(
+            "Schedule external work only for the active schema's genomic-safety "
+            "children. Other score parents remain independently reported and do "
+            "not block the genomic-safety verdict."
+        ),
+    )
+    parser.add_argument(
+        "--lifecycle-literature-only",
+        action="store_true",
+        help=(
+            "Restrict fresh literature-network work to schema-declared "
+            "*_LIFECYCLE_BEHAVIOUR leaves while retaining authoritative "
+            "genomic database actions for cache-backed parent reconstruction."
+        ),
+    )
+    parser.add_argument(
+        "--include-overall-phage-quality-view",
+        action="store_true",
+        help=(
+            "Add the broader multi-parent phage-quality view to a "
+            "genomic-safety-only report. It is omitted by default."
+        ),
+    )
 
     parser.add_argument("--embed-model", default=evidence_audit.EMBED_MODEL, help=f"Ollama embedding model for --use-rag. Default: {evidence_audit.EMBED_MODEL}.")
     parser.add_argument("--embedding-model-revision", default=evidence_audit.EMBED_MODEL_REVISION, help="Embedding model revision/cache namespace (required with --use-rag). Change it when the local model weights change.")

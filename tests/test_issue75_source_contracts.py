@@ -130,11 +130,21 @@ class Issue75SourceContractTests(unittest.TestCase):
                 outputs, validated=False, errors=["invalid"], strict=True
             )
             report = json.loads((outputs / "ranking_validation_report.json").read_text())
-            for row in report["operation_execution_ledger"]["operations"]:
-                self.assertFalse(row["objective_achieved"])
-                self.assertFalse(row["usable_output_created"])
-                self.assertEqual(row["execution_completed"], True)
-            self.assertTrue(report["operation_execution_ledger"]["operations"][0]["execution_error"])
+            by_operation = {
+                row["operation_id"]: row
+                for row in report["operation_execution_ledger"]["operations"]
+            }
+            verification = by_operation["strict_verification"]
+            self.assertFalse(verification["objective_achieved"])
+            self.assertFalse(verification["usable_output_created"])
+            self.assertTrue(verification["execution_completed"])
+            self.assertTrue(verification["execution_error"])
+
+            report_generation = by_operation["report_generation"]
+            self.assertTrue(report_generation["objective_achieved"])
+            self.assertTrue(report_generation["usable_output_created"])
+            self.assertTrue(report_generation["execution_completed"])
+            self.assertFalse(report_generation["execution_error"])
 
     def test_finalized_traceable_components_reject_null(self):
         errors = []

@@ -1,0 +1,25 @@
+LOCUS       NC_011048              19282 bp    DNA     linear   PHG 01-JAN-2000
+DEFINITION  Bacillus phage phi29, complete genome.
+ACCESSION   NC_011048
+VERSION     NC_011048.1
+FEATURES             Location/Qualifiers
+     source          1..19282
+                     /organism="Bacillus phage phi29"
+     CDS             1..300
+                     /gene="gene1"
+                     /product="terminal protein"
+     CDS             301..1800
+                     /gene="gene2"
+                     /product="DNA polymerase"
+     CDS             1801..2700
+                     /gene="gene3"
+                     /product="major capsid protein"
+     CDS             2701..3300
+                     /gene="gene4"
+                     /product="holin"
+     CDS             3301..4200
+                     /gene="gene5"
+                     /product="endolysin"
+ORIGIN
+        1 aaagttctat ttaaatgtaa atttttaaaa gggcccaaat tttgggccca
+//

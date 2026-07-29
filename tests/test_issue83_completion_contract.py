@@ -26,7 +26,7 @@ class Issue83CompletionContractTests(unittest.TestCase):
             {
                 "candidate_id": "T7",
                 "leaf_claim_id": leaf_id,
-                "state": "resolved_support" if terminal else "pending_work",
+                "state": "resolved_support" if terminal else "pending_automated_action",
             }
             for leaf_id in leaf_routes
         ]
@@ -35,8 +35,8 @@ class Issue83CompletionContractTests(unittest.TestCase):
             "resolved_support": 3 if terminal else 0,
             "resolved_weakening": 0,
             "resolved_contradiction": 0,
-            "terminal_unresolved": 0,
-            "pending_work": 0 if terminal else 3,
+            "terminal_evidence_insufficient": 0,
+            "pending_automated_action": 0 if terminal else 3,
             "technical_blocker": 0,
             "reconciles": True,
         }
@@ -276,8 +276,8 @@ class Issue83CompletionContractTests(unittest.TestCase):
                 {"evidence_improvement_run_summary": fate_summary}, errors
             )
 
-        self.assertEqual(fate_summary["fresh_record_fate_counts"]["rejected_other"], 1)
-        self.assertEqual(sum(fate_summary["fresh_record_fate_counts"].values()), 3)
+        self.assertEqual(fate_summary["fresh_record_fate_counts"]["accepted_context_only"], 1)
+        self.assertEqual(sum(fate_summary["fresh_record_fate_counts"].values()), 2)
         self.assertEqual(errors, [])
 
     def test_all_targeted_iterations_reconcile_metadata_fates_without_database_rows(self):
@@ -324,8 +324,8 @@ class Issue83CompletionContractTests(unittest.TestCase):
 
         self.assertEqual(fate_summary["fresh_raw_records_found"], 5)
         self.assertEqual(fate_summary["fresh_records_after_dedup"], 4)
-        self.assertEqual(fate_summary["fresh_record_fate_counts"]["wrong_identity"], 2)
-        self.assertEqual(sum(fate_summary["fresh_record_fate_counts"].values()), 5)
+        self.assertEqual(fate_summary["fresh_record_fate_counts"]["rejected_wrong_identity"], 2)
+        self.assertEqual(sum(fate_summary["fresh_record_fate_counts"].values()), 4)
         self.assertEqual(errors, [])
 
     def test_fulltext_selection_is_deduplicated_across_refinement_rounds(self):

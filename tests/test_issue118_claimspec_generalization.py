@@ -88,6 +88,42 @@ class Issue118ClaimSpecGeneralizationTests(unittest.TestCase):
         self.assertEqual([request["leaf_claim_id"] for request in requests], ["NovelPhage-A_AMR_VIRULENCE"])
         self.assertNotIn("TRANSDUCTION", json.dumps(requests))
 
+    def test_genomic_marker_screen_contract_is_candidate_agnostic(self):
+        spec = claim_spec.leaf_claim_specs(self.candidates()[1])[0]
+        self.assertEqual(spec["candidate_id"], "NovelPhage-B")
+        self.assertIn(
+            "independent_genomic_marker_screen",
+            spec["required_evidence_source_types"],
+        )
+        self.assertIn(
+            "independent_genomic_marker_screen",
+            spec["resolving_evidence_source_types"],
+        )
+
+    def test_versioned_registry_and_reported_accession_preserve_provenance(self):
+        registry = reference_identity.load_reference_identity_registry()
+        self.assertEqual(registry["t3"]["accession"], "NC_003298.1")
+        self.assertEqual(registry["t7"]["accession"], "NC_001604.1")
+
+        resolver = reference_identity.CandidateIdentityResolver()
+        resolved = resolver.resolve({"candidate_label": "T3"})
+        unseen = resolver.resolve({
+            "candidate_label": "UnseenPhage",
+            "reported_accession": "NC_UNSEEN.1",
+            "aliases": ["Unseen phage isolate U"],
+            "host": "Fixture host",
+            "strain": "Fixture strain",
+        })
+        self.assertEqual(resolved["canonical_reference_accession"], "NC_003298.1")
+        self.assertEqual(unseen["reported_accession"], "NC_UNSEEN.1")
+        self.assertEqual(unseen["canonical_reference_accession"], "NC_UNSEEN.1")
+        self.assertEqual(unseen["candidate_id"], "UnseenPhage")
+        self.assertEqual(
+            unseen["host_strain_metadata"],
+            {"host": "Fixture host", "strain": "Fixture strain"},
+        )
+        self.assertIn("reported_DELFI_accession", unseen["identity_source"])
+
     def test_generic_identity_resolver_retains_ambiguity_and_rejects_derivative(self):
         resolver = reference_identity.CandidateIdentityResolver()
         ambiguous = resolver.resolve(

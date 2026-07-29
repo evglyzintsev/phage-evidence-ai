@@ -97,7 +97,7 @@ class Issue132AggregationPublicationTests(unittest.TestCase):
         self.assertFalse(gate["audit_complete"])
         self.assertFalse(gate["external_validation_achieved"])
         self.assertFalse(gate["client_publishable"])
-        self.assertEqual(gate["required_leaf_counts"]["pending_work"], 1)
+        self.assertEqual(gate["required_leaf_counts"]["pending_automated_action"], 1)
         self.assertTrue(gate["required_leaf_counts"]["reconciles"])
 
     def test_weakening_only_cannot_validate_the_whole_score(self):
@@ -108,7 +108,10 @@ class Issue132AggregationPublicationTests(unittest.TestCase):
         verdict = phage["external_evidence_route"]["score_vs_literature_verdict"]
         self.assertEqual(verdict["whole_score_validation_confidence"], 0.0)
         self.assertEqual(verdict["partial_external_assessment_confidence"], 0.97)
-        self.assertFalse(verdict["scientific_validation_complete"])
+        self.assertFalse(verdict["positive_external_validation_achieved"])
+        self.assertTrue(verdict["external_assessment_complete"])
+        self.assertTrue(verdict["scientific_validation_complete"])
+        self.assertEqual(verdict["directional_assessment_confidence"], 0.95)
 
     def test_decisive_material_contradiction_can_invalidate_with_other_leaf_pending(self):
         phage = self.phage({

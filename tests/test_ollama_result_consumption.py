@@ -44,7 +44,7 @@ class OllamaResultConsumptionTests(unittest.TestCase):
         )
         self.assertEqual(result["llm_evidence_verdict"], "supports_reported_claim")
         self.assertTrue(result["llm_verdict_consumed"])
-        self.assertEqual(result["llm_consumption_status"], "consumed")
+        self.assertEqual(result["llm_consumption_status"], "consumed_by_material_claim")
         self.assertEqual(result["llm_expected_effect"]["score_reliability"], "increase_within_confidence_cap")
         self.assertEqual(evidence_audit.LLM_JUDGE_COUNTERS["llm_judge_verdicts_consumed"], 1)
         self.assertEqual(evidence_audit.LLM_JUDGE_COUNTERS["llm_judge_claims_supported"], 1)
@@ -63,7 +63,7 @@ class OllamaResultConsumptionTests(unittest.TestCase):
             self.item(), self.response("supports_reported_claim", spans=[]), "qwen3:8b"
         )
         self.assertFalse(result["llm_verdict_consumed"])
-        self.assertEqual(result["llm_consumption_status"], "unconsumed_missing_claim_link_or_evidence_span")
+        self.assertEqual(result["llm_consumption_status"], "unconsumed_invalid_or_missing_evidence_span")
         self.assertTrue(result["llm_merge_rejected"])
         self.assertEqual(evidence_audit.LLM_JUDGE_COUNTERS["llm_judge_verdicts_unconsumed"], 1)
 
@@ -71,7 +71,8 @@ class OllamaResultConsumptionTests(unittest.TestCase):
         result = evidence_audit.merge_llm_judge_result(
             self.item(), self.response("insufficient_text", more_fetching_needed=True), "qwen3:8b"
         )
-        self.assertTrue(result["llm_verdict_consumed"])
+        self.assertFalse(result["llm_verdict_consumed"])
+        self.assertEqual(result["llm_consumption_status"], "unconsumed_non_material_verdict")
         self.assertEqual(
             result["llm_expected_effect"]["ranking_reliability"],
             "unresolved_fetch_full_text_or_manual_review",

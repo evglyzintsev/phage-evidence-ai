@@ -6,52 +6,50 @@ otherwise unspecified user isolate has the reference sequence. Callers must
 retain that scope limitation in their audit output.
 """
 
+import json
 import re
+from pathlib import Path
 
 
 REFERENCE_IDENTITY_CATALOG_VERSION = "2026-07-19.ncbi-reference-phage-v1"
+REFERENCE_IDENTITY_REGISTRY_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "config"
+    / "reference_identities.v1.json"
+)
 
-CANONICAL_REFERENCE_IDENTITIES = {
-    "phi29": {
-        "canonical_name": "Bacillus phage phi29",
-        "accession": "NC_011048.1",
-        "aliases": (
-            "phi29",
-            "phage phi29",
-            "bacteriophage phi29",
-            "bacillus phage phi29",
-            "bacillus bacteriophage phi29",
-        ),
-        "source": "NCBI RefSeq/nuccore",
-        "source_url": "https://www.ncbi.nlm.nih.gov/nuccore/NC_011048.1",
-    },
-    "t3": {
-        "canonical_name": "Enterobacteria phage T3",
-        "accession": "NC_003298.1",
-        "aliases": (
-            "t3",
-            "phage t3",
-            "bacteriophage t3",
-            "enterobacteria phage t3",
-            "escherichia coli phage t3",
-        ),
-        "source": "NCBI RefSeq/nuccore",
-        "source_url": "https://www.ncbi.nlm.nih.gov/nuccore/NC_003298.1",
-    },
-    "t7": {
-        "canonical_name": "Enterobacteria phage T7",
-        "accession": "NC_001604.1",
-        "aliases": (
-            "t7",
-            "phage t7",
-            "bacteriophage t7",
-            "enterobacteria phage t7",
-            "escherichia coli phage t7",
-        ),
-        "source": "NCBI RefSeq/nuccore",
-        "source_url": "https://www.ncbi.nlm.nih.gov/nuccore/NC_001604.1",
-    },
-}
+
+def load_reference_identity_registry(path=REFERENCE_IDENTITY_REGISTRY_PATH):
+    """Load candidate data from the versioned registry, never code branches."""
+    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    if payload.get("catalog_version") != REFERENCE_IDENTITY_CATALOG_VERSION:
+        raise ValueError("reference identity registry version mismatch")
+    records = payload.get("identities")
+    if not isinstance(records, list):
+        raise ValueError("reference identity registry identities must be a list")
+    registry = {}
+    for record in records:
+        if not isinstance(record, dict):
+            raise ValueError("reference identity registry record must be an object")
+        accession = str(record.get("accession") or "").strip()
+        canonical_name = str(record.get("canonical_name") or "").strip()
+        aliases = tuple(
+            str(alias).strip()
+            for alias in record.get("aliases") or []
+            if str(alias).strip()
+        )
+        if not accession or not canonical_name or not aliases:
+            raise ValueError("reference identity registry record is incomplete")
+        key = normalize_identity_name(record.get("registry_key") or aliases[0])
+        if key in registry:
+            raise ValueError(f"duplicate reference identity registry key: {key}")
+        registry[key] = {
+            **record,
+            "canonical_name": canonical_name,
+            "accession": accession,
+            "aliases": aliases,
+        }
+    return registry
 
 _DERIVATIVE_OR_NONREFERENCE_TERMS = (
     "derivative",
@@ -89,6 +87,9 @@ _TOOL_OR_COMPONENT_SOURCE_TERMS = (
 def normalize_identity_name(value):
     """Normalize a name for exact catalog-alias matching only."""
     return re.sub(r"\s+", " ", str(value or "").strip().lower())
+
+
+CANONICAL_REFERENCE_IDENTITIES = load_reference_identity_registry()
 
 
 def source_is_tool_or_component_text(value):
@@ -230,12 +231,21 @@ class CandidateIdentityResolver:
             confidence = 0.0
         return {
             "schema_version": self.schema_version,
+            "candidate_id": label,
             "candidate_label": label,
             "candidate_aliases": aliases,
             "reported_host": host,
+            "host_strain_metadata": {
+                "host": host,
+                "strain": payload.get("strain") or payload.get("host_strain"),
+            },
             "reported_taxonomy_id": str(taxonomy_id) if taxonomy_id is not None else None,
             "reported_accession": str(reported_accession) if reported_accession else None,
+            "canonical_reference_accession": (
+                accessions[0] if len(accessions) == 1 else None
+            ),
             "status": status,
+            "identity_source": list(dict.fromkeys(sources)),
             "candidate_identity_confidence": confidence,
             "canonical_names": canonical_names,
             "canonical_reference_accessions": accessions,

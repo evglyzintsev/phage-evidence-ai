@@ -1,0 +1,50 @@
+{
+  "catalog_version": "2026-07-19.ncbi-reference-phage-v1",
+  "identities": [
+    {
+      "registry_key": "phi29",
+      "canonical_name": "Bacillus phage phi29",
+      "accession": "NC_011048.1",
+      "aliases": [
+        "phi29",
+        "phage phi29",
+        "bacteriophage phi29",
+        "bacillus phage phi29",
+        "bacillus bacteriophage phi29"
+      ],
+      "host": "Bacillus subtilis",
+      "source": "NCBI RefSeq/nuccore",
+      "source_url": "https://www.ncbi.nlm.nih.gov/nuccore/NC_011048.1"
+    },
+    {
+      "registry_key": "t3",
+      "canonical_name": "Enterobacteria phage T3",
+      "accession": "NC_003298.1",
+      "aliases": [
+        "t3",
+        "phage t3",
+        "bacteriophage t3",
+        "enterobacteria phage t3",
+        "escherichia coli phage t3"
+      ],
+      "host": "Escherichia coli",
+      "source": "NCBI RefSeq/nuccore",
+      "source_url": "https://www.ncbi.nlm.nih.gov/nuccore/NC_003298.1"
+    },
+    {
+      "registry_key": "t7",
+      "canonical_name": "Enterobacteria phage T7",
+      "accession": "NC_001604.1",
+      "aliases": [
+        "t7",
+        "phage t7",
+        "bacteriophage t7",
+        "enterobacteria phage t7",
+        "escherichia coli phage t7"
+      ],
+      "host": "Escherichia coli",
+      "source": "NCBI RefSeq/nuccore",
+      "source_url": "https://www.ncbi.nlm.nih.gov/nuccore/NC_001604.1"
+    }
+  ]
+}

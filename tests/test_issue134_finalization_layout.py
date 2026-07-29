@@ -93,7 +93,7 @@ class Issue134FinalizationLayoutTests(unittest.TestCase):
             },
             0.9,
         )
-        self.assertEqual(row["state"], "pending_work")
+        self.assertEqual(row["state"], "pending_automated_action")
         self.assertFalse(row["execution_terminal"])
 
     def test_strict_request_executes_verifier_in_strict_mode(self):
@@ -198,6 +198,24 @@ class Issue134FinalizationLayoutTests(unittest.TestCase):
                 ("audit_integrity_verification.json", "{}"),
             ):
                 (layout.workspace / name).write_text(content, encoding="utf-8")
+            invalid_drafts = layout.workspace / "invalid_drafts"
+            invalid_drafts.mkdir()
+            (invalid_drafts / "T7_short_description.txt").write_text(
+                "Invalid draft: source report failed strict verification",
+                encoding="utf-8",
+            )
+            targeted_fetch = layout.workspace / "targeted_fetch_metadata"
+            targeted_fetch.mkdir()
+            (targeted_fetch / "T7_lifecycle.json").write_text(
+                '{"raw_record": "unique"}',
+                encoding="utf-8",
+            )
+            targeted_screen = layout.workspace / "targeted_genome_database_metadata"
+            targeted_screen.mkdir()
+            (targeted_screen / "T7_screen.tsv").write_text(
+                "Protein identifier\tElement type\n",
+                encoding="utf-8",
+            )
             layout.latest_published.mkdir(parents=True)
             published = layout.latest_published / "ranking_validation_report.md"
             published.write_text("previous-valid", encoding="utf-8")
@@ -213,12 +231,55 @@ class Issue134FinalizationLayoutTests(unittest.TestCase):
             self.assertEqual(published.read_text(encoding="utf-8"), "previous-valid")
             self.assertFalse(projection["published"])
             self.assertTrue((layout.run_dir / "reports" / "ranking_validation_report_full.md").exists())
+            self.assertTrue(
+                (
+                    layout.reports
+                    / "invalid_drafts"
+                    / "T7_short_description.txt"
+                ).exists()
+            )
             reusable = layout.evidence / "execution_workspace"
             self.assertFalse(layout.workspace.exists())
             self.assertTrue(reusable.exists())
             self.assertEqual(
                 (layout.reports / "ranking_validation_report.md").stat().st_ino,
                 (reusable / "ranking_validation_report.md").stat().st_ino,
+            )
+            self.assertEqual(
+                (
+                    layout.reports
+                    / "invalid_drafts"
+                    / "T7_short_description.txt"
+                ).stat().st_ino,
+                (
+                    reusable
+                    / "invalid_drafts"
+                    / "T7_short_description.txt"
+                ).stat().st_ino,
+            )
+            self.assertTrue(
+                (reusable / "targeted_fetch_metadata" / "T7_lifecycle.json").exists()
+            )
+            self.assertTrue(
+                (
+                    reusable
+                    / "targeted_genome_database_metadata"
+                    / "T7_screen.tsv"
+                ).exists()
+            )
+            self.assertFalse((layout.evidence / "targeted_fetch_metadata").exists())
+            self.assertFalse(
+                (layout.evidence / "targeted_genome_database_metadata").exists()
+            )
+            layout_manifest = json.loads(
+                (layout.run_dir / "run_layout.json").read_text(encoding="utf-8")
+            )
+            self.assertFalse(
+                layout_manifest["byte_identical_staging_copies_retained"]
+            )
+            self.assertEqual(
+                layout_manifest["targeted_metadata_owner"],
+                str(reusable),
             )
 
     def test_default_cache_is_beneath_the_selected_output_root(self):
@@ -230,6 +291,84 @@ class Issue134FinalizationLayoutTests(unittest.TestCase):
                 structured=True,
             )
         self.assertEqual(layout.cache_root, (root / "cache").resolve())
+
+    def test_structured_verifier_resolves_canonical_candidate_description(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_root = Path(tmp) / "runs" / "run-134"
+            reports = run_root / "reports"
+            candidate_dir = run_root / "candidates" / "T7"
+            reports.mkdir(parents=True)
+            candidate_dir.mkdir(parents=True)
+            (candidate_dir / "short_description.txt").write_text(
+                "T7 summary. Evidence signature: 1 strict direct exact support "
+                "source(s). Strongest supported literature domain: "
+                "lysogeny/lifestyle. Structured provenance blocker: none. "
+                "Literature separator blocker: ranking not assessed.",
+                encoding="utf-8",
+            )
+            report = {
+                "report_validated_by_strict_verifier": True,
+                "client_publishable": True,
+                "publication_state": "customer_ready",
+                "literature_evidence_coverage_matrix": [{
+                    "candidate": "T7",
+                    "direct_exact_candidate_supporting_sources": 1,
+                }],
+                "final_short_descriptions": {
+                    "T7": {
+                        "path": (
+                            "artifact://run/candidates/T7/"
+                            "short_description.txt"
+                        ),
+                        "publication_state": "customer_ready",
+                        "source_report_valid": True,
+                    },
+                },
+            }
+            errors = []
+            verify_audit_integrity.verify_short_descriptions(
+                report,
+                reports,
+                errors,
+            )
+        self.assertEqual(errors, [])
+
+    def test_structured_verifier_resolves_invalid_draft_description(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_root = Path(tmp) / "runs" / "run-134"
+            reports = run_root / "reports"
+            invalid = reports / "invalid_drafts"
+            invalid.mkdir(parents=True)
+            (invalid / "T3_short_description.txt").write_text(
+                "Invalid draft: source report failed strict verification\n",
+                encoding="utf-8",
+            )
+            report = {
+                "report_validated_by_strict_verifier": True,
+                "client_publishable": False,
+                "publication_state": "structurally_valid_draft",
+                "literature_evidence_coverage_matrix": [{
+                    "candidate": "T3",
+                    "direct_exact_candidate_supporting_sources": 0,
+                }],
+                "final_short_descriptions": {
+                    "T3": {
+                        "path": (
+                            "artifact://run/reports/invalid_drafts/"
+                            "T3_short_description.txt"
+                        ),
+                        "publication_state": "invalid_draft",
+                        "source_report_valid": False,
+                    },
+                },
+            }
+            errors = []
+            verify_audit_integrity.verify_short_descriptions(
+                report,
+                reports,
+                errors,
+            )
+        self.assertEqual(errors, [])
 
     def test_staging_paths_are_rebased_before_final_freeze(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -243,6 +382,10 @@ class Issue134FinalizationLayoutTests(unittest.TestCase):
             nested = {
                 "workspace": str(layout.workspace),
                 "artifact": str(layout.workspace / "candidate.json"),
+                "command_output": (
+                    "Running tool --input "
+                    f"{layout.workspace / 'screen_input.fasta'}"
+                ),
                 "external": str(Path(tmp) / "external.json"),
             }
             (layout.workspace / "paths.json").write_text(
@@ -260,6 +403,10 @@ class Issue134FinalizationLayoutTests(unittest.TestCase):
             rebased = json.loads((layout.workspace / "paths.json").read_text(encoding="utf-8"))
             self.assertEqual(rebased["workspace"], str(reusable))
             self.assertEqual(rebased["artifact"], str(reusable / "candidate.json"))
+            self.assertEqual(
+                rebased["command_output"],
+                f"Running tool --input {reusable / 'screen_input.fasta'}",
+            )
             self.assertEqual(rebased["external"], nested["external"])
             self.assertNotIn(
                 str(layout.workspace),
@@ -765,14 +912,29 @@ class Issue134FinalizationLayoutTests(unittest.TestCase):
                     "run_reuse": True,
                     "response_parsed": True,
                     "verdict_consumed": True,
+                    "scientific_judgment_accepted": True,
+                    "candidate_id": "FuturePhage",
+                    "durable_consumer": {
+                        "consumer_type": "material_leaf",
+                        "consumer_id": "FuturePhage_LIFECYCLE",
+                    },
                 },
                 {
                     "attempted": True,
                     "run_reuse": True,
                     "response_parsed": True,
                     "verdict_consumed": True,
+                    "scientific_judgment_accepted": True,
+                    "candidate_id": "FuturePhage",
+                    "durable_consumer": {
+                        "consumer_type": "material_leaf",
+                        "consumer_id": "FuturePhage_AMR",
+                    },
                 },
             ],
+            "candidate_identity_contract": {
+                "candidates": [{"candidate_id": "FuturePhage"}],
+            },
             "evidence_improvement_run_summary": {
                 "llm_successful_judge_cache_hits": 2,
             },
@@ -789,6 +951,9 @@ class Issue134FinalizationLayoutTests(unittest.TestCase):
 
         created = {
             "llm_screening_events": reused["llm_screening_events"],
+            "candidate_identity_contract": reused[
+                "candidate_identity_contract"
+            ],
             "evidence_improvement_run_summary": {
                 "llm_successful_judge_cache_hits": 0,
             },

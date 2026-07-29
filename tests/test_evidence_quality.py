@@ -584,7 +584,7 @@ Bacteriophage T7 was prepared in Lysogeny broth (LB) medium with poly-L-lysine a
         self.assertFalse(annotated[0]["llm_judge_used"])
         self.assertEqual(annotated[0]["llm_judge_skipped_reason"], "deterministic_clear_rejection")
 
-    def test_llm_downgrade_is_accepted(self):
+    def test_llm_non_material_downgrade_is_recorded_but_not_consumed(self):
         class FakeResponse:
             def raise_for_status(self):
                 return None
@@ -630,8 +630,11 @@ Bacteriophage P22 establishes lysogeny in Salmonella typhimurium through prophag
 
         self.assertEqual(annotated[0]["deterministic_paper_json_route"], "supports_risk_penalty")
         self.assertTrue(annotated[0]["llm_judge_used"])
-        self.assertEqual(annotated[0]["paper_json_route"], "does_not_address_score_claim")
-        self.assertEqual(annotated[0]["claim_support_quality"], "does_not_support_claim")
+        self.assertEqual(annotated[0]["paper_json_route"], "supports_risk_penalty")
+        self.assertEqual(annotated[0]["claim_support_quality"], "direct_support")
+        self.assertEqual(annotated[0]["llm_paper_json_route"], "does_not_address_score_claim")
+        self.assertFalse(annotated[0]["llm_verdict_consumed"])
+        self.assertEqual(annotated[0]["llm_consumption_status"], "unconsumed_non_material_verdict")
 
     def test_llm_cannot_upgrade_metadata_contaminated_evidence_to_direct(self):
         class FakeResponse:

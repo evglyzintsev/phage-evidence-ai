@@ -305,7 +305,7 @@ Abstract: Phage phi29 is a virulent phage of Bacillus subtilis with no known lys
             })
 
         self.assertEqual(len(trace["records"]), 1)
-        self.assertEqual(trace["records"][0]["evidence_terminal_fate"], "does_not_address")
+        self.assertEqual(trace["records"][0]["evidence_terminal_fate"], "accepted_context_only")
         self.assertEqual(trace["summary"]["exact_identity_survivors_checked"], 1)
 
     def test_trace_uses_reject_route_for_identity_failure(self):
@@ -346,7 +346,7 @@ Abstract: Phage phi29 is a virulent phage of Bacillus subtilis with no known lys
             })
 
         row = trace["records"][0]
-        self.assertEqual(row["final_route"], "reject")
+        self.assertEqual(row["final_route"], "rejected")
         self.assertEqual(row["exact_rejection_reason"], "identity_mismatch_after_fulltext")
 
     def test_controller_backlog_blocks_replan_for_unattempted_exact_fulltext(self):

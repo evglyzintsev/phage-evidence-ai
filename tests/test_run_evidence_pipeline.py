@@ -202,6 +202,26 @@ class RunEvidencePipelineTests(unittest.TestCase):
         self.assertEqual(evidence_need_plan["targeted_fetch_required_count"], 0)
         self.assertEqual(saved_summary["phases"]["compare"]["skipped"], False)
 
+    def test_lifecycle_literature_scope_excludes_marker_network_requests(self):
+        self.assertTrue(
+            run_evidence_pipeline.is_lifecycle_behavior_literature_request({
+                "leaf_claim_id": "T7_LIFECYCLE_BEHAVIOUR",
+                "semantic_domain": "lysogeny_lifestyle",
+            })
+        )
+        self.assertFalse(
+            run_evidence_pipeline.is_lifecycle_behavior_literature_request({
+                "leaf_claim_id": "T7_GENOMIC_LYSOGENY_MARKERS",
+                "semantic_domain": "lysogeny_lifestyle",
+            })
+        )
+        self.assertFalse(
+            run_evidence_pipeline.is_lifecycle_behavior_literature_request({
+                "leaf_claim_id": "T7_AMR_VIRULENCE",
+                "semantic_domain": "amr_virulence",
+            })
+        )
+
     def test_pipeline_skips_low_score_phages_before_audit_and_fetch_plan(self):
         calls = []
 
@@ -537,8 +557,8 @@ class RunEvidencePipelineTests(unittest.TestCase):
         self.assertEqual(plan["targeted_fetch_required_count"], 1)
         self.assertEqual(sample_plan["request_type_counts"]["fetchable_literature_gap"], 4)
         self.assertEqual(sample_plan["request_type_counts"]["pipeline_provenance_gap"], 1)
-        self.assertEqual(sample_plan["request_type_counts"]["manual_review_gap"], 1)
-        self.assertEqual(sample_plan["high_priority_fetchable_request_count"], 4)
+        self.assertEqual(sample_plan["request_type_counts"]["automated_adjudication_gap"], 1)
+        self.assertEqual(sample_plan["high_priority_fetchable_request_count"], 2)
         self.assertEqual(len(sample_plan["non_fetchable_requests"]), 2)
         fetchable = sample_plan["requests"][0]
         self.assertTrue(fetchable["ranking_critical"])
@@ -692,8 +712,9 @@ class RunEvidencePipelineTests(unittest.TestCase):
             plan = run_evidence_pipeline.build_evidence_need_plan(self.make_args(reports, outputs), [score_file])
 
         self.assertEqual(plan["targeted_fetch_required_count"], 0)
-        self.assertEqual(len(plan["skipped_recent_fetch_attempts"]), 1)
-        self.assertEqual(plan["skipped_recent_fetch_attempts"][0]["reason"], "recent_successful_fetch_attempt")
+        # Ranking separators are outside a genomic-safety-only plan, so their
+        # historical fetches are neither scheduled nor counted as cache skips.
+        self.assertEqual(plan["skipped_recent_fetch_attempts"], [])
 
     def test_renderer_regenerates_markdown_without_rerunning_full_audit(self):
         calls = []
@@ -1051,22 +1072,25 @@ class RunEvidencePipelineTests(unittest.TestCase):
             ):
                 summary = run_evidence_pipeline.run_pipeline(args)
 
-        self.assertEqual(len(fetch_plans), 3)
+        self.assertEqual(len(fetch_plans), 8)
         self.assertEqual(fetch_plans[0]["iteration"], 1)
         self.assertEqual(fetch_plans[1]["iteration"], 2)
-        self.assertEqual(fetch_plans[-1]["iteration"], 3)
+        self.assertEqual(fetch_plans[-1]["iteration"], 8)
         query_texts = [
             plan["requests"][0]["suggested_queries"][0]["europe_pmc_query"]
             for plan in fetch_plans
         ]
         self.assertEqual(len(set(query_texts)), len(query_texts))
-        self.assertIn("zero_records_broaden_exact_name_once", fetch_plans[1]["requests"][0]["reason"])
+        self.assertIn(
+            "score_claim_switch_to_exact_phage_annotation_and_lifecycle_strategy",
+            fetch_plans[1]["requests"][0]["reason"],
+        )
         iterative = summary["phases"]["iterative"]
         self.assertTrue(iterative["enabled"])
         self.assertEqual(iterative["iterations_run"], 8)
         self.assertTrue(iterative["adaptive_extension_granted"])
         self.assertTrue(any("zero_records_mandatory_refined_retry" in reason for reason in iterative["adaptive_extension_reasons"]))
-        self.assertEqual(iterative["stop_reason"], "literature_cannot_resolve_claim")
+        self.assertEqual(iterative["stop_reason"], "zero_records_after_retry")
         self.assertTrue(any(row["refined_next_query"] for row in iterative["claim_traces"] if row["iteration_number"] == 1))
 
     def test_score_leaf_strategy_ladder_changes_query_and_action_by_iteration(self):
@@ -1534,7 +1558,7 @@ class RunEvidencePipelineTests(unittest.TestCase):
         sample_plan = plan["samples"][0]
         self.assertEqual(
             {request["semantic_domain"] for request in sample_plan["requests"]},
-            {"amr_virulence", "lysogeny_lifestyle"},
+            {"lysogeny_lifestyle"},
         )
         skipped = next(
             request for request in sample_plan["non_fetchable_requests"]
@@ -1750,7 +1774,16 @@ class RunEvidencePipelineTests(unittest.TestCase):
 
             def fake_triage(_args, record):
                 return {
-                    "decision": "direct_candidate" if record["triggered_by_claim_id"].startswith("T7") else "manual_review_required",
+                    "decision": (
+                        "accepted_resolving_evidence"
+                        if record["triggered_by_claim_id"].startswith("T7")
+                        else "terminal_automated_adjudication_failure"
+                    ),
+                    "final_fate": (
+                        "accepted_resolving_evidence"
+                        if record["triggered_by_claim_id"].startswith("T7")
+                        else "terminal_automated_adjudication_failure"
+                    ),
                     "reason": "borderline routing test",
                     "excerpt": record["abstract"],
                     "model": "qwen3:8b",
@@ -1770,20 +1803,24 @@ class RunEvidencePipelineTests(unittest.TestCase):
         self.assertEqual(phase["llm_triage_calls_planned"], 2)
         self.assertEqual(phase["llm_triage_calls_attempted"], 2)
         self.assertEqual(phase["llm_triage_to_finalist"], 0)
-        self.assertEqual(phase["llm_triage_to_manual_review"], 1)
+        self.assertEqual(phase["llm_triage_to_automated_terminal"], 1)
         self.assertEqual(phase["llm_triage_to_rejected"], 0)
         self.assertEqual(phase["llm_triage_skip_reason"], "llm_triage_budget_exhausted")
         self.assertTrue(all(item["confidence_delta_allowed"] is False for item in phase["items"]))
         self.assertTrue(all(item["ambiguity_type"] == "exact_canonical_name_ambiguity" for item in phase["items"]))
         self.assertEqual(
             {item["route_after_triage"] for item in phase["items"] if item["llm_status"] == "ok"},
-            {"candidate_for_reaudit", "manual_review"},
+            {"candidate_for_reaudit", "technical_failure"},
         )
-        direct = next(item for item in phase["items"] if item.get("llm_triage_decision") == "direct_candidate")
+        direct = next(
+            item for item in phase["items"]
+            if item.get("llm_triage_decision")
+            == "accepted_resolving_evidence"
+        )
         self.assertIsNone(direct["terminal_result"])
         self.assertEqual(sum(item["llm_status"] == "ok" for item in phase["items"]), 2)
 
-    def test_literature_90_precision_profile_fetches_contradictions_for_marker_absence_claims(self):
+    def test_literature_90_routes_genomic_screens_separately_from_lifecycle_literature(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             reports = base / "reports"
@@ -1802,10 +1839,10 @@ class RunEvidencePipelineTests(unittest.TestCase):
         requests = plan["samples"][0]["requests"]
         self.assertEqual(
             {request["semantic_domain"] for request in requests},
-            {"amr_virulence", "lysogeny_lifestyle"},
+            {"lysogeny_lifestyle"},
         )
         self.assertTrue(any(
-            "detected present risk" in str(query.get("query_text") or query.get("europe_pmc_query") or "")
+            "lytic" in str(query.get("query_text") or query.get("europe_pmc_query") or "").lower()
             for request in requests
             for query in request.get("suggested_queries") or []
         ))
@@ -1864,13 +1901,15 @@ class RunEvidencePipelineTests(unittest.TestCase):
         self.assertEqual(database_leaf_ids, {
             "T7_AMR_VIRULENCE",
             "T7_GENOMIC_LYSOGENY_MARKERS",
-            "T7_LIFECYCLE_BEHAVIOUR",
         })
         literature_leaf_ids = {
             request["leaf_claim_id"]
             for request in plan["samples"][0]["requests"]
         }
-        self.assertEqual(literature_leaf_ids, database_leaf_ids)
+        self.assertEqual(literature_leaf_ids, {
+            "T7_GENOMIC_LYSOGENY_MARKERS",
+            "T7_LIFECYCLE_BEHAVIOUR",
+        })
 
     def test_audit_integrity_phase_runs_strict_verifier(self):
         args = self.make_args(

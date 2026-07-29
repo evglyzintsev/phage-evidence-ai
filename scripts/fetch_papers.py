@@ -193,6 +193,7 @@ def has_any(text: str, keywords):
 
 LIFESTYLE_DIRECTNESS_TERMS = (
     "strictly lytic", "obligately lytic", "virulent phage",
+    "lytic cycle", "lytic-cycle", "lytic lifecycle", "lytic life cycle",
     "no known lysogenic cycle", "temperate", "lysogenic", "lysogeny",
     "prophage", "integrase", "repressor", "carrier state", "pseudolysogeny",
 )
@@ -524,7 +525,11 @@ def load_query_plan(query_plan: Path, max_queries_per_claim: int = 5, priorities
                 label_suffix = idx
             if not epmc_query:
                 continue
-            if identity_terms:
+            identity_filter_mode = (
+                query.get("identity_filter_mode")
+                if isinstance(query, dict) else None
+            )
+            if identity_terms and identity_filter_mode != "already_scoped":
                 identity_filter = " OR ".join(f'"{term}"' for term in identity_terms)
                 epmc_query = f"({epmc_query}) AND ({identity_filter})"
                 pubmed_query = f"({pubmed_query}) AND ({identity_filter})"
@@ -564,6 +569,7 @@ def load_query_plan(query_plan: Path, max_queries_per_claim: int = 5, priorities
                     query.get("required_domain") if isinstance(query, dict) else None
                 ) or request.get("required_domain") or request.get("evidence_domain"),
                 "strategy_class": strategy_class,
+                "identity_filter_mode": identity_filter_mode,
                 "normalized_query_hash": (
                     query.get("normalized_query_hash") if isinstance(query, dict) else None
                 ),
@@ -2436,12 +2442,18 @@ def validate_record_metadata(record, metadata_registry=None):
     for token in _metadata_identity_tokens(record):
         entry = metadata_registry.setdefault(token, {"snapshot": snapshot, "records": []})
         prior = entry.get("snapshot") or {}
+        token_conflict_fields = set()
         for field in METADATA_FIELDS:
             current_value = snapshot.get(field)
             prior_value = prior.get(field)
             if current_value and prior_value and current_value != prior_value:
-                conflict_fields.add(field)
-        conflicting_records.extend(entry.get("records") or [])
+                token_conflict_fields.add(field)
+        conflict_fields.update(token_conflict_fields)
+        # A repeated PMID/PMCID/DOI is normally a duplicate occurrence, not
+        # a conflict. Only propagate the fail-closed conflict state to prior
+        # records when at least one populated metadata field actually differs.
+        if token_conflict_fields:
+            conflicting_records.extend(entry.get("records") or [])
         if not entry.get("records"):
             entry["snapshot"] = snapshot
         entry.setdefault("records", []).append(record)

@@ -62,6 +62,27 @@ class EvidenceAuditHardeningTests(unittest.TestCase):
         evidence_audit._LLM_JUDGE_READY_MODELS.clear()
         evidence_audit.reset_llm_run_resource_state()
 
+    def test_chunk_manifest_uses_configured_cache_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            evidence_file = root / "paper.txt"
+            evidence_file.write_text("lifecycle evidence", encoding="utf-8")
+            configured_cache = root / "configured-cache"
+            with patch.object(evidence_audit, "CACHE_DIR", configured_cache):
+                manifest = evidence_audit.write_chunk_manifest(
+                    [evidence_file],
+                    [{
+                        "source_path": str(evidence_file),
+                        "chunk_id": "chunk-1",
+                    }],
+                )
+
+            self.assertEqual(
+                manifest,
+                configured_cache / "evidence_chunks" / "manifest.json",
+            )
+            self.assertTrue(manifest.exists())
+
     def test_direct_amr_virulence_screening_supports_absence_claim(self):
         screening = chunk(
             "Genome_analysis_of_bacteriophage_T7_safety.txt",
@@ -191,7 +212,9 @@ Genome analysis of bacteriophage T7 found no antibiotic resistance genes, virule
             )
 
         self.assertTrue(result["llm_judge_used"])
-        self.assertTrue(result["llm_verdict_consumed"])
+        self.assertFalse(result["llm_verdict_consumed"])
+        self.assertFalse(result["llm_scientific_judgment_accepted"])
+        self.assertIsNone(result["llm_durable_consumer"])
         post.assert_called_once()
 
     def test_judge_accepts_public_does_not_address_verdict(self):
@@ -385,7 +408,7 @@ Genome analysis of bacteriophage T7 found no antibiotic resistance genes, virule
         self.assertNotIn('"<', prompt)
         self.assertIn("Never write ellipses", prompt)
 
-    def test_consumed_final_judge_verdict_is_persisted_and_constrains_route(self):
+    def test_unconsumed_final_judge_verdict_is_persisted_without_constraining_route(self):
         class FakeResponse:
             def raise_for_status(self):
                 return None
@@ -443,9 +466,11 @@ Genome analysis of bacteriophage T7 found no antibiotic resistance genes, virule
 
         persisted = result["paper_json_consistency"]["evidence"][0]
         self.assertTrue(persisted["llm_judge_used"])
-        self.assertTrue(persisted["llm_verdict_consumed"])
+        self.assertFalse(persisted["llm_verdict_consumed"])
+        self.assertFalse(persisted["llm_scientific_judgment_accepted"])
+        self.assertIsNone(persisted["llm_durable_consumer"])
         self.assertEqual(persisted["llm_evidence_verdict"], "does_not_validate_reported_claim")
-        self.assertEqual(result["paper_json_consistency"]["status"], "does_not_address")
+        self.assertEqual(result["paper_json_consistency"]["status"], "partially_supports")
         self.assertTrue(result["manual_review_required"])
 
     def test_llm_judge_cache_reuses_exact_same_claim_chunk_model(self):

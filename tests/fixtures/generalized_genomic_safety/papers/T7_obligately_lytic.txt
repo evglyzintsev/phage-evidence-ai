@@ -1,0 +1,17 @@
+Evidence scope: sample_specific
+Database: PubMed Central
+Title: Gene product 0.4 increases bacteriophage T7 competitiveness by inhibiting host cell division
+Journal: Proceedings of the National Academy of Sciences of the United States of America
+Year: 2013
+DOI: 10.1073/pnas.1314096110
+PMID: 24218612
+PMCID: PMC3845191
+Source: PubMed Central
+Triggered by claim id: T7_LIFECYCLE_BEHAVIOUR
+Triggered by claim type: lysogeny_lifestyle
+Evidence need: exact_candidate_lifecycle_behaviour
+Abstract sufficiency: sufficient_for_claim
+PDF required: False
+
+Passage:
+T7 is a virulent phage which, upon infection of its host Escherichia coli, produces over 100 progeny phage per host in less than 25 minutes. It is an obligatory lytic phage, meaning that a successful phage growth cycle always results in lysis of the host.

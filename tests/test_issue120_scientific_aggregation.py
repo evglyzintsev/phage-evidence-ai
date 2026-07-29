@@ -368,8 +368,8 @@ ORIGIN
             "claim_direction": "absence",
             "synonyms": ["lysogeny", "temperate"],
         })
-        self.assertIn('"obligatory lytic"', queries[0])
-        self.assertIn("detected present risk", queries[1])
+        self.assertIn('"lytic cycle"[Title/Abstract]', queries[0]["pubmed_query"])
+        self.assertIn("virulent[Title/Abstract]", queries[1]["pubmed_query"])
 
     def test_semantic_duplicate_slot_is_suppressed_not_pending(self):
         slot_id = "T7_A::external_literature_route::iteration-2::position-2::duplicate"
@@ -439,7 +439,15 @@ ORIGIN
                 self.assertTrue(any("FUTURE_SCHEMA_TRAIT" in claim for claim in verdict["material_score_claim_ids"]))
                 self.assertEqual(verdict["score_consistency_verdict"], "potentially_inconsistent_with_external_evidence")
                 self.assertFalse(verdict["classification_target_achieved"])
-                self.assertTrue(verdict["partial_external_assessment"])
+                self.assertFalse(verdict["partial_external_assessment"])
+                self.assertTrue(verdict["external_assessment_complete"])
+                self.assertTrue(verdict["scientific_validation_complete"])
+                self.assertFalse(
+                    verdict["positive_external_validation_achieved"]
+                )
+                self.assertGreater(
+                    verdict["directional_assessment_confidence"], 0.0
+                )
             self.assertEqual(len(results), len(candidates))
 
 

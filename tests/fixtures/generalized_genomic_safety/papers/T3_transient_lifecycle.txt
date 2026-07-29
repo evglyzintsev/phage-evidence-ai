@@ -1,0 +1,17 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: SAMase of Bacteriophage T3 Inactivates Escherichia coli's Methionine S-Adenosyltransferase by Forming Heteropolymers
+Journal: mBio
+Year: 2021
+DOI: 10.1128/mBio.01242-21
+PMID: 34340545
+PMCID: PMC8406200
+Source: PubMed
+Triggered by claim id: T3_LIFECYCLE_BEHAVIOUR
+Triggered by claim type: lysogeny_lifestyle
+Evidence need: exact_candidate_lifecycle_behaviour
+Abstract sufficiency: sufficient_for_claim
+PDF required: False
+
+Abstract:
+Maintenance of the phage genome in a fully unmethylated state has a profound effect on the infection strategy. It allows T3 to shift from a lytic infection under normal growth conditions to a transient lysogenic infection under glucose starvation.

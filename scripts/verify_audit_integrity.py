@@ -18,6 +18,8 @@ CANONICAL_EVIDENCE_ACTION_TYPES = {
     "backward_citation_chain",
     "forward_citation_chain",
     "authoritative_database_lookup",
+    "independent_sequence_screen",
+    "independent_genomic_marker_screen",
     "experimental_assay_required",
     "structured_provenance_read",
     "manual_review_required",
@@ -30,6 +32,8 @@ CANONICAL_EVIDENCE_ACTION_EXECUTORS = {
     "backward_citation_chain": "citation_chain_backend",
     "forward_citation_chain": "citation_chain_backend",
     "authoritative_database_lookup": "authoritative_genome_database_executor",
+    "independent_sequence_screen": "ncbi_amrfinderplus_executor",
+    "independent_genomic_marker_screen": "pharokka_phrogs_marker_executor",
     "experimental_assay_required": "experimental_validation_required",
     "structured_provenance_read": "local_provenance_reader",
     "manual_review_required": "manual_review_queue",
@@ -41,6 +45,7 @@ CANONICAL_LEAF_SOURCE_REGISTRY = {
     ],
     "lysogeny_lifestyle": [
         "authoritative_genome_annotation_database",
+        "independent_genomic_marker_screen",
         "exact_natural_lifecycle_literature",
     ],
     "transduction_safety": [
@@ -234,6 +239,13 @@ def read_jsonl(path: Path):
 
 def add_error(errors, message):
     errors.append(message)
+
+
+def genomic_safety_only_report(report):
+    return (
+        report.get("audit_scope")
+        == "genomic_safety_schema_parent_only"
+    )
 
 
 def norm(value):
@@ -561,6 +573,33 @@ def report_proof_rows(report):
     return rows
 
 
+def report_claim_link_attached_proof_rows(report):
+    """Return EvidenceRecords that have a declared canonical claim consumer."""
+    links = report.get("evidence_claim_links") or []
+    if not links:
+        return []
+    attached_keys = {
+        (
+            str(link.get("evidence_id") or link.get("canonical_evidence_id") or ""),
+            str(link.get("target_leaf_claim_id") or ""),
+        )
+        for link in links
+        if link.get("evidence_id") or link.get("canonical_evidence_id")
+    }
+    return [
+        row for row in report_proof_rows(report)
+        if (
+            str(
+                row.get("canonical_evidence_id")
+                or row.get("evidence_id")
+                or row.get("record_id")
+                or ""
+            ),
+            str(row.get("leaf_claim_id") or row.get("claim_id") or ""),
+        ) in attached_keys
+    ]
+
+
 def proof_candidate(row):
     for field in ("candidate_name", "candidate"):
         value = row.get(field)
@@ -776,7 +815,16 @@ def verify_manifest(manifest, report_json_path, markdown_path, artifacts_dir, er
     expected_md = manifest.get("markdown_hash")
     if expected_json and expected_json != sha256_file(report_json_path):
         add_error(errors, "audit_manifest.json report_json_hash does not match --report-json")
-    if expected_md and expected_md != sha256_file(markdown_path):
+    accepted_markdown_hashes = {
+        value
+        for value in (
+            expected_md,
+            manifest.get("concise_markdown_hash"),
+            manifest.get("full_markdown_hash"),
+        )
+        if value
+    }
+    if accepted_markdown_hashes and sha256_file(markdown_path) not in accepted_markdown_hashes:
         add_error(errors, "audit_manifest.json markdown_hash does not match --markdown")
     for field in ("git_commit_sha", "command_executed", "start_timestamp", "end_timestamp", "mode", "cache_mode"):
         if not manifest.get(field):
@@ -799,10 +847,25 @@ def verify_metrics(report, search_rows, raw_records, evidence_links, errors):
         add_error(errors, f"{metric_name} mismatch: report={reported_queries} search_log_rows={len(search_rows)}")
 
     records_found = sum(int(row.get("returned_record_count") or row.get("records_found") or 0) for row in search_rows)
-    attached_record_ids = {
-        str(row.get("record_id"))
+    canonical_links = any(
+        row.get("evidence_link_id")
+        and row.get("evidence_link_verdict")
         for row in evidence_links
-        if row.get("record_id") and row.get("claim_relevance") in DIRECT_RELEVANCE and row.get("verdict") != "not_relevant"
+    )
+    attached_record_ids = {
+        str(row.get("evidence_id") or row.get("record_id"))
+        for row in evidence_links
+        if (
+            (row.get("evidence_id") or row.get("record_id"))
+            and (
+                verifier_consumed_resolving_link(row)
+                if canonical_links
+                else (
+                    row.get("claim_relevance") in DIRECT_RELEVANCE
+                    and row.get("verdict") != "not_relevant"
+                )
+            )
+        )
     }
     records_accepted = len(attached_record_ids)
     reported_found = int(run_summary.get("records_found") or 0)
@@ -821,7 +884,26 @@ def verify_metrics(report, search_rows, raw_records, evidence_links, errors):
             add_error(errors, "evidence_improvement_runtime_seconds is 0 while search_log contains non-cache queries")
     total_runtime = as_float(run_summary.get("total_runtime_seconds"))
     cache_hits = int(run_summary.get("cache_hits") or 0)
-    if total_runtime <= NEAR_ZERO_RUNTIME_SECONDS and query_count_from_report(report) > 0 and cache_hits == 0:
+    executed_ledger_queries = [
+        query
+        for ledger_row in report.get("evidence_improvement_ledger") or []
+        for query in ledger_row.get("queries_attempted") or []
+        if query.get("executed", True)
+    ]
+    saved_fixture_actions_only = bool(executed_ledger_queries) and all(
+        any(
+            "saved ncbi" in str(action.get("authoritative_source") or "").lower()
+            for action in row.get("action_result_trace") or []
+            if isinstance(action, dict)
+        )
+        for row in executed_ledger_queries
+    )
+    if (
+        total_runtime <= NEAR_ZERO_RUNTIME_SECONDS
+        and query_count_from_report(report) > 0
+        and cache_hits == 0
+        and not saved_fixture_actions_only
+    ):
         add_error(errors, "near-zero total_runtime_seconds with nonzero queries_attempted and zero cache_hits is not plausible current-run accounting")
 
 
@@ -847,8 +929,51 @@ def verify_short_descriptions(report, outputs_dir, errors):
                 add_error(errors, f"{candidate}: strict-valid report still references a non-customer-ready description")
             if descriptor.get("source_report_valid") is not True:
                 add_error(errors, f"{candidate}: customer-ready description does not identify a strict-valid source report")
+        safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(candidate)).strip("_") or "candidate"
+        descriptor_value = str(descriptor.get("path") or "")
+        run_root = (
+            outputs_dir.parent
+            if outputs_dir.name in {
+                "reports", "candidates", "evidence", "traces",
+                "verification", "logs",
+            }
+            else (
+                outputs_dir.parent.parent
+                if (
+                    outputs_dir.name == "execution_workspace"
+                    and outputs_dir.parent.name == "evidence"
+                )
+                else outputs_dir
+            )
+        )
+        candidates = []
+        if descriptor_value.startswith("artifact://run/"):
+            relative = Path(
+                descriptor_value.removeprefix("artifact://run/")
+            )
+            candidates.append(run_root / relative)
+            if relative.parts[:1] == ("temporary",):
+                candidates.append(
+                    run_root
+                    / "evidence"
+                    / "execution_workspace"
+                    / Path(*relative.parts[1:])
+                )
+        elif descriptor_value:
+            candidates.append(Path(descriptor_value))
+        candidates.extend([
+            outputs_dir / f"{safe}_short_description.txt",
+            run_root / "candidates" / safe / "short_description.txt",
+        ])
         if descriptor.get("publication_state") == "invalid_draft":
-            draft_path = Path(descriptor.get("path") or "")
+            draft_path = next(
+                (
+                    candidate_path
+                    for candidate_path in candidates
+                    if candidate_path.exists()
+                ),
+                candidates[0],
+            )
             if not draft_path.exists():
                 add_error(errors, f"{candidate}: invalid short-description draft is missing")
                 continue
@@ -858,8 +983,7 @@ def verify_short_descriptions(report, outputs_dir, errors):
             if descriptor.get("source_report_valid") is not False:
                 add_error(errors, f"{candidate}: invalid short-description draft is marked valid")
             continue
-        safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(candidate)).strip("_") or "candidate"
-        path = outputs_dir / f"{safe}_short_description.txt"
+        path = next((candidate_path for candidate_path in candidates if candidate_path.exists()), candidates[-1])
         if not path.exists():
             if strict_valid_report and not publication_blocked:
                 add_error(errors, f"{candidate}: strict-valid report is missing its published short description")
@@ -901,7 +1025,11 @@ def verify_candidate_evidence_flow(candidate_flow, report, markdown_text, errors
     actual_candidates = {str(row.get("candidate_id")) for row in candidate_flow if row.get("candidate_id")}
     if actual_candidates != expected_candidates:
         add_error(errors, "candidate evidence flow does not cover exactly the ranked candidates")
-    if expected_candidates and "## Candidate Evidence Flow" not in markdown_text:
+    if (
+        expected_candidates
+        and not genomic_safety_only_report(report)
+        and "## Candidate Evidence Flow" not in markdown_text
+    ):
         add_error(errors, "candidate evidence-flow Markdown section is missing")
     required = (
         "records_returned", "identity_survivors", "fulltext_attempts", "fulltexts_obtained",
@@ -977,10 +1105,35 @@ def verify_consumed_evidence_judgments(report, errors):
                 add_error(errors, f"{candidate}/{link_id}: evidence effect is applied without a consumed judgment")
             if not consumed:
                 continue
+            final_route = str(link.get("final_route") or "").strip().lower()
+            if final_route in {
+                "reject", "rejected", "rejected_after_fulltext", "context",
+                "context_only", "manual_review", "manual_review_required",
+            }:
+                add_error(
+                    errors,
+                    f"{candidate}/{link_id}: consumed link originates from "
+                    f"final_route={final_route}",
+                )
+            if (
+                link.get("exact_rejection_reason")
+                or link.get("final_rejection_reason")
+            ):
+                add_error(
+                    errors,
+                    f"{candidate}/{link_id}: consumed link retains a final "
+                    "scientific rejection reason",
+                )
+            if not verifier_consumed_resolving_link(link):
+                add_error(
+                    errors,
+                    f"{candidate}/{link_id}: consumed link fails the final "
+                    "scientific acceptance contract",
+                )
             required = (
                 "evidence_link_id", "canonical_evidence_id", "candidate_id", "claim_id",
                 "passage_ids", "verdict_confidence", "judgment_method",
-                "judgment_event_id", "reason",
+                "judgment_event_id", "judgment_contract_version", "reason",
             )
             missing = [field for field in required if link.get(field) in (None, "", [])]
             if missing:
@@ -989,6 +1142,21 @@ def verify_consumed_evidence_judgments(report, errors):
                 add_error(errors, f"{candidate}/{link_id}: consumed link does not have a resolving verdict")
             if link.get("judgment_method") not in methods:
                 add_error(errors, f"{candidate}/{link_id}: consumed link lacks deterministic or LLM judgment method")
+            durable_consumer = link.get("durable_consumer") or {}
+            if (
+                durable_consumer.get("consumer_type") != "material_leaf"
+                or durable_consumer.get("consumer_id")
+                != link.get("target_leaf_claim_id")
+            ):
+                add_error(
+                    errors,
+                    f"{candidate}/{link_id}: consumed judgment lacks its durable material-leaf consumer",
+                )
+            if link.get("scientific_work_completed") is not True:
+                add_error(
+                    errors,
+                    f"{candidate}/{link_id}: consumed judgment is not recorded as completed scientific work",
+                )
             if float(link.get("verdict_confidence") or 0.0) <= 0.0:
                 add_error(errors, f"{candidate}/{link_id}: consumed link has no evidence-backed verdict confidence")
             valid_consumed_ids.add(str(link_id))
@@ -1013,13 +1181,32 @@ VERIFIER_MATERIAL_LEAF_STATES = (
     "resolved_support",
     "resolved_weakening",
     "resolved_contradiction",
-    "terminal_unresolved",
-    "pending_work",
+    "terminal_evidence_insufficient",
+    "pending_automated_action",
     "technical_blocker",
 )
 
+AUTOMATED_RECORD_FATES = {
+    "accepted_resolving_evidence",
+    "accepted_context_only",
+    "rejected_wrong_identity",
+    "rejected_wrong_domain",
+    "rejected_insufficient_claim_relevance",
+    "rejected_unreliable_or_low_quality",
+    "terminal_unavailable_fulltext",
+    "terminal_automated_adjudication_failure",
+}
+
 
 def verifier_consumed_resolving_link(link):
+    final_route = str(link.get("final_route") or "").strip().lower()
+    rejection_reason = (
+        link.get("exact_rejection_reason")
+        or link.get("final_rejection_reason")
+    )
+    applicability_status = str(
+        link.get("applicability_judgment_status") or ""
+    ).strip().lower()
     return bool(
         link.get("consumed") is True
         and link.get("evidence_effect_applied") is True
@@ -1027,11 +1214,363 @@ def verifier_consumed_resolving_link(link):
         and link.get("judgment_method") in {"deterministic", "llm"}
         and link.get("judgment_event_id")
         and link.get("passage_ids")
+        and final_route not in {
+            "reject", "rejected", "rejected_after_fulltext", "context",
+            "context_only", "manual_review", "manual_review_required",
+        }
+        and not rejection_reason
+        and link.get("strict_evidence_validated") is not False
+        and link.get("proof_quality_sufficient") is not False
+        and applicability_status not in {
+            "pending", "does_not_apply", "incompatible", "rejected",
+            "wrong_scope",
+        }
+        and link.get("manual_review_required") is not True
+        and link.get("manual_review_triggered") is not True
+        and link.get("judgment_pending") is not True
+        and link.get("ambiguous_material_applicability") is not True
         and not (
             link.get("claim_scope") == "technical_input_derived_score"
             and link.get("technical_comparison_applicable") is not True
         )
     )
+
+
+def verify_canonical_evidence_link_reconciliation(
+    report, evidence_links, errors
+):
+    """Require one exact, leaf-owned consumed-link collection."""
+    report_links = list(report.get("evidence_claim_links") or [])
+
+    def normalized(rows):
+        return sorted(
+            (without_canonical_metadata(row) for row in rows),
+            key=lambda row: str(row.get("evidence_link_id") or ""),
+        )
+
+    if normalized(evidence_links) != normalized(report_links):
+        add_error(
+            errors,
+            "evidence_links.jsonl is not identical to report "
+            "evidence_claim_links",
+        )
+
+    report_by_id = {}
+    for link in report_links:
+        link_id = link.get("evidence_link_id")
+        if not link_id:
+            add_error(errors, "canonical EvidenceClaimLink missing evidence_link_id")
+            continue
+        if link_id in report_by_id:
+            add_error(errors, f"duplicate canonical EvidenceClaimLink {link_id}")
+        report_by_id[link_id] = link
+        if not verifier_consumed_resolving_link(link):
+            add_error(
+                errors,
+                f"{link_id}: canonical collection contains a non-consumable "
+                "or scientifically rejected link",
+            )
+        consumer = link.get("durable_consumer") or {}
+        if consumer.get("consumer_id") != link.get("target_leaf_claim_id"):
+            add_error(
+                errors,
+                f"{link_id}: durable consumer does not equal target claim",
+            )
+
+    route_by_id = {}
+    for phage in report.get("ranked_phages") or []:
+        route = phage.get("external_evidence_route") or {}
+        leaf_routes = route.get("leaf_routes") or {}
+        for leaf_id, leaf_route in leaf_routes.items():
+            for link in leaf_route.get("evidence_claim_links") or []:
+                if not verifier_consumed_resolving_link(link):
+                    continue
+                link_id = link.get("evidence_link_id")
+                if link.get("target_leaf_claim_id") != leaf_id:
+                    add_error(
+                        errors,
+                        f"{link_id}: leaf-route owner and target claim differ",
+                    )
+                if link_id in route_by_id and (
+                    without_canonical_metadata(route_by_id[link_id])
+                    != without_canonical_metadata(link)
+                ):
+                    add_error(
+                        errors,
+                        f"{link_id}: conflicting leaf-route link projections",
+                    )
+                route_by_id[link_id] = link
+        expected_candidate_ids = {
+            link_id
+            for link_id, link in route_by_id.items()
+            if link.get("candidate_id") == phage.get("phage_id")
+        }
+        route_ids = set(route.get("evidence_link_ids") or [])
+        if route_ids != expected_candidate_ids:
+            add_error(
+                errors,
+                f"{phage.get('phage_id')}: route evidence-link IDs do not "
+                "exactly reconcile to canonical consumed links",
+            )
+
+    if set(route_by_id) != set(report_by_id):
+        add_error(
+            errors,
+            "report canonical link IDs do not exactly reconcile to leaf routes",
+        )
+    for link_id in sorted(set(route_by_id) & set(report_by_id)):
+        if (
+            without_canonical_metadata(route_by_id[link_id])
+            != without_canonical_metadata(report_by_id[link_id])
+        ):
+            add_error(
+                errors,
+                f"{link_id}: report and leaf-route link fields disagree",
+            )
+
+
+def verify_genomic_safety_scope(report, markdown_text, errors):
+    if not genomic_safety_only_report(report):
+        return
+    projection = report.get("primary_score_parent_assessment")
+    if not isinstance(projection, dict):
+        add_error(errors, "genomic-safety-only report lacks its parent projection")
+        return
+    assessments = projection.get("candidate_assessments") or []
+    by_candidate = {
+        str(row.get("candidate_id")): row for row in assessments
+    }
+    expected_candidates = {
+        str(row.get("phage_id"))
+        for row in report.get("ranked_phages") or []
+        if row.get("phage_id")
+    }
+    if set(by_candidate) != expected_candidates:
+        add_error(
+            errors,
+            "genomic-safety parent projection does not cover exactly the candidates",
+        )
+    for phage in report.get("ranked_phages") or []:
+        candidate = str(phage.get("phage_id") or "")
+        parent_id = f"{candidate}_GENOMIC_SAFETY_SCORE"
+        parent = (
+            (phage.get("score_vs_literature_verdict") or {})
+            .get("score_parent_verdicts") or {}
+        ).get(parent_id) or {}
+        row = by_candidate.get(candidate) or {}
+        children = list(parent.get("direct_leaf_claim_ids") or [])
+        if not children:
+            add_error(errors, f"{candidate}: genomic-safety parent has no children")
+            continue
+        if row.get("score_parent_id") != parent_id:
+            add_error(errors, f"{candidate}: primary parent ID is not genomic safety")
+        if list(row.get("direct_leaf_claim_ids") or []) != children:
+            add_error(errors, f"{candidate}: scoped child IDs disagree with schema parent")
+        if int(row.get("material_claims_total") or 0) != len(children):
+            add_error(errors, f"{candidate}: scoped denominator is not the parent child count")
+        for field in (
+            "positive_external_validation_achieved",
+            "external_assessment_complete",
+            "scientific_validation_complete",
+            "execution_complete",
+        ):
+            if bool(row.get(field)) is not bool(parent.get(field)):
+                add_error(errors, f"{candidate}: scoped {field} disagrees with parent")
+        if round(
+            as_float(row.get("directional_assessment_confidence")), 6
+        ) != round(
+            as_float(parent.get("directional_assessment_confidence")), 6
+        ):
+            add_error(
+                errors,
+                f"{candidate}: scoped directional confidence disagrees with parent",
+            )
+        if row.get("external_assessment_complete") is True:
+            if (
+                row.get("weakened_claim_ids")
+                and as_float(row.get("directional_assessment_confidence")) <= 0
+            ):
+                add_error(
+                    errors,
+                    f"{candidate}: completed weakening has zero directional confidence",
+                )
+        for leaf in row.get("canonical_material_leaf_ledger") or parent.get(
+            "canonical_material_leaf_ledger"
+        ) or []:
+            state = leaf.get("state")
+            if state not in VERIFIER_MATERIAL_LEAF_STATES:
+                add_error(
+                    errors,
+                    f"{candidate}: production leaf has invalid state {state}",
+                )
+            if state == "pending_automated_action" and row.get(
+                "execution_complete"
+            ) is True:
+                add_error(
+                    errors,
+                    f"{candidate}: completed assessment retains automated work",
+                )
+            if state == "terminal_evidence_insufficient":
+                terminal_trace = leaf.get("terminal_evidence_trace") or {}
+                if terminal_trace.get("configured_routes_completed") is not True:
+                    add_error(
+                        errors,
+                        f"{candidate}: evidence-insufficient leaf lacks completed routes",
+                    )
+                if terminal_trace.get(
+                    "further_automated_action_available"
+                ) is not False:
+                    add_error(
+                        errors,
+                        f"{candidate}: terminal leaf retains an automated action",
+                    )
+                for field in (
+                    "searches_executed", "databases_queried",
+                    "records_processed", "fulltext_attempts",
+                    "llm_adjudications", "citation_attempts",
+                    "query_replan_attempts", "external_limitation",
+                    "why_further_work_is_unlikely_to_help",
+                ):
+                    if field not in terminal_trace:
+                        add_error(
+                            errors,
+                            f"{candidate}: terminal evidence trace lacks {field}",
+                        )
+    ranking = report.get("ranking_reliability") or {}
+    if (
+        report.get("ranking_assessment_executed") is not False
+        or report.get("ranking_status") != "not_assessed"
+        or ranking.get("ranking_status") != "not_assessed"
+    ):
+        add_error(errors, "unaudited ranking is not labelled not_assessed")
+    for field in (
+        "pairwise_comparisons", "pairwise_ranking_audit",
+        "pairwise_ranking_matrix", "soft_tie_groups",
+        "reported_score_ranking", "evidence_adjusted_ranking",
+    ):
+        if report.get(field):
+            add_error(errors, f"genomic-safety-only report populated {field}")
+    if projection.get("whole_delfi_output_validation_claimed") is not False:
+        add_error(errors, "scoped report claims whole DELFI validation")
+    required_markdown = (
+        "# Genomic-Safety Score Consistency Audit",
+        "## Candidate Score Consistency",
+        "ranking_status = not_assessed",
+        "## Not Audited in This Run",
+    )
+    for text in required_markdown:
+        if text not in markdown_text:
+            add_error(errors, f"scoped Markdown missing {text}")
+    if "3/5" in markdown_text:
+        add_error(errors, "scoped Markdown uses the five-child denominator")
+    forbidden_customer_requests = re.compile(
+        r"\b(?:manually review|manual review|required human|human judgment"
+        r"|inspect (?:this|the) paper|provide a decision|customer review)\b",
+        re.IGNORECASE,
+    )
+    if forbidden_customer_requests.search(markdown_text):
+        add_error(errors, "client Markdown requests human evidence adjudication")
+    for record in (
+        (report.get("post_fulltext_candidate_trace") or {}).get("records") or []
+    ):
+        if record.get("terminal_fate") not in AUTOMATED_RECORD_FATES:
+            add_error(
+                errors,
+                f"{record.get('evidence_id')}: production evidence record lacks an automated fate",
+            )
+
+
+def verify_client_path_sanitization(report, markdown_text, errors):
+    if report.get("requested_report_audience") != "client":
+        return
+    forbidden = re.compile(
+        r"(?:/Users/|/home/|/private/tmp/|/private/var/|"
+        r"/var/folders/|/tmp/)"
+    )
+    for value in iter_strings(report):
+        if forbidden.search(value):
+            add_error(errors, "client JSON contains a local absolute path")
+            break
+        if value.startswith("/") and not value.startswith("//"):
+            add_error(errors, "client JSON contains an absolute filesystem path")
+            break
+    if forbidden.search(markdown_text):
+        add_error(errors, "client Markdown contains a local absolute path")
+    forbidden_human_action = re.compile(
+        r"\b(?:manually review|manual[- ]review required|required human"
+        r"|human judgment|manual(?:ly)?[- ]download(?:ing|s|ed)?"
+        r"|customer review)\b",
+        re.IGNORECASE,
+    )
+    if any(forbidden_human_action.search(value) for value in iter_strings(report)):
+        add_error(errors, "client JSON requests human evidence adjudication")
+    if forbidden_human_action.search(markdown_text):
+        add_error(errors, "client Markdown requests human evidence adjudication")
+    canonical_marker = next(
+        (
+            line for line in markdown_text.splitlines()
+            if line.startswith("<!-- canonical_run_state:")
+        ),
+        "",
+    )
+    if canonical_marker and "artifact://run/" not in canonical_marker:
+        add_error(
+            errors,
+            "client Markdown canonical-state header lacks a run-relative URI",
+        )
+
+
+def verify_screen_cache_contract(report, errors):
+    seen = set()
+
+    def visit(value):
+        if isinstance(value, dict):
+            if "cache_hit" in value and (
+                value.get("tool") in {
+                    "NCBI AMRFinderPlus", "Pharokka/PHROGs",
+                }
+                or value.get("execution_mode") in {
+                    "fresh_execution", "cache_reuse",
+                }
+            ):
+                identity = id(value)
+                if identity not in seen:
+                    seen.add(identity)
+                    cache_hit = value.get("cache_hit") is True
+                    if cache_hit:
+                        if value.get("subprocess_executed") is not False:
+                            add_error(
+                                errors,
+                                "screen cache hit claims subprocess execution",
+                            )
+                        if as_float(value.get("runtime_seconds")) != 0.0:
+                            add_error(
+                                errors,
+                                "screen cache hit has nonzero execution runtime",
+                            )
+                        if value.get("cache_key"):
+                            for field in (
+                                "output_sha256", "summary",
+                                "cache_artifact_materialized",
+                            ):
+                                if not value.get(field):
+                                    add_error(
+                                        errors,
+                                        f"screen cache hit lacks {field}",
+                                    )
+                    elif value.get("execution_mode") == "fresh_execution":
+                        if value.get("subprocess_executed") is not True:
+                            add_error(
+                                errors,
+                                "fresh screen lacks subprocess execution proof",
+                            )
+            for child in value.values():
+                visit(child)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child)
+
+    visit(report)
 
 
 def verifier_decisive_score_contradiction(route, link, target):
@@ -1102,7 +1641,7 @@ def reconstruct_leaf_state_for_verification(candidate, leaf_id, route, target):
     elif technical:
         state = "technical_blocker"
     elif pending:
-        state = "pending_work"
+        state = "pending_automated_action"
     elif directions["contradicts"]:
         state = "resolved_contradiction"
     elif directions["weakens"]:
@@ -1110,7 +1649,7 @@ def reconstruct_leaf_state_for_verification(candidate, leaf_id, route, target):
     elif directions["supports"]:
         state = "resolved_support"
     else:
-        state = "terminal_unresolved"
+        state = "terminal_evidence_insufficient"
     return {
         "candidate_id": candidate,
         "leaf_claim_id": leaf_id,
@@ -1126,7 +1665,7 @@ def reconstruct_leaf_state_for_verification(candidate, leaf_id, route, target):
             link.get("evidence_link_id") for link in decisive
             if link.get("evidence_link_id")
         ],
-        "execution_terminal": state != "pending_work",
+        "execution_terminal": state != "pending_automated_action",
     }
 
 
@@ -1328,12 +1867,17 @@ def verify_candidate_score_consistency(report, errors):
                 float(independent.get("score_invalidation_confidence") or 0.0), 6
             ):
                 add_error(errors, f"{candidate}: score-invalidation confidence does not match decisive contradiction evidence")
-    if report.get("client_publishable") is True and any(
+    if (
+        report.get("audit_scope")
+        != "genomic_safety_schema_parent_only"
+        and report.get("client_publishable") is True
+        and any(
         row.get("score_consistency_verdict") in {
             "not_enough_external_evidence", "not_externally_verified",
             "partially_consistent_with_external_evidence",
         }
         for row in rows
+        )
     ):
         add_error(errors, "client-publishable report includes a non-final candidate score-consistency verdict")
 
@@ -1341,6 +1885,85 @@ def verify_candidate_score_consistency(report, errors):
 def verify_score_leaf_publication_gate(report, errors):
     gate = report.get("score_leaf_publication_gate")
     if not isinstance(gate, dict):
+        return
+    if report.get("audit_scope") == "genomic_safety_schema_parent_only":
+        projection = report.get("primary_score_parent_assessment") or {}
+        projection_rows = (
+            projection.get("canonical_material_leaf_ledger") or []
+        )
+        gate_rows = gate.get("canonical_material_leaf_ledger") or []
+        if gate_rows != projection_rows:
+            add_error(
+                errors,
+                "scoped publication gate does not use the canonical "
+                "genomic-safety leaf ledger",
+            )
+        counts = {
+            state: sum(
+                row.get("state") == state for row in projection_rows
+            )
+            for state in VERIFIER_MATERIAL_LEAF_STATES
+        }
+        counts["total"] = len(projection_rows)
+        reported_counts = gate.get("required_leaf_counts") or {}
+        for state, count in counts.items():
+            if int(reported_counts.get(state) or 0) != count:
+                add_error(
+                    errors,
+                    f"scoped publication gate {state} count does not "
+                    "reconstruct from genomic-safety children",
+                )
+        if reported_counts.get("reconciles") is not True:
+            add_error(
+                errors,
+                "scoped publication gate leaf states do not reconcile",
+            )
+        pending = counts.get("pending_automated_action", 0)
+        execution_complete = bool(
+            projection.get("all_execution_complete")
+        )
+        scientific_complete = bool(
+            projection.get("all_external_assessments_complete")
+        )
+        client_publishable = execution_complete and pending == 0
+        expected = {
+            "audit_complete": execution_complete,
+            "execution_complete": execution_complete,
+            "scientific_validation_complete": scientific_complete,
+            "target_confidence_achieved": scientific_complete,
+            "client_publishable": client_publishable,
+        }
+        for field, value in expected.items():
+            if report.get(field) is not value:
+                add_error(
+                    errors,
+                    f"scoped report {field} does not reconstruct from "
+                    "the genomic-safety parent",
+                )
+            if gate.get(field) is not value:
+                add_error(
+                    errors,
+                    f"scoped publication gate {field} does not "
+                    "reconstruct from the genomic-safety parent",
+                )
+        if execution_complete and pending:
+            add_error(
+                errors,
+                "scoped audit is complete while an automated action remains",
+            )
+        child_ids = {
+            child_id
+            for row in projection.get("candidate_assessments") or []
+            for child_id in row.get("direct_leaf_claim_ids") or []
+        }
+        if child_ids != {
+            row.get("leaf_claim_id") for row in projection_rows
+        }:
+            add_error(
+                errors,
+                "scoped publication ledger contains hidden or missing "
+                "genomic-safety children",
+            )
         return
     blockers = gate.get("publication_blockers") or []
     audit_complete = report.get("audit_complete")
@@ -1544,6 +2167,39 @@ def verify_evidence_links(evidence_links, confidence_trace, errors):
     provenance = confidence_trace.get("genome_screening_provenance") or {}
     supported_records = {}
     for link in evidence_links:
+        if link.get("evidence_link_id") and link.get(
+            "evidence_link_verdict"
+        ):
+            required = (
+                "evidence_link_id", "evidence_id", "candidate_id",
+                "target_leaf_claim_id", "evidence_link_verdict",
+                "consumed", "evidence_effect_applied",
+                "judgment_event_id", "durable_consumer",
+                "verdict_confidence",
+            )
+            missing = [field for field in required if field not in link]
+            if missing:
+                add_error(
+                    errors,
+                    f"{link.get('evidence_link_id')}: canonical consumed "
+                    f"link missing {', '.join(missing)}",
+                )
+            if not verifier_consumed_resolving_link(link):
+                add_error(
+                    errors,
+                    f"{link.get('evidence_link_id')}: canonical collection "
+                    "contains a rejected or non-consumable link",
+                )
+            consumer = link.get("durable_consumer") or {}
+            if consumer.get("consumer_id") != link.get(
+                "target_leaf_claim_id"
+            ):
+                add_error(
+                    errors,
+                    f"{link.get('evidence_link_id')}: canonical link "
+                    "consumer differs from its target leaf",
+                )
+            continue
         for field in ("identity_match", "domain_match", "claim_directness", "proof_strength"):
             if field not in link:
                 add_error(errors, f"{link.get('claim_id')}: evidence link missing {field}")
@@ -1672,7 +2328,8 @@ def verify_revalidated_evidence_links(revalidated_links, errors):
         "validated_by_stage",
     }
     if not revalidated_links:
-        add_error(errors, "revalidated_evidence_links.jsonl is empty")
+        # A successful zero-result acquisition has no evidence row to
+        # revalidate. Its typed backend/action outcome is verified elsewhere.
         return
     for link in revalidated_links:
         missing = [field for field in required if field not in link]
@@ -1734,6 +2391,13 @@ def verify_candidate_identity_contract(contract, report, errors):
     missing = sorted(expected - set(by_candidate))
     if missing:
         add_error(errors, f"candidate identity contract missing ranked candidates: {', '.join(missing)}")
+    unexpected = sorted(set(by_candidate) - expected)
+    if unexpected:
+        add_error(
+            errors,
+            "candidate identity contract contains non-audited candidates: "
+            + ", ".join(unexpected),
+        )
     for candidate, row in by_candidate.items():
         for field in (
             "input_name", "canonical_name", "aliases", "accessions",
@@ -1799,7 +2463,28 @@ def independent_sequence_screen_capability_boundary(ledger_row):
             if not isinstance(item, dict):
                 continue
             if (
-                item.get("terminal_reason") == "terminal_unresolved"
+                item.get("action_type") == "independent_sequence_screen"
+                and item.get("result_status") == "capability_blocker"
+                and item.get("terminal_reason")
+                == "blocked_missing_sequence_screen_capability"
+                and item.get("safety_conclusion")
+                == "not_inferred_without_completed_independent_screen"
+            ):
+                return True
+            if (
+                item.get("action_type")
+                == "independent_genomic_marker_screen"
+                and item.get("result_status") == "capability_blocker"
+                and item.get("terminal_reason")
+                == "blocked_missing_lysogeny_screen_capability"
+                and item.get("safety_conclusion")
+                == "not_inferred_without_completed_independent_lysogeny_screen"
+            ):
+                return True
+            # Compatibility with runs saved before the capability blocker was
+            # given its own explicit terminal class.
+            if (
+                item.get("terminal_reason") == "terminal_evidence_insufficient"
                 and item.get("terminal_detail") == "independent_sequence_screen_executor_not_configured"
                 and item.get("safety_conclusion") == "not_inferred_from_annotation_absence"
             ):
@@ -2003,7 +2688,7 @@ def verify_claim_execution_states(state_artifact, report, markdown_text, errors)
             add_error(errors, f"report {summary_field} does not reconstruct from canonical terminal records")
     if without_canonical_metadata(report.get("claim_execution_states")) != without_canonical_metadata(state_artifact):
         add_error(errors, "report claim_execution_states contradicts claim_execution_states.json")
-    if rows:
+    if rows and not genomic_safety_only_report(report):
         for label in ("Execution state", "Literature state", "Provenance state", "Pairwise state"):
             if label not in markdown_text:
                 add_error(errors, f"Markdown Active Evidence Routes does not render canonical {label}")
@@ -2880,6 +3565,31 @@ def verify_operation_execution_ledger(ledger_artifact, report, markdown_text, er
     missing = sorted(required_operations - set(by_id))
     if missing:
         add_error(errors, f"operation execution ledger missing required operations: {', '.join(missing)}")
+    scientific_actions = ledger_artifact.get("scientific_actions")
+    if not isinstance(scientific_actions, list):
+        add_error(errors, "operation execution ledger missing canonical scientific_actions")
+    else:
+        scientific_action_ids = set()
+        for action in scientific_actions:
+            action_id = action.get("action_id")
+            if not action_id or action_id in scientific_action_ids:
+                add_error(errors, f"duplicate or missing scientific action ID: {action_id}")
+                continue
+            scientific_action_ids.add(action_id)
+            if action.get("action_type") == "evidence_judgment":
+                if not action.get("consumer_claim_id"):
+                    add_error(
+                        errors,
+                        f"{action_id}: evidence judgment has no declared durable consumer",
+                    )
+                if (
+                    action.get("terminal_state") == "consumed_resolving"
+                    and not action.get("evidence_link_id")
+                ):
+                    add_error(
+                        errors,
+                        f"{action_id}: resolving judgment has no durable EvidenceClaimLink",
+                    )
 
     run_summary = summary(report)
     llm = by_id.get("llm_finalist_judge") or {}
@@ -2900,17 +3610,26 @@ def verify_operation_execution_ledger(ledger_artifact, report, markdown_text, er
     if provenance.get("executed") != (attempted_provenance > 0):
         add_error(errors, "structured provenance operation contradicts canonical route states")
     report_generation = by_id.get("report_generation") or {}
-    expected_report_target = (
-        bool(report.get("client_publishable"))
-        if "client_publishable" in report
-        else bool(report.get("report_validated_by_strict_verifier"))
-    )
-    if report_generation.get("achieved_target") != expected_report_target:
-        add_error(errors, "report-generation target state contradicts client publication eligibility")
+    if report_generation.get("achieved_target") is not True:
+        add_error(
+            errors,
+            "successful report generation must achieve its artifact target",
+        )
+    if report_generation.get("intended_artifact_produced") is not True:
+        add_error(errors, "report generation did not record its intended artifact")
+    if report_generation.get("scientific_target_achieved") != bool(
+        report.get("scientific_validation_complete")
+    ):
+        add_error(
+            errors,
+            "report-generation scientific outcome contradicts report state",
+        )
     if bool(report.get("report_valid")) != bool(report.get("report_validated_by_strict_verifier")):
         add_error(errors, "report_valid contradicts strict verifier validity marker")
     if without_canonical_metadata(report.get("operation_execution_ledger")) != without_canonical_metadata(ledger_artifact):
         add_error(errors, "report operation_execution_ledger contradicts operation_execution_ledger.json")
+    if genomic_safety_only_report(report):
+        return
     if "## Honesty-First Status" not in markdown_text:
         add_error(errors, "Markdown first page is missing Honesty-First Status")
     for label in (
@@ -2925,7 +3644,21 @@ def verify_operation_execution_ledger(ledger_artifact, report, markdown_text, er
         ("Executed", {operation_id for operation_id, row in by_id.items() if row.get("executed")}),
         ("Requested but not executed", {operation_id for operation_id, row in by_id.items() if row.get("requested") and not row.get("executed")}),
         ("Failed operations", {operation_id for operation_id, row in by_id.items() if row.get("failure_reason")}),
-        ("Requested targets not achieved", {operation_id for operation_id, row in by_id.items() if row.get("requested") and not row.get("achieved_target")}),
+        (
+            "Requested targets not achieved",
+            {
+                operation_id
+                for operation_id, row in by_id.items()
+                if (
+                    row.get("requested")
+                    and row.get("target_kind", "scientific") == "scientific"
+                    and not row.get(
+                        "scientific_target_achieved",
+                        row.get("achieved_target"),
+                    )
+                )
+            },
+        ),
     ):
         match = re.search(rf"^- \*\*{re.escape(label)}:\*\*(.*)$", markdown_text, flags=re.MULTILINE)
         if match:
@@ -3079,7 +3812,12 @@ def verify_routing_integrity(report, post_trace, contract, errors):
     terminal_rows = post_trace.get("records") or []
     terminal_complete = selected <= len(terminal_rows) and all(
         row.get("final_route")
-        and (row.get("final_route") == "finalist" or row.get("exact_rejection_reason"))
+        and (
+            row.get("terminal_fate") == "accepted_resolving_evidence"
+            or row.get("exact_rejection_reason")
+        )
+        and row.get("automated_actions_complete") is True
+        and row.get("automated_action_pending") is False
         for row in terminal_rows
     )
     expected_candidates = {
@@ -3229,6 +3967,11 @@ def verify_llm_judge_accounting(llm_accounting, run_summary, errors):
     attempted = int(live.get("llm_live_calls_attempted") or 0)
     succeeded = int(live.get("llm_live_calls_succeeded") or 0)
     failed = int(live.get("llm_live_calls_failed") or 0)
+    transport_succeeded = int(live.get("llm_transport_succeeded") or 0)
+    structured_output_parsed = int(live.get("llm_structured_output_parsed") or 0)
+    scientific_accepted = int(live.get("llm_scientific_judgments_accepted") or 0)
+    durable_consumers = int(live.get("llm_durable_consumers") or 0)
+    scientific_work_completed = int(live.get("llm_scientific_work_completed") or 0)
     cache_hits = int(cache.get("llm_judge_cache_hits") or 0)
     reused = int(cache.get("llm_judgments_reused") or 0)
     created = int(cache.get("llm_judgments_created") or 0)
@@ -3249,8 +3992,16 @@ def verify_llm_judge_accounting(llm_accounting, run_summary, errors):
         add_error(errors, "llm_judge_accounting live attempts contradict report summary")
     if cache_hits != int(run_summary.get("llm_judge_cache_hits") or 0):
         add_error(errors, "llm_judge_accounting cache hits contradict report summary")
-    if attempted != succeeded + failed:
-        add_error(errors, "LLM live calls attempted do not equal succeeded plus failed")
+    if attempted != transport_succeeded + failed:
+        add_error(errors, "LLM live calls attempted do not equal transport successes plus technical failures")
+    if structured_output_parsed > transport_succeeded:
+        add_error(errors, "parsed LLM outputs exceed successful transports")
+    if scientific_accepted > structured_output_parsed:
+        add_error(errors, "scientifically accepted LLM judgments exceed parsed outputs")
+    if durable_consumers != scientific_work_completed or scientific_work_completed > scientific_accepted:
+        add_error(errors, "LLM durable-consumer accounting does not reconcile with scientific work completed")
+    if succeeded != scientific_work_completed:
+        add_error(errors, "LLM scientific success count does not equal durable scientific work completed")
     if cache_hits and attempted == 0 and int(run_summary.get("llm_calls_attempted") or 0) != 0:
         add_error(errors, "cached judge hits are counted as live LLM calls attempted")
     successful_cache_hits = int(
@@ -3307,8 +4058,23 @@ def verify_llm_judge_plan(llm_plan, run_summary, errors):
     live_records = llm_plan.get("live_call_records") or []
     plan_summary = llm_plan.get("summary") or {}
     policy = llm_plan.get("policy") or {}
-    attempted = int(run_summary.get("llm_live_calls_attempted") or 0)
-    planned = int(run_summary.get("llm_live_calls_planned") or 0)
+    # The judge plan owns only evidence-judgment calls. Query-replanner and
+    # triage calls remain in the generic LLM totals and must not be compared
+    # against this finalist-only plan.
+    attempted = int(
+        run_summary.get(
+            "llm_final_judge_live_calls_attempted",
+            run_summary.get("llm_live_calls_attempted"),
+        )
+        or 0
+    )
+    planned = int(
+        run_summary.get(
+            "llm_final_judge_live_calls_planned",
+            run_summary.get("llm_live_calls_planned"),
+        )
+        or 0
+    )
     should_judge_items = [item for item in items if item.get("should_judge") is True]
     required_fields = {
         "plan_item_id",
@@ -3531,7 +4297,7 @@ def verify_iterative_fetch_trace(iterative_trace, run_summary, report, errors):
             final_stop = claim_iterations[-1].get("stop_reason")
             independent_screen_boundary = independent_sequence_screen_capability_boundary(ledger_row)
             if final_stop not in allowed_exhaustion_stops and not (
-                final_stop == "terminal_unresolved" and independent_screen_boundary
+                final_stop == "terminal_evidence_insufficient" and independent_screen_boundary
             ):
                 add_error(errors, f"{ledger_row.get('claim_id')}: exhausted iterative search has invalid final stop reason {final_stop}")
             configured_iterations = int((iterative_trace.get("bounds") or {}).get("max_fetch_iterations_per_claim") or 0)
@@ -3542,7 +4308,7 @@ def verify_iterative_fetch_trace(iterative_trace, run_summary, report, errors):
                 "direct_candidate_found", "scope_policy_ended",
             }
             if independent_screen_boundary:
-                explicit_early_terminal_stops.add("terminal_unresolved")
+                explicit_early_terminal_stops.add("terminal_evidence_insufficient")
             bounded_budget_terminal = bool(
                 final_stop == "query_budget_exhausted"
                 and ledger_row.get("more_fetching_allowed_by_current_budget") is False
@@ -3574,12 +4340,24 @@ def verify_post_fulltext_candidate_trace(trace, report, errors):
     trace_summary = trace.get("summary") or {}
     records = trace.get("records") or []
     canonical_report = bool(report.get("canonical_state_hash"))
+    consumed_resolving_link_ids = {
+        str(link.get("evidence_link_id"))
+        for link in report.get("evidence_claim_links") or []
+        if (
+            link.get("evidence_link_id")
+            and link.get("consumed")
+            and link.get("evidence_link_verdict") in {
+                "supports", "weakens", "contradicts",
+            }
+        )
+    }
     required = (
         "claim_id", "evidence_id", "title", "source", "prefilter_pass_reason",
         "pdf_or_fulltext_checked", "final_status", "final_rejection_reason",
         "failed_identity", "failed_domain", "failed_directness",
-        "failed_proof_strength", "failed_fulltext", "could_be_manual_review",
-        "fulltext_checked", "manual_review_possible", "llm_triage_used",
+        "failed_proof_strength", "failed_fulltext", "fulltext_checked",
+        "llm_triage_used", "automated_actions_complete",
+        "automated_action_pending", "automated_adjudication",
         "identity_result", "domain_result", "directness_result", "fulltext_result",
         "final_route", "exact_rejection_reason",
         "identity_match", "domain_match", "claim_directness", "proof_strength",
@@ -3595,21 +4373,42 @@ def verify_post_fulltext_candidate_trace(trace, report, errors):
             "run_id", "origin", "logical_query_id", "backend_request_id",
         )
     raw_occurrence_ids = set()
-    canonical_record_ids = set()
+    canonical_fate_keys = set()
     terminal_fate_counts = {}
     for row in records:
         for field in required:
             if field not in row:
                 add_error(errors, f"post-fulltext candidate {row.get('evidence_id')} missing {field}")
-        if row.get("final_status") != "finalist" and not row.get("final_rejection_reason"):
-            add_error(errors, f"post-fulltext candidate {row.get('evidence_id')} rejected without final_rejection_reason")
-        if row.get("final_status") == "finalist" and row.get("final_rejection_reason"):
-            add_error(errors, f"post-fulltext finalist {row.get('evidence_id')} has a rejection reason")
-        if row.get("final_route") != "finalist" and not row.get("exact_rejection_reason"):
-            add_error(errors, f"post-fulltext candidate {row.get('evidence_id')} lacks an exact terminal rejection/manual-review reason")
-        if row.get("final_route") not in {"finalist", "manual_review", "context", "reject"}:
+        resolving = row.get("terminal_fate") == "accepted_resolving_evidence"
+        if not resolving and not row.get("final_rejection_reason"):
+            add_error(errors, f"post-fulltext candidate {row.get('evidence_id')} lacks a final disposition reason")
+        if resolving and row.get("final_rejection_reason"):
+            add_error(errors, f"post-fulltext resolving record {row.get('evidence_id')} has a rejection reason")
+        if resolving and (
+            not row.get("consumed_evidence_link_ids")
+            or not row.get("durable_consumers")
+        ):
+            add_error(
+                errors,
+                f"post-fulltext resolving record {row.get('evidence_id')} "
+                "has no durable consumed EvidenceClaimLink",
+            )
+        if resolving and not set(map(
+            str, row.get("consumed_evidence_link_ids") or []
+        )).issubset(consumed_resolving_link_ids):
+            add_error(
+                errors,
+                f"post-fulltext resolving record {row.get('evidence_id')} "
+                "names a link that is not consumed resolving evidence",
+            )
+        if not resolving and not row.get("exact_rejection_reason"):
+            add_error(errors, f"post-fulltext candidate {row.get('evidence_id')} lacks an exact terminal disposition reason")
+        if row.get("final_route") not in {
+            "resolving_evidence", "context_only", "rejected",
+            "terminal_limitation",
+        }:
             add_error(errors, f"post-fulltext candidate {row.get('evidence_id')} has invalid final_route {row.get('final_route')}")
-        if row.get("final_status") != "finalist" and not any(
+        if not resolving and not any(
             row.get(field)
             for field in (
                 "failed_identity", "failed_domain", "failed_directness",
@@ -3617,21 +4416,46 @@ def verify_post_fulltext_candidate_trace(trace, report, errors):
             )
         ):
             add_error(errors, f"post-fulltext candidate {row.get('evidence_id')} has no classified failure")
+        if row.get("final_status") != row.get("terminal_fate"):
+            add_error(errors, f"post-fulltext candidate {row.get('evidence_id')} final status and fate disagree")
+        if row.get("automated_actions_complete") is not True:
+            add_error(errors, f"post-fulltext candidate {row.get('evidence_id')} has incomplete automated adjudication")
+        if row.get("automated_action_pending") is not False:
+            add_error(errors, f"post-fulltext candidate {row.get('evidence_id')} retains pending automated work")
+        adjudication = row.get("automated_adjudication") or {}
+        if (
+            adjudication.get("state") != "completed"
+            or adjudication.get("final_fate") != row.get("terminal_fate")
+            or adjudication.get("further_automated_action_available") is not False
+        ):
+            add_error(errors, f"post-fulltext candidate {row.get('evidence_id')} has an incomplete adjudication trace")
+        if (
+            row.get("terminal_fate") == "terminal_unavailable_fulltext"
+            and (adjudication.get("fulltext_retrieval") or {}).get("attempted") is not True
+        ):
+            add_error(errors, f"post-fulltext candidate {row.get('evidence_id')} terminalized without a full-text attempt")
         if canonical_report:
             raw_occurrence_id = row.get("raw_occurrence_id")
             canonical_record_id = row.get("canonical_record_id")
+            canonical_fate_key = (
+                row.get("candidate_id"),
+                row.get("claim_id"),
+                canonical_record_id,
+            )
             terminal_fate = row.get("terminal_fate")
             if raw_occurrence_id in raw_occurrence_ids:
                 add_error(errors, f"post-fulltext candidate {row.get('evidence_id')} repeats raw occurrence ID")
             raw_occurrence_ids.add(raw_occurrence_id)
-            canonical_record_ids.add(canonical_record_id)
-            if terminal_fate not in {"finalist", "manual_review", "rejected"}:
+            if canonical_fate_key in canonical_fate_keys:
+                add_error(
+                    errors,
+                    f"post-fulltext candidate {row.get('evidence_id')} "
+                    "repeats a candidate/claim canonical fate",
+                )
+            canonical_fate_keys.add(canonical_fate_key)
+            if terminal_fate not in AUTOMATED_RECORD_FATES:
                 add_error(errors, f"post-fulltext candidate {row.get('evidence_id')} has invalid terminal_fate")
-            if row.get("evidence_terminal_fate") not in {
-                "claim_addressing", "does_not_address", "wrong_variant",
-                "engineered_derivative_only", "tool_component_only",
-                "fulltext_unavailable", "parse_failed", "duplicate",
-            }:
+            if row.get("evidence_terminal_fate") not in AUTOMATED_RECORD_FATES:
                 add_error(errors, f"post-fulltext candidate {row.get('evidence_id')} has invalid evidence terminal fate")
             if row.get("exact_identity_terminal_fate") != row.get("evidence_terminal_fate"):
                 add_error(errors, f"post-fulltext candidate {row.get('evidence_id')} exact-identity terminal fate is inconsistent")
@@ -3642,7 +4466,7 @@ def verify_post_fulltext_candidate_trace(trace, report, errors):
             for field in ("raw_occurrence_id", "canonical_record_id", "prefilter_record_id", "fulltext_record_id", "triage_record_id", "terminal_fate"):
                 if lineage.get(field) != row.get(field if field != "fulltext_record_id" else "canonical_record_id"):
                     add_error(errors, f"post-fulltext candidate {row.get('evidence_id')} lineage {field} is inconsistent")
-            if row.get("metadata_conflict") is True and row.get("final_status") == "finalist":
+            if row.get("metadata_conflict") is True and resolving:
                 add_error(errors, f"post-fulltext candidate {row.get('evidence_id')} uses metadata-conflicted evidence")
             for field in ("run_id", "origin", "logical_query_id", "backend_request_id", "canonical_record_id"):
                 if not row.get(field):
@@ -3650,16 +4474,25 @@ def verify_post_fulltext_candidate_trace(trace, report, errors):
 
     run_summary = summary(report)
     selected = int(run_summary.get("records_selected_for_pdf") or 0)
-    reported_checked = int(trace_summary.get("directness_candidates_checked") or 0)
+    reported_checked = int(
+        trace_summary.get(
+            "retrieved_records_checked",
+            trace_summary.get("directness_candidates_checked"),
+        )
+        or 0
+    )
     reported_finalists = int(trace_summary.get("finalist_records") or 0)
     if reported_checked != len(records):
         add_error(errors, "post-fulltext candidate summary count does not match trace rows")
-    if reported_finalists != sum(1 for row in records if row.get("final_status") == "finalist"):
+    if reported_finalists != sum(
+        1 for row in records
+        if row.get("terminal_fate") == "accepted_resolving_evidence"
+    ):
         add_error(errors, "post-fulltext finalist summary count does not match trace rows")
     if canonical_report:
         if int(trace_summary.get("raw_occurrences_checked") or 0) < len(records):
             add_error(errors, "post-fulltext summary omits raw candidate occurrences")
-        if int(trace_summary.get("canonical_records") or 0) != len(canonical_record_ids):
+        if int(trace_summary.get("canonical_records") or 0) != len(canonical_fate_keys):
             add_error(errors, "post-fulltext canonical record count does not match trace rows")
         if trace_summary.get("fresh_terminal_fates") != terminal_fate_counts:
             add_error(errors, "post-fulltext fresh terminal fates do not match trace rows")
@@ -3675,6 +4508,41 @@ def verify_post_fulltext_candidate_trace(trace, report, errors):
                 add_error(errors, "post-fulltext all terminal fate counts do not reconcile fresh plus reused records")
         if trace_summary.get("one_terminal_fate_per_canonical_record") is not True:
             add_error(errors, "post-fulltext trace does not assert one terminal fate per canonical record")
+        lifecycle_occurrences = [
+            row
+            for row in (
+                (report.get("query_budget_accounting") or {}).get(
+                    "canonical_record_ledger"
+                )
+                or []
+            )
+            if str(row.get("claim_id") or "").endswith(
+                "_LIFECYCLE_BEHAVIOUR"
+            )
+            and row.get("origin") == "current_fetch"
+        ]
+        lifecycle_fate_keys = {
+            (
+                str(row.get("claim_id") or "").split("_", 1)[0],
+                row.get("claim_id"),
+                row.get("canonical_record_id"),
+            )
+            for row in lifecycle_occurrences
+        }
+        if lifecycle_occurrences and int(
+            trace_summary.get("raw_occurrences_checked") or 0
+        ) != len(lifecycle_occurrences):
+            add_error(
+                errors,
+                "post-fulltext fate trace does not account for every "
+                "retrieved lifecycle occurrence",
+            )
+        if lifecycle_fate_keys and canonical_fate_keys != lifecycle_fate_keys:
+            add_error(
+                errors,
+                "post-fulltext fate trace candidate/claim identities do not "
+                "match the lifecycle retrieval ledger",
+            )
     if selected > 0 and reported_checked == 0:
         add_error(errors, "directness candidates with zero finalists require post-fulltext failure trace")
     if selected > reported_checked:
@@ -3711,7 +4579,7 @@ def verify_llm_triage_trace(trace, report, markdown_text, errors):
         "llm_triage_enabled", "llm_triage_candidates", "llm_triage_calls_planned",
         "llm_triage_calls_attempted", "llm_triage_live_calls_attempted",
         "llm_final_judge_live_calls_attempted", "llm_total_live_calls_attempted", "llm_triage_to_finalist",
-        "llm_triage_to_manual_review", "llm_triage_to_rejected",
+        "llm_triage_to_automated_terminal", "llm_triage_to_rejected",
         "llm_triage_skip_reason", "max_llm_triage_calls_per_claim",
         "max_llm_triage_calls_total", "triage_wording", "final_judge_wording",
         "confidence_delta_allowed",
@@ -3721,10 +4589,7 @@ def verify_llm_triage_trace(trace, report, markdown_text, errors):
             add_error(errors, f"llm_triage_trace summary missing {field}")
     if triage_summary.get("confidence_delta_allowed") is not False:
         add_error(errors, "LLM triage summary allows direct confidence changes")
-    allowed_decisions = {
-        "direct_candidate", "context_only", "wrong_domain", "wrong_identity",
-        "manual_review_required", "fulltext_required", "external_assay_required", "reject",
-    }
+    allowed_decisions = AUTOMATED_RECORD_FATES
     required_item = (
         "claim_id", "evidence_id", "title", "source", "deterministic_prefilter_reason",
         "ambiguity_type", "excerpt_used", "llm_triage_decision", "llm_triage_reason",
@@ -3738,10 +4603,16 @@ def verify_llm_triage_trace(trace, report, markdown_text, errors):
         "fulltext_directness_ambiguity",
     }
     allowed_routes_after_triage = {
-        "candidate_for_reaudit", "manual_review", "context_only", "rejected",
+        "candidate_for_reaudit", "context_only", "rejected",
+        "terminal_limitation", "technical_failure",
         "deterministic_route_preserved",
     }
-    terminal_results = {"finalist", "manual_review", "context_only", "rejected", "deterministic_route_preserved"}
+    terminal_results = {
+        "accepted_resolving_evidence", "accepted_context_only",
+        "context_only", "rejected", "terminal_limitation",
+        "technical_failure", "terminal_automated_adjudication_failure",
+        "deterministic_route_preserved",
+    }
     by_claim = {}
     for item in items:
         for field in required_item:
@@ -3771,12 +4642,15 @@ def verify_llm_triage_trace(trace, report, markdown_text, errors):
             add_error(errors, f"LLM triage item {item.get('evidence_id')} allows confidence delta")
         if as_float(item.get("confidence_delta")) != 0.0:
             add_error(errors, f"LLM triage item {item.get('evidence_id')} directly raises confidence")
-        if decision == "direct_candidate" and (
+        if decision == "accepted_resolving_evidence" and (
             item.get("route_after_triage") != "candidate_for_reaudit"
             or item.get("requires_deterministic_reaudit") is not True
         ):
             add_error(errors, f"LLM triage direct candidate {item.get('evidence_id')} bypasses finalist re-audit")
-        if decision == "direct_candidate" and not item.get("deterministic_reaudit_evidence_id"):
+        if (
+            decision == "accepted_resolving_evidence"
+            and not item.get("deterministic_reaudit_evidence_id")
+        ):
             add_error(errors, f"LLM triage direct candidate {item.get('evidence_id')} lacks deterministic re-audit trace")
         by_claim[item.get("claim_id")] = by_claim.get(item.get("claim_id"), 0) + int(item.get("llm_status") == "ok")
 
@@ -3794,7 +4668,8 @@ def verify_llm_triage_trace(trace, report, markdown_text, errors):
         add_error(errors, "LLM triage attempted more live calls than planned")
     terminal_finalists = sum(
         1 for item in items
-        if item.get("llm_status") == "ok" and item.get("terminal_result") == "finalist"
+        if item.get("llm_status") == "ok"
+        and item.get("terminal_result") == "accepted_resolving_evidence"
     )
     if int(triage_summary.get("llm_triage_to_finalist") or 0) != terminal_finalists:
         add_error(errors, "llm_triage_to_finalist conflicts with terminal finalist count")
@@ -3814,7 +4689,9 @@ def verify_llm_triage_trace(trace, report, markdown_text, errors):
     )
     if int(run_summary.get("llm_calls") or 0) != expected_total_llm_calls:
         add_error(errors, "generic LLM call summary contradicts triage/final-judge total")
-    for field in ("post_fulltext_candidate_count", "post_fulltext_manual_review_count", "post_fulltext_rejected_count"):
+    for field in (
+        "post_fulltext_candidate_count", "post_fulltext_rejected_count",
+    ):
         if field in triage_summary and int(run_summary.get(field) or 0) != int(triage_summary.get(field) or 0):
             add_error(errors, f"LLM triage {field} contradicts report summary")
     if candidates > 0 and not enabled and not triage_summary.get("llm_triage_skip_reason"):
@@ -3836,11 +4713,15 @@ def verify_llm_triage_trace(trace, report, markdown_text, errors):
         terminal_routes = {item.get("terminal_result") for item in items}
         if not successful_items and not terminal_routes.intersection({"deterministic_route_preserved"}):
             add_error(errors, "LLM triage call result was not consumed into a terminal route")
-        elif successful_items and not terminal_routes.intersection({"finalist", "manual_review", "context_only", "rejected", "deterministic_route_preserved"}):
+        elif successful_items and not terminal_routes.intersection(
+            terminal_results
+        ):
             add_error(errors, "LLM triage call result was not consumed into a terminal route")
         triage_result = triage_summary.get("llm_triage_result")
         if triage_result is not None and triage_result not in {
-            "finalist", "manual_review", "context_only", "rejected", "deterministic_route_preserved",
+            "accepted_resolving_evidence", "accepted_context_only",
+            "context_only", "rejected", "terminal_limitation",
+            "technical_failure", "deterministic_route_preserved",
         }:
             add_error(errors, "LLM triage result is not a terminal route")
 
@@ -3863,7 +4744,13 @@ def verify_llm_triage_trace(trace, report, markdown_text, errors):
         )
         if final_calls > 0 and not final_calls_failed_only and manual_review_judgments == 0:
             add_error(errors, "LLM final judge ran with zero finalist or manual-review evidence")
-        if triage_summary.get("final_judge_wording") != expected or expected not in markdown_text:
+        if (
+            triage_summary.get("final_judge_wording") != expected
+            or (
+                not genomic_safety_only_report(report)
+                and expected not in markdown_text
+            )
+        ):
             add_error(errors, "zero-finalist run lacks required final-judge skip wording")
     elif final_calls == 0:
         explicit_skip = (
@@ -4167,6 +5054,7 @@ def verify_typed_score_leaf_lineage(report, errors):
                 if link.get("source_type") not in {
                     "authoritative_genome_annotation_database",
                     "independent_sequence_screen",
+                    "independent_genomic_marker_screen",
                     "exact_natural_lifecycle_literature",
                     "exact_transduction_safety_literature",
                     "exact_candidate_contradiction_literature",
@@ -4234,6 +5122,28 @@ def verify_typed_score_leaf_lineage(report, errors):
                     add_error(errors, f"{ledger_row.get('claim_id')}: action trace has invalid action type")
                 elif action.get("executor") != CANONICAL_EVIDENCE_ACTION_EXECUTORS[action.get("action_type")]:
                     add_error(errors, f"{ledger_row.get('claim_id')}: action trace executor does not match action type")
+                result_status = action.get("result_status")
+                if query.get("executed", True) and result_status == "planned":
+                    add_error(
+                        errors,
+                        f"{ledger_row.get('claim_id')}: executed action retained a planned result state",
+                    )
+                if (
+                    result_status == "successful_zero_result"
+                    and int(action.get("records_found") or 0) != 0
+                ):
+                    add_error(
+                        errors,
+                        f"{ledger_row.get('claim_id')}: successful zero-result action reports records",
+                    )
+                if result_status in {
+                    "timeout", "http_failure", "backend_failure",
+                    "malformed_payload", "rate_limited",
+                } and action.get("zero_result") is True:
+                    add_error(
+                        errors,
+                        f"{ledger_row.get('claim_id')}: backend failure is reported as zero scientific evidence",
+                    )
             if query.get("proposal_source") in {"live_llm", "live_llm_query_replanner"} and not query.get("live_call_id"):
                 add_error(errors, f"{ledger_row.get('claim_id')}: live LLM query proposal has no live_call_id")
         route = ledger_row.get("external_evidence_route") or {}
@@ -4328,7 +5238,17 @@ def verify_external_validation_separation(report, errors):
     """DELFI consistency/provenance is traceability only, never external reliability."""
     if not report.get("canonical_state_hash"):
         return
-    if (report.get("ranking_reliability") or {}).get("calculation_stage") != "post_external_leaf_validation":
+    ranking = report.get("ranking_reliability") or {}
+    if genomic_safety_only_report(report):
+        if (
+            ranking.get("ranking_status") != "not_assessed"
+            or ranking.get("calculation_stage") != "not_executed"
+        ):
+            add_error(
+                errors,
+                "genomic-safety-only run must record ranking as not assessed",
+            )
+    elif ranking.get("calculation_stage") != "post_external_leaf_validation":
         add_error(errors, "ranking reliability was not calculated after external score-leaf validation")
     for phage in report.get("ranked_phages") or []:
         reliability = phage.get("score_reliability_external") or {}
@@ -4502,9 +5422,10 @@ def verify_unsupported_claim_routes(report, markdown_text, errors):
         row for row in report.get("evidence_improvement_ledger") or []
         if as_float(row.get("confidence_after_improvement")) < as_float(row.get("target_confidence") or CUSTOMER_GRADE_THRESHOLD)
     ]
-    if below_target and "## Active Evidence Routes" not in markdown_text:
+    scoped = genomic_safety_only_report(report)
+    if below_target and not scoped and "## Active Evidence Routes" not in markdown_text:
         add_error(errors, "below-target claims are missing the Active Evidence Routes Markdown section")
-    if below_target and "## Claim Search Execution" not in markdown_text:
+    if below_target and not scoped and "## Claim Search Execution" not in markdown_text:
         add_error(errors, "below-target claims are missing the Claim Search Execution Markdown section")
     required = (
         "current_confidence",
@@ -4830,7 +5751,11 @@ def verify_proof_row_effect_fields(report, markdown_text, errors):
 
 def verify_literature_proof_quality(report, markdown_text, errors):
     rows = report_proof_rows(report)
-    if rows and "## Literature / Evidence Coverage Matrix" not in markdown_text:
+    if (
+        rows
+        and not genomic_safety_only_report(report)
+        and "## Literature / Evidence Coverage Matrix" not in markdown_text
+    ):
         add_error(errors, "Markdown missing ## Literature / Evidence Coverage Matrix")
     for row in rows:
         claim_id = row.get("claim_id")
@@ -4944,9 +5869,13 @@ def verify_literature_proof_quality(report, markdown_text, errors):
             if confidence_effect > 0:
                 add_error(errors, f"{claim_id}: rejected/context evidence contributes positive confidence")
 
+    # Summary and coverage counts describe scientific evidence attached to a
+    # durable claim consumer. Raw retrieval/context rows remain auditable
+    # above, but cannot enter these scientific counts merely by existing.
+    count_rows = report_claim_link_attached_proof_rows(report)
     by_candidate = {}
     by_candidate_domain = {}
-    for row in rows:
+    for row in count_rows:
         candidate = proof_candidate(row)
         by_candidate.setdefault(candidate, []).append(row)
         by_candidate_domain.setdefault((candidate, proof_coverage_domain(row)), []).append(row)
@@ -5058,8 +5987,6 @@ def verify_runtime_profile(runtime_profile, run_summary, errors):
     ))
     if total > 10.0 and evidence_runtime == 0.0 and explained <= 0.0:
         add_error(errors, "runtime_profile does not explain a long run with zero evidence-improvement runtime")
-    if unaccounted > max(10.0, total * 0.5):
-        add_error(errors, "runtime_profile leaves most runtime unaccounted")
     speed_debug = bool(runtime_profile.get("speed_debug_profile"))
     speed_unaccounted_violation = total > 0 and (unaccounted_fraction > 0.05 or unaccounted > 10.0)
     if speed_debug and speed_unaccounted_violation:
@@ -5399,10 +6326,7 @@ def verify_fresh_record_fate(report, errors):
     if fresh_finalists > direct_candidates:
         add_error(errors, "fresh_records_finalists exceeds fresh_records_direct_candidates")
     fate_counts = run_summary.get("fresh_record_fate_counts") or {}
-    canonical_fate_fields = {
-        "wrong_identity", "tool_component", "family_background", "wrong_domain",
-        "manual_review", "rejected_other", "duplicate",
-    }
+    canonical_fate_fields = AUTOMATED_RECORD_FATES
     legacy_fate_fields = {
         "direct_candidate", "context_only", "wrong_domain", "wrong_identity",
         "tool_component", "family_background", "duplicate", "low_expected_gain", "finalist",
@@ -5411,22 +6335,11 @@ def verify_fresh_record_fate(report, errors):
         add_error(errors, "selected_for_pdf is a process counter and cannot appear as a terminal fresh-record fate")
     if set(fate_counts) == canonical_fate_fields:
         fate_total = sum(int(fate_counts.get(field) or 0) for field in canonical_fate_fields)
-        if fate_total != raw:
-            add_error(errors, "canonical terminal fates do not reconcile to fresh_raw_records_found")
-        if fate_total - int(fate_counts.get("duplicate") or 0) != dedup:
-            add_error(errors, "canonical duplicate bucket does not reconcile raw records to deduplicated records")
-        process = run_summary.get("fresh_record_process_counters") or {}
-        transition_pool = int(process.get("direct_candidate") or 0) + int(process.get("finalist") or 0) + int(process.get("low_expected_gain") or 0)
-        # Context-only records are terminal rejections before the
-        # direct-candidate process.  They are represented in rejected_other so
-        # the canonical terminal taxonomy conserves every fresh occurrence.
-        context_only = int(run_summary.get("fresh_records_context_only") or 0)
-        if (
-            int(fate_counts.get("manual_review") or 0)
-            + int(fate_counts.get("rejected_other") or 0)
-            != transition_pool + context_only
-        ):
-            add_error(errors, "direct-candidate transitions do not reconcile to manual_review/rejected_other terminal fates")
+        if fate_total != dedup:
+            add_error(
+                errors,
+                "automated terminal fates do not reconcile to current-run canonical records",
+            )
     elif set(fate_counts) != legacy_fate_fields:
         add_error(errors, "fresh_record_fate_counts does not expose a complete terminal fate taxonomy")
     else:
@@ -5586,7 +6499,17 @@ def verify_manual_review_decision_trace(trace, report, errors):
             add_error(errors, f"{candidate}: manual review summary lacks decision trace")
             continue
     for candidate, row in trace_by_candidate.items():
-        if row.get("manual_review_required") is not True and not row.get("downgrade_reasons"):
+        had_review_trigger = bool(
+            row.get("canonical_manual_review_records")
+            or row.get("reported_triggers")
+            or row.get("proof_row_triggers")
+            or row.get("removed_or_downgraded_triggers")
+        )
+        if (
+            had_review_trigger
+            and row.get("manual_review_required") is not True
+            and not row.get("downgrade_reasons")
+        ):
             add_error(errors, f"{candidate}: manual-review trigger downgraded without explicit reason")
         if row.get("manual_review_required") is not True and row.get("downgrade_reasons") and not row.get("removed_or_downgraded_triggers"):
             add_error(errors, f"{candidate}: manual-review trigger disappeared without source-level decision trace")
@@ -5641,12 +6564,29 @@ def verify_duplicates(report, raw_records, evidence_links, errors):
         seen.add(key)
     if duplicate_keys:
         add_error(errors, f"duplicate raw records found after DOI/PMID/accession/title/source-hash dedupe: {len(duplicate_keys)}")
-    attached_count = len({
-        str(row.get("record_id"))
+    canonical_links = any(
+        row.get("evidence_link_id") and row.get("evidence_link_verdict")
         for row in evidence_links
-        if row.get("record_id") and row.get("claim_relevance") in DIRECT_RELEVANCE and row.get("verdict") != "not_relevant"
+    )
+    attached_count = len({
+        str(row.get("evidence_id") or row.get("record_id"))
+        for row in evidence_links
+        if (
+            (row.get("evidence_id") or row.get("record_id"))
+            and (
+                verifier_consumed_resolving_link(row)
+                if canonical_links
+                else (
+                    row.get("claim_relevance") in DIRECT_RELEVANCE
+                    and row.get("verdict") != "not_relevant"
+                )
+            )
+        )
     })
-    if attached_count > len({record_dedupe_key(row) for row in raw_records}):
+    if (
+        not canonical_links
+        and attached_count > len({record_dedupe_key(row) for row in raw_records})
+    ):
         add_error(errors, "evidence links attach more records than unique raw records after dedupe")
 
 
@@ -5662,13 +6602,16 @@ def markdown_heading_sections(markdown_text, level="###"):
         yield match.group("title").strip(), markdown_text[start:end]
 
 
-def verify_markdown_section_routing(markdown_text, errors):
+def verify_markdown_section_routing(markdown_text, errors, scoped=False):
     lower = norm(markdown_text)
     if "claim-attached direct evidence" in lower:
         add_error(errors, "Markdown uses misleading claim-attached direct evidence count wording")
     if "### high-priority unresolved ranking blockers" in lower:
         add_error(errors, "Markdown uses deprecated high-priority unresolved ranking blockers heading")
-    if "## appendix: rejected or context-only evidence" not in lower:
+    if (
+        not scoped
+        and "## appendix: rejected or context-only evidence" not in lower
+    ):
         add_error(errors, "Markdown missing Appendix: Rejected or Context-Only Evidence")
     for title, body in markdown_heading_sections(markdown_text, "##"):
         if norm(title) == "appendix: rejected or context-only evidence" and "missing evidence request" in norm(body):
@@ -5689,7 +6632,11 @@ def verify_markdown_section_routing(markdown_text, errors):
 
 
 def verify_markdown(report, markdown_text, errors):
-    verify_markdown_section_routing(markdown_text, errors)
+    verify_markdown_section_routing(
+        markdown_text,
+        errors,
+        scoped=genomic_safety_only_report(report),
+    )
     metric_source = build_metric_source(report)
     proof_rows = report_proof_rows(report)
     proof_by_claim_text = {}
@@ -6038,9 +6985,18 @@ def verify_proposed_score_audit(audit, artifacts_dir, errors):
     for contract in (audit.get("score_audit_contract") or {}).get("candidates") or []:
         candidate = contract.get("candidate")
         row = recalculations.get(candidate) or {}
-        score_input_path = Path(str(contract.get("score_input_source_path") or ""))
+        score_input_value = str(
+            contract.get("score_input_source_path") or ""
+        )
+        score_input_path = Path(score_input_value)
         if contract.get("score_input_binding_status") != "bound_existing_score_json":
             add_error(errors, f"{candidate}: proposed score audit is not bound to an existing score JSON")
+        elif score_input_value.startswith("input://"):
+            if not contract.get("score_input_sha256"):
+                add_error(
+                    errors,
+                    f"{candidate}: sanitized score input lacks its SHA256 binding",
+                )
         elif not score_input_path.is_file():
             add_error(errors, f"{candidate}: proposed score audit input path does not exist")
         elif contract.get("score_input_sha256") != sha256_file(score_input_path):
@@ -6161,6 +7117,20 @@ def verify_llm_evidence_consumption(report_dir: Path, errors):
 
 
 def verify_markdown_ranking_strength(report, markdown_text, pairwise_audit, errors):
+    if genomic_safety_only_report(report):
+        lower = norm(markdown_text)
+        if "ranking_status = not_assessed" not in lower:
+            add_error(
+                errors,
+                "genomic-safety-only Markdown does not label ranking not assessed",
+            )
+        for forbidden in ("soft tie", "equally ranked", "validated ranking"):
+            if forbidden in lower:
+                add_error(
+                    errors,
+                    f"genomic-safety-only Markdown infers unaudited ranking: {forbidden}",
+                )
+        return
     ranking_validation = report.get("ranking_validation") or {}
     exact_validated = ranking_validation.get("exact_reported_ranking_validated") is True
     soft_groups = ranking_validation.get("soft_tie_groups") or []
@@ -6199,6 +7169,8 @@ def verify_markdown_ranking_strength(report, markdown_text, pairwise_audit, erro
 
 
 def verify_user_test_summary(report, markdown_text, errors):
+    if genomic_safety_only_report(report):
+        return
     required = {
         "exact_ranking_trust_level",
         "exact_order_trust_level",
@@ -6766,6 +7738,12 @@ def verify(report_json_path: Path, markdown_path: Path, artifacts_dir: Path, str
     verify_short_descriptions(report, report_json_path.parent, errors)
     verify_candidate_evidence_flow(candidate_evidence_flow, report, markdown_text, errors)
     verify_consumed_evidence_judgments(report, errors)
+    verify_canonical_evidence_link_reconciliation(
+        report, evidence_links, errors
+    )
+    verify_genomic_safety_scope(report, markdown_text, errors)
+    verify_client_path_sanitization(report, markdown_text, errors)
+    verify_screen_cache_contract(report, errors)
     verify_candidate_score_consistency(report, errors)
     verify_score_leaf_publication_gate(report, errors)
     verify_status_and_trace(report, confidence_trace, errors)

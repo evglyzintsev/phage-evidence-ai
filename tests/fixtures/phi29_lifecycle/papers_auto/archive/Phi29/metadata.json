@@ -1,0 +1,6 @@
+{
+  "sample": "Phi29",
+  "fixture": "exact_phi29_lifecycle_evidence",
+  "network_required": false,
+  "llm_required": false
+}
