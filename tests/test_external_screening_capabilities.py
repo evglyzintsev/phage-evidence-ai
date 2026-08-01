@@ -328,6 +328,58 @@ class ExternalScreeningCapabilityTests(unittest.TestCase):
                     field,
                 )
 
+    def test_legacy_cache_reuse_requires_matching_database_identity(self):
+        base = {
+            "sequence_sha256": "sequence",
+            "accession": "NC_011048.1",
+            "tool": "fixture",
+            "tool_version": "1.0",
+            "database_version": "db1",
+            "database_date": "2026-01-01",
+            "database_identity_sha256": "database-content-1",
+            "parameters": {"threshold": "1e-5"},
+            "parser_schema_version": "parser1",
+        }
+        expected_key = screening_capabilities.screening_cache_key(**base)
+        legacy_contract = dict(expected_key["contract"])
+        legacy_contract.pop("database_identity_sha256")
+        legacy_key = {
+            "contract": legacy_contract,
+            "key_sha256": screening_capabilities.sha256_text(
+                json.dumps(legacy_contract, sort_keys=True)
+            ),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            screening_capabilities.write_screen_cache(
+                tmp,
+                legacy_key,
+                {
+                    "status": "completed",
+                    "result_status": "success",
+                    "database_identity_sha256": "database-content-1",
+                },
+            )
+            reused = screening_capabilities.load_screen_cache(
+                tmp, expected_key,
+            )
+            self.assertIsNotNone(reused)
+            self.assertTrue(reused["cache_hit"])
+            self.assertEqual(
+                reused["cache_compatibility_mode"],
+                "validated_legacy_key_without_database_identity",
+            )
+            self.assertEqual(reused["requested_cache_key"], expected_key)
+
+            stale_payload_path = Path(tmp) / f"{legacy_key['key_sha256']}.json"
+            stale_payload = json.loads(stale_payload_path.read_text())
+            stale_payload["result"]["database_identity_sha256"] = (
+                "different-database-content"
+            )
+            stale_payload_path.write_text(json.dumps(stale_payload))
+            self.assertIsNone(
+                screening_capabilities.load_screen_cache(tmp, expected_key)
+            )
+
     def test_screen_cache_reuse_avoids_both_subprocesses_and_keeps_lineage(self):
         fasta = (PHI29_REFERENCE / "NC_011048.1.fasta").read_text()
         amr_output = (FIXTURES / "amrfinder_no_marker.tsv").read_text()

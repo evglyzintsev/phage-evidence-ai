@@ -604,6 +604,10 @@ def load_query_plan(query_plan: Path, max_queries_per_claim: int = 5, priorities
                 "action_sequence": (
                     list(query.get("action_sequence") or []) if isinstance(query, dict) else []
                 ),
+                "query_construction_metadata": (
+                    dict(query.get("query_construction_metadata") or {})
+                    if isinstance(query, dict) else {}
+                ),
                 "identity_filter_mode": identity_filter_mode,
                 "normalized_query_hash": (
                     query.get("normalized_query_hash") if isinstance(query, dict) else None

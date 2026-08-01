@@ -39,6 +39,37 @@ CANONICAL_EVIDENCE_ACTION_EXECUTORS = {
     "structured_provenance_read": "local_provenance_reader",
     "manual_review_required": "manual_review_queue",
 }
+CANONICAL_ACTION_FINAL_STATES = {
+    "successful_with_results",
+    "successful_zero_result",
+    "skipped",
+    "superseded",
+    "technical_failure",
+    "terminal_not_applicable",
+}
+LITERATURE_ACTION_TYPES = {
+    "keyword_literature_search",
+    "exact_identifier_or_title_lookup",
+}
+LITERATURE_BACKENDS = {"pubmed", "europe pmc", "europe_pmc", "epmc"}
+
+
+def action_backend_contract_mismatch(query, action) -> bool:
+    """Return whether a claimed executed action contradicts its real backend."""
+    backend = str(
+        query.get("source")
+        or query.get("database")
+        or query.get("backend")
+        or ""
+    ).strip().lower()
+    if backend not in LITERATURE_BACKENDS or not query.get("executed", True):
+        return False
+    if query.get("action_type") not in LITERATURE_ACTION_TYPES:
+        return True
+    return bool(
+        action.get("executed") is True
+        and action.get("action_type") not in LITERATURE_ACTION_TYPES
+    )
 CANONICAL_LEAF_SOURCE_REGISTRY = {
     "amr_virulence": [
         "authoritative_genome_annotation_database",
@@ -5722,12 +5753,28 @@ def verify_typed_score_leaf_lineage(report, errors):
             action_trace = query.get("action_result_trace") or []
             if query.get("executed", True) and not action_trace:
                 add_error(errors, f"{ledger_row.get('claim_id')}: executed query has no action result trace")
+            action_ids = []
             for action in action_trace:
+                if not action.get("action_id"):
+                    add_error(
+                        errors,
+                        f"{ledger_row.get('claim_id')}: action trace missing action_id",
+                    )
+                else:
+                    action_ids.append(action.get("action_id"))
                 if action.get("action_type") not in CANONICAL_EVIDENCE_ACTION_TYPES:
                     add_error(errors, f"{ledger_row.get('claim_id')}: action trace has invalid action type")
                 elif action.get("executor") != CANONICAL_EVIDENCE_ACTION_EXECUTORS[action.get("action_type")]:
                     add_error(errors, f"{ledger_row.get('claim_id')}: action trace executor does not match action type")
                 result_status = action.get("result_status")
+                if (
+                    query.get("executed", True)
+                    and result_status not in CANONICAL_ACTION_FINAL_STATES
+                ):
+                    add_error(
+                        errors,
+                        f"{ledger_row.get('claim_id')}: action trace has noncanonical final state {result_status}",
+                    )
                 if query.get("executed", True) and result_status == "planned":
                     add_error(
                         errors,
@@ -5749,6 +5796,29 @@ def verify_typed_score_leaf_lineage(report, errors):
                         errors,
                         f"{ledger_row.get('claim_id')}: backend failure is reported as zero scientific evidence",
                     )
+            if len(action_ids) != len(set(action_ids)):
+                add_error(
+                    errors,
+                    f"{ledger_row.get('claim_id')}: completed action chain contains duplicate action IDs",
+                )
+            backend = str(
+                query.get("source")
+                or query.get("database")
+                or query.get("backend")
+                or ""
+            ).strip().lower()
+            if query.get("executed", True) and backend in LITERATURE_BACKENDS:
+                if action_type not in LITERATURE_ACTION_TYPES:
+                    add_error(
+                        errors,
+                        f"{ledger_row.get('claim_id')}: literature backend executed a non-literature action type",
+                    )
+                for action in action_trace:
+                    if action_backend_contract_mismatch(query, action):
+                        add_error(
+                            errors,
+                            f"{ledger_row.get('claim_id')}: action type/executor/backend mismatch",
+                        )
             if query.get("proposal_source") in {"live_llm", "live_llm_query_replanner"}:
                 live_call_id = query.get("live_call_id")
                 if not live_call_id:

@@ -2399,6 +2399,9 @@ def canonical_query_metadata(query: dict, request: dict, query_text: str) -> dic
         "action_id": action_trace[0]["action_id"],
         "action_executor": action_trace[0]["executor"],
         "action_result_trace": action_trace,
+        "query_construction_metadata": dict(
+            query.get("query_construction_metadata") or {}
+        ),
         "proposal_source": query.get("proposal_source") or "deterministic",
         "live_call_id": query.get("live_call_id"),
         "proposal_query_text": query.get("proposal_query_text") or query_text,
@@ -3018,42 +3021,37 @@ def call_llm_query_replanner(args, request, sample, outcome, deterministic_queri
 
 
 def refinement_action_plan(reason: str, position: int) -> tuple[str, list[dict]]:
-    """Map a refinement strategy to typed retrieval actions, not query keywords."""
+    """Declare only actions dispatched by the literature-query executor."""
     if reason == "score_claim_low_yield_switch_to_exact_title_fulltext_citation_and_alias_strategy":
-        if position == 1:
-            actions = [
-                "exact_identifier_or_title_lookup",
-                "fulltext_retrieval",
-                "backward_citation_chain",
-                "forward_citation_chain",
-            ]
-        else:
-            actions = [
-                "alias_accession_resolution",
-                "authoritative_database_lookup",
-                "fulltext_retrieval",
-            ]
-        return actions[0], [{"action_type": action} for action in actions]
-    if reason == "score_claim_switch_to_genome_characterization_paper_strategy":
-        actions = ["keyword_literature_search", "fulltext_retrieval"]
-        return actions[0], [{"action_type": action} for action in actions]
-    if reason == "score_claim_switch_to_historical_name_and_genome_paper_strategy":
-        actions = ["alias_accession_resolution", "keyword_literature_search", "fulltext_retrieval"]
-        return actions[0], [{"action_type": action} for action in actions]
-    if reason == "score_claim_switch_to_negative_evidence_and_contradiction_strategy":
-        actions = ["keyword_literature_search", "fulltext_retrieval"]
-        return actions[0], [{"action_type": action} for action in actions]
-    if reason == "score_claim_switch_to_isolation_host_and_primary_characterization_strategy":
-        actions = ["keyword_literature_search", "fulltext_retrieval"]
-        return actions[0], [{"action_type": action} for action in actions]
-    if reason == "score_claim_final_cross_source_literature_strategy":
-        actions = ["keyword_literature_search", "backward_citation_chain", "forward_citation_chain"]
-        return actions[0], [{"action_type": action} for action in actions]
-    if "citation" in reason:
-        return "backward_citation_chain", [{"action_type": "backward_citation_chain"}, {"action_type": "forward_citation_chain"}]
-    if "database" in reason or "accession" in reason:
-        return "authoritative_database_lookup", [{"action_type": "authoritative_database_lookup"}]
+        action = (
+            "exact_identifier_or_title_lookup"
+            if position == 1 else "keyword_literature_search"
+        )
+        return action, [{"action_type": action}]
+    # These refinements change terms used in PubMed/Europe PMC. Full-text,
+    # citation-chain, identifier-resolution, and database work are separate
+    # executor actions and must only appear when actually dispatched.
     return "keyword_literature_search", [{"action_type": "keyword_literature_search"}]
+
+
+def refinement_query_construction_metadata(reason: str, position: int) -> dict:
+    """Preserve query-building tactics without pretending they were executed."""
+    alias_expansion = bool(
+        reason in {
+            "score_claim_low_yield_switch_to_exact_title_fulltext_citation_and_alias_strategy",
+            "score_claim_switch_to_historical_name_and_genome_paper_strategy",
+            "identity_not_exact_add_accession_alias_exact_phrase",
+        }
+        and (
+            reason != "score_claim_low_yield_switch_to_exact_title_fulltext_citation_and_alias_strategy"
+            or position > 1
+        )
+    )
+    return {
+        "strategy": reason,
+        "alias_expansion_applied": alias_expansion,
+        "alias_expansion_role": "literature_query_construction" if alias_expansion else None,
+    }
 
 
 def refined_queries_for_request(request, sample, score_payload, outcome, iteration, max_queries, args=None):
@@ -3245,6 +3243,9 @@ def refined_queries_for_request(request, sample, score_payload, outcome, iterati
             prior_terms = set().union(*(query_term_set(item) for item in prior_query_texts)) if prior_query_texts else set()
             current_terms = query_term_set(query)
             action_type, action_sequence = refinement_action_plan(reason, index)
+            construction_metadata = refinement_query_construction_metadata(
+                reason, index
+            )
             proposal_source = (
                 "live_llm" if llm_result and llm_result.get("live_call_attempted") else
                 "cached_llm" if llm_result and llm_result.get("cache_hit") else
@@ -3268,6 +3269,7 @@ def refined_queries_for_request(request, sample, score_payload, outcome, iterati
                 or "initial_exact_candidate_domain_strategy",
                 "action_type": action_type,
                 "action_sequence": action_sequence,
+                "query_construction_metadata": construction_metadata,
                 "proposal_source": proposal_source,
                 "live_call_id": llm_result.get("live_call_id") if llm_result else None,
                 "failure_analysis": (
@@ -3285,6 +3287,9 @@ def refined_queries_for_request(request, sample, score_payload, outcome, iterati
             prior_terms = set().union(*(query_term_set(item) for item in prior_query_texts)) if prior_query_texts else set()
             current_terms = query_term_set(fallback)
             action_type, action_sequence = refinement_action_plan(reason, 1)
+            construction_metadata = refinement_query_construction_metadata(
+                reason, 1
+            )
             refined.append({
                 "label": f"refined-{iteration}-fallback",
                 "europe_pmc_query": fallback,
@@ -3298,6 +3303,7 @@ def refined_queries_for_request(request, sample, score_payload, outcome, iterati
                 or "initial_exact_candidate_domain_strategy",
                 "action_type": action_type,
                 "action_sequence": action_sequence,
+                "query_construction_metadata": construction_metadata,
                 "proposal_source": (
                     "live_llm" if llm_result and llm_result.get("live_call_attempted") else
                     "cached_llm" if llm_result and llm_result.get("cache_hit") else
@@ -4721,6 +4727,9 @@ def append_fetch_attempts(outputs_dir: Path, sample: str, summary: dict, retry_a
                     "failure_analysis": pair.get("failure_analysis"),
                     "strategy_change": pair.get("strategy_change") or pair.get("refinement_reason"),
                     "accepted_query_or_action_id": pair.get("accepted_query_or_action_id"),
+                    "query_construction_metadata": dict(
+                        pair.get("query_construction_metadata") or {}
+                    ),
                 }
     accepted_by_query = {}
     useful_by_query = {}
@@ -4879,41 +4888,32 @@ def append_fetch_attempts(outputs_dir: Path, sample: str, summary: dict, retry_a
         )
         if backend_request_id and backend_request_id not in backend_request_ids:
             backend_request_ids.append(backend_request_id)
-        action_result_trace = []
-        for planned_action in canonical_record.get("action_result_trace") or []:
-            action = dict(planned_action)
-            if action.get("action_type") in {
-                "keyword_literature_search",
-                "exact_identifier_or_title_lookup",
-                "backward_citation_chain",
-                "forward_citation_chain",
-            }:
-                executed = bool(log.get("executed", True))
-                action.update({
-                    "status": "executed" if executed else "skipped",
-                    "result_status": (
-                        "backend_failure" if source_failed else
-                        "skipped" if not executed else
-                        "success" if result_count else
-                        "successful_zero_result"
-                    ),
-                    "executed": executed,
-                    "records_found": result_count,
-                    "result_record_ids": sorted(
-                        str(record.get("canonical_record_id") or record.get("evidence_id"))
-                        for record in matching_trace_records
-                        if record.get("canonical_record_id") or record.get("evidence_id")
-                    ),
-                    "terminal_reason": status if status in {
-                        "blocked_missing_database_executor",
-                        "experimental_evidence_required",
-                        "literature_route_exhausted",
-                        "source_failure",
-                    } else None,
-                    "failure_class": "backend_failure" if source_failed else None,
-                    "error": source_error,
-                })
-            action_result_trace.append(action)
+        action_result_trace = query_utils.finalize_backend_action_trace(
+            canonical_record.get("action_result_trace") or [],
+            declared_action_type=canonical_record.get("action_type"),
+            slot_id=canonical_record.get("slot_id"),
+            query_text=query,
+            backend=source,
+            backend_request_id=backend_request_id,
+            executed=bool(log.get("executed", True)),
+            records_found=result_count,
+            result_record_ids=[
+                str(record.get("canonical_record_id") or record.get("evidence_id"))
+                for record in matching_trace_records
+                if record.get("canonical_record_id") or record.get("evidence_id")
+            ],
+            technical_failure=source_failed,
+            error=source_error,
+        )
+        canonical_record["action_type"] = action_result_trace[0]["action_type"]
+        canonical_record["action_id"] = action_result_trace[0]["action_id"]
+        canonical_record["action_executor"] = action_result_trace[0]["executor"]
+        canonical_record["source_types_attempted"] = sorted({
+            compare_scores.source_type_for_action(
+                action_result_trace[0]["action_type"],
+                canonical_record.get("leaf_registry_key"),
+            )
+        })
         canonical_record["action_result_trace"] = action_result_trace
         attempts.append({
             "sample": sample,

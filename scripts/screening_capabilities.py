@@ -577,17 +577,55 @@ def screening_cache_key(
 def load_screen_cache(cache_dir: str | Path | None, expected_key: dict) -> dict | None:
     if not cache_dir:
         return None
-    path = Path(cache_dir) / f"{expected_key['key_sha256']}.json"
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    cache_root = Path(cache_dir)
+
+    def validated_result(path: Path, required_key: dict) -> dict | None:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        if payload.get("cache_key") != required_key:
+            return None
+        result = payload.get("result")
+        if not isinstance(result, dict) or result.get("status") != "completed":
+            return None
+        return result
+
+    path = cache_root / f"{expected_key['key_sha256']}.json"
+    result = validated_result(path, expected_key)
+    if result is not None:
+        return {**result, "cache_hit": True, "cache_path": str(path)}
+
+    # Cache records written before database-content identity became part of the
+    # key remain reusable only when the result itself recorded the exact
+    # requested database identity.  This is a compatibility lookup, not a
+    # relaxation: every other scientific input remains content-addressed and a
+    # missing or mismatched database identity is rejected.
+    contract = dict(expected_key.get("contract") or {})
+    expected_database_identity = contract.pop("database_identity_sha256", None)
+    if not expected_database_identity:
         return None
-    if payload.get("cache_key") != expected_key:
+    legacy_key = {
+        "contract": contract,
+        "key_sha256": sha256_text(json.dumps(contract, sort_keys=True)),
+    }
+    legacy_path = cache_root / f"{legacy_key['key_sha256']}.json"
+    legacy_result = validated_result(legacy_path, legacy_key)
+    if (
+        legacy_result is None
+        or legacy_result.get("database_identity_sha256")
+        != expected_database_identity
+    ):
         return None
-    result = payload.get("result")
-    if not isinstance(result, dict) or result.get("status") != "completed":
-        return None
-    return {**result, "cache_hit": True, "cache_path": str(path)}
+    return {
+        **legacy_result,
+        "cache_hit": True,
+        "cache_path": str(legacy_path),
+        "cache_compatibility_mode": (
+            "validated_legacy_key_without_database_identity"
+        ),
+        "requested_cache_key": expected_key,
+    }
 
 
 def write_screen_cache(

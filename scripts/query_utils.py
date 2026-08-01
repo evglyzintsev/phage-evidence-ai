@@ -35,6 +35,269 @@ CANONICAL_QUERY_RECORD_REQUIRED_FIELDS = (
     "action_result_trace",
 )
 
+CANONICAL_ACTION_FINAL_STATES = {
+    "successful_with_results",
+    "successful_zero_result",
+    "skipped",
+    "superseded",
+    "technical_failure",
+    "terminal_not_applicable",
+}
+CANONICAL_ACTION_EXECUTORS = {
+    "keyword_literature_search": "literature_query_backend",
+    "exact_identifier_or_title_lookup": "literature_query_backend",
+    "alias_accession_resolution": "identifier_resolution_backend",
+    "fulltext_retrieval": "fulltext_fetcher",
+    "backward_citation_chain": "citation_chain_backend",
+    "forward_citation_chain": "citation_chain_backend",
+    "authoritative_database_lookup": "authoritative_genome_database_executor",
+    "independent_sequence_screen": "ncbi_amrfinderplus_executor",
+    "independent_genomic_marker_screen": "pharokka_phrogs_marker_executor",
+    "experimental_assay_required": "experimental_validation_required",
+    "structured_provenance_read": "local_provenance_reader",
+    "structured_evidence_adjudication": "automated_evidence_adjudicator",
+    "manual_review_required": "manual_review_queue",
+}
+LITERATURE_ACTION_TYPES = {
+    "keyword_literature_search",
+    "exact_identifier_or_title_lookup",
+}
+LITERATURE_BACKENDS = {"pubmed", "europe pmc", "europe_pmc", "epmc"}
+
+
+def is_literature_backend(backend) -> bool:
+    return str(backend or "").strip().lower() in LITERATURE_BACKENDS
+
+
+def _canonical_action_id(slot_id, query_text, action_type, position=1):
+    return "evidence-action-" + hashlib.sha256(
+        f"{slot_id or ''}|{query_text or ''}|{position}|{action_type}".encode("utf-8")
+    ).hexdigest()[:20]
+
+
+def finalize_backend_action_trace(
+    trace,
+    *,
+    declared_action_type,
+    slot_id,
+    query_text,
+    backend,
+    backend_request_id,
+    executed,
+    records_found=0,
+    result_record_ids=None,
+    technical_failure=False,
+    error=None,
+):
+    """Project one real backend call onto one truthful completed action chain.
+
+    PubMed/Europe PMC can only complete literature actions. Alias expansion in
+    their query text is construction metadata, so an archived alias action is
+    replaced by the literature action that actually ran. Other declared
+    follow-up actions remain visible but are terminally superseded.
+    """
+    items = [dict(item) for item in (trace or []) if isinstance(item, dict)]
+    actual_type = declared_action_type
+    if is_literature_backend(backend):
+        literature_types = [
+            item.get("action_type") for item in items
+            if item.get("action_type") in LITERATURE_ACTION_TYPES
+        ]
+        actual_type = (
+            declared_action_type
+            if declared_action_type in LITERATURE_ACTION_TYPES
+            else next(iter(literature_types), "keyword_literature_search")
+        )
+        # Alias resolution declared on a literature request was query-text
+        # construction, not a separately executed identifier backend call.
+        items = [
+            item for item in items
+            if item.get("action_type") != "alias_accession_resolution"
+        ]
+    if actual_type not in CANONICAL_ACTION_EXECUTORS:
+        actual_type = "keyword_literature_search"
+
+    primary = next(
+        (item for item in items if item.get("action_type") == actual_type),
+        None,
+    )
+    if primary is None:
+        primary = {"action_type": actual_type}
+        items.insert(0, primary)
+    primary_position = items.index(primary) + 1
+    primary["action_id"] = _canonical_action_id(
+        slot_id, query_text, actual_type, primary_position
+    )
+    primary["executor"] = CANONICAL_ACTION_EXECUTORS[actual_type]
+    primary["query_or_identifier"] = query_text
+    primary["executed"] = bool(executed)
+    primary["status"] = (
+        "failed" if technical_failure else "executed" if executed else "skipped"
+    )
+    primary["result_status"] = (
+        "technical_failure" if technical_failure else
+        "skipped" if not executed else
+        "successful_with_results" if int(records_found or 0) else
+        "successful_zero_result"
+    )
+    primary["records_found"] = int(records_found or 0)
+    primary["result_record_ids"] = sorted({
+        str(value) for value in (result_record_ids or []) if value
+    })
+    primary["backend_request_ids"] = (
+        [backend_request_id] if executed and backend_request_id else []
+    )
+    primary["backend_results"] = ([{
+        "backend": backend,
+        "backend_request_id": backend_request_id,
+        "result_status": primary["result_status"],
+        "records_found": int(records_found or 0),
+        "error": error,
+    }] if executed or backend_request_id else [])
+    primary["error"] = error
+    primary["failure_class"] = "backend_failure" if technical_failure else None
+
+    finalized = [primary]
+    for position, item in enumerate(items, start=1):
+        if item is primary:
+            continue
+        action_type = item.get("action_type")
+        if action_type not in CANONICAL_ACTION_EXECUTORS:
+            continue
+        item["action_id"] = item.get("action_id") or _canonical_action_id(
+            slot_id, query_text, action_type, position
+        )
+        item["executor"] = CANONICAL_ACTION_EXECUTORS[action_type]
+        item["executed"] = False
+        item["status"] = "superseded"
+        item["result_status"] = "superseded"
+        item["result_record_ids"] = []
+        item["backend_request_ids"] = []
+        item["terminal_reason"] = "not_dispatched_by_this_backend_request"
+        finalized.append(item)
+    return finalized
+
+
+def merge_action_result_traces(traces):
+    """Merge backend fan-out into one final result per logical action ID."""
+    merged = {}
+    order = []
+    for source in traces or []:
+        if not isinstance(source, dict):
+            continue
+        item = dict(source)
+        action_id = item.get("action_id")
+        if not action_id:
+            action_id = _canonical_action_id(
+                item.get("slot_id"),
+                item.get("query_or_identifier"),
+                item.get("action_type"),
+            )
+            item["action_id"] = action_id
+        if action_id not in merged:
+            merged[action_id] = item
+            order.append(action_id)
+            continue
+        current = merged[action_id]
+        current["backend_request_ids"] = list(dict.fromkeys(
+            list(current.get("backend_request_ids") or [])
+            + list(item.get("backend_request_ids") or [])
+        ))
+        backend_results = list(current.get("backend_results") or [])
+        seen_backend_results = {
+            (row.get("backend_request_id"), row.get("backend"))
+            for row in backend_results if isinstance(row, dict)
+        }
+        for row in item.get("backend_results") or []:
+            key = (row.get("backend_request_id"), row.get("backend"))
+            if key not in seen_backend_results:
+                backend_results.append(row)
+                seen_backend_results.add(key)
+        current["backend_results"] = backend_results
+        current["result_record_ids"] = sorted(set(
+            list(current.get("result_record_ids") or [])
+            + list(item.get("result_record_ids") or [])
+        ))
+        current["records_found"] = sum(
+            int(row.get("records_found") or 0) for row in backend_results
+        ) if backend_results else max(
+            int(current.get("records_found") or 0),
+            int(item.get("records_found") or 0),
+        )
+        statuses = {
+            row.get("result_status") for row in backend_results
+            if isinstance(row, dict)
+        } or {current.get("result_status"), item.get("result_status")}
+        if "successful_with_results" in statuses:
+            final_status = "successful_with_results"
+        elif "successful_zero_result" in statuses:
+            final_status = "successful_zero_result"
+        elif statuses <= {"skipped", "superseded"}:
+            final_status = (
+                "superseded" if "superseded" in statuses else "skipped"
+            )
+        elif "technical_failure" in statuses:
+            final_status = "technical_failure"
+        else:
+            final_status = current.get("result_status") or item.get("result_status")
+        current["result_status"] = final_status
+        current["executed"] = bool(
+            current.get("executed") or item.get("executed")
+        )
+        current["status"] = (
+            "failed" if final_status == "technical_failure" else
+            "executed" if current["executed"] else final_status
+        )
+    return [merged[action_id] for action_id in order]
+
+
+def canonicalize_action_final_states(trace, *, query_executed, primary_action_type):
+    """Normalize legacy executor outcomes to the six-state action contract."""
+    success_states = {"success", "completed", "resolved", "ok", "executed"}
+    failure_states = {
+        "timeout", "http_failure", "backend_failure", "malformed_payload",
+        "rate_limited", "nonzero_exit", "blocked_backend_failure",
+        "capability_blocker", "failed", "source_failure",
+    }
+    result = []
+    for source in trace or []:
+        if not isinstance(source, dict):
+            continue
+        item = dict(source)
+        status = str(item.get("result_status") or "").strip()
+        if status in CANONICAL_ACTION_FINAL_STATES:
+            final_status = status
+        elif status in success_states:
+            # A database record or completed screening artifact is a backend
+            # result even when its scientific finding is negative.
+            final_status = "successful_with_results"
+        elif status in failure_states:
+            final_status = "technical_failure"
+        elif status == "planned":
+            final_status = (
+                "superseded"
+                if query_executed and item.get("action_type") != primary_action_type
+                else "skipped" if not query_executed
+                else "technical_failure"
+            )
+        elif not query_executed:
+            final_status = "skipped"
+        else:
+            final_status = "technical_failure"
+        item["result_status"] = final_status
+        item["executed"] = bool(
+            query_executed
+            and final_status not in {
+                "skipped", "superseded", "terminal_not_applicable"
+            }
+        )
+        item["status"] = (
+            "failed" if final_status == "technical_failure" else
+            "executed" if item["executed"] else final_status
+        )
+        result.append(item)
+    return result
+
 
 @dataclass(frozen=True)
 class RunContext:

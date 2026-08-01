@@ -3457,17 +3457,7 @@ def source_type_for_action(action_type, leaf_registry_key=None):
     return "unknown_external_source"
 
 
-CANONICAL_ACTION_EXECUTORS = {
-    "keyword_literature_search": "literature_query_backend",
-    "exact_identifier_or_title_lookup": "literature_query_backend",
-    "alias_accession_resolution": "identifier_resolution_backend",
-    "fulltext_retrieval": "fulltext_fetcher",
-    "backward_citation_chain": "citation_chain_backend",
-    "forward_citation_chain": "citation_chain_backend",
-    "authoritative_database_lookup": "database_lookup_backend",
-    "independent_sequence_screen": "ncbi_amrfinderplus_executor",
-    "independent_genomic_marker_screen": "pharokka_phrogs_marker_executor",
-}
+CANONICAL_ACTION_EXECUTORS = query_utils.CANONICAL_ACTION_EXECUTORS
 
 
 def canonical_attempt_metadata(attempt, claim_id=None):
@@ -3488,6 +3478,49 @@ def canonical_attempt_metadata(attempt, claim_id=None):
         f"{attempt.get('slot_id') or ''}|{query_text}|{action_type}".encode("utf-8")
     ).hexdigest()[:20]
     trace = list(attempt.get("action_result_trace") or [])
+    backend = attempt.get("source") or attempt.get("database") or attempt.get("backend")
+    original_action_type = action_type
+    if query_utils.is_literature_backend(backend):
+        trace = query_utils.finalize_backend_action_trace(
+            trace,
+            declared_action_type=action_type,
+            slot_id=attempt.get("slot_id"),
+            query_text=query_text,
+            backend=backend,
+            backend_request_id=(
+                attempt.get("backend_request_id")
+                or attempt.get("backend_call_id")
+                or attempt.get("query_id")
+            ),
+            executed=bool(attempt.get("executed", True)),
+            records_found=int(attempt.get("records_found") or 0),
+            result_record_ids=(
+                attempt.get("record_ids")
+                or [
+                    record_id
+                    for item in trace
+                    for record_id in item.get("result_record_ids") or []
+                ]
+            ),
+            technical_failure=bool(
+                attempt.get("source_failure")
+                or str(attempt.get("status") or "").lower()
+                in {"source_failure", "search_failed", "failed"}
+            ),
+            error=attempt.get("source_error") or attempt.get("error"),
+        )
+        action_type = trace[0]["action_type"]
+        action_id = trace[0]["action_id"]
+        if original_action_type == "alias_accession_resolution":
+            construction = dict(
+                attempt.get("query_construction_metadata") or {}
+            )
+            construction.update({
+                "alias_expansion_applied": True,
+                "alias_expansion_role": "literature_query_construction",
+                "reconstructed_from_legacy_action_label": True,
+            })
+            attempt["query_construction_metadata"] = construction
     if not trace:
         trace = [{
             "action_id": action_id,
@@ -3497,6 +3530,26 @@ def canonical_attempt_metadata(attempt, claim_id=None):
             "result_record_ids": list(attempt.get("record_ids") or []),
             "query_or_identifier": query_text,
         }]
+    trace = query_utils.canonicalize_action_final_states(
+        trace,
+        query_executed=bool(attempt.get("executed", True)),
+        primary_action_type=action_type,
+    )
+    for position, item in enumerate(trace, start=1):
+        item.setdefault(
+            "action_id",
+            "evidence-action-" + hashlib.sha256(
+                f"{attempt.get('slot_id') or ''}|{query_text}|{position}|{item.get('action_type')}".encode("utf-8")
+            ).hexdigest()[:20],
+        )
+        if item.get("action_type") in CANONICAL_ACTION_EXECUTORS:
+            item["executor"] = CANONICAL_ACTION_EXECUTORS[
+                item["action_type"]
+            ]
+        item.setdefault(
+            "source_type",
+            source_type_for_action(item.get("action_type"), registry_key),
+        )
     source_types = list(attempt.get("source_types_attempted") or [])
     source_types.extend(
         item.get("source_type") for item in trace
@@ -3521,8 +3574,15 @@ def canonical_attempt_metadata(attempt, claim_id=None):
         "required_route": attempt.get("required_route") or "literature",
         "action_type": action_type,
         "action_id": action_id,
-        "action_executor": attempt.get("action_executor") or CANONICAL_ACTION_EXECUTORS[action_type],
+        "action_executor": (
+            CANONICAL_ACTION_EXECUTORS[action_type]
+            if query_utils.is_literature_backend(backend)
+            else attempt.get("action_executor") or CANONICAL_ACTION_EXECUTORS[action_type]
+        ),
         "action_result_trace": trace,
+        "query_construction_metadata": dict(
+            attempt.get("query_construction_metadata") or {}
+        ),
         "proposal_source": attempt.get("proposal_source") or "deterministic",
         "live_call_id": attempt.get("live_call_id"),
         "proposal_query_text": attempt.get("proposal_query_text"),
@@ -13627,7 +13687,10 @@ def build_query_budget_accounting(final):
                     "confidence_ceiling_under_current_evidence": query.get("confidence_ceiling_under_current_evidence"),
                     "next_required_source_type": query.get("next_required_source_type"),
                     "action_type": query.get("action_type") or "keyword_literature_search",
-                    "action_result_trace": list(query.get("action_result_trace") or []),
+                    "action_result_trace": [],
+                    "query_construction_metadata": dict(
+                        query.get("query_construction_metadata") or {}
+                    ),
                     "proposal_source": query.get("proposal_source") or "deterministic",
                     "live_call_id": query.get("live_call_id"),
                     "proposal_query_text": query.get("proposal_query_text"),
@@ -13659,7 +13722,6 @@ def build_query_budget_accounting(final):
                     query.get("claim_type"),
                 )
                 record["action_type"] = record.get("action_type") or query.get("action_type") or "keyword_literature_search"
-                record["action_result_trace"] = list(record.get("action_result_trace") or []) + list(query.get("action_result_trace") or [])
                 record["proposal_source"] = record.get("proposal_source") or query.get("proposal_source") or "deterministic"
                 record["live_call_id"] = record.get("live_call_id") or query.get("live_call_id")
                 record["proposal_query_text"] = (
@@ -13708,6 +13770,31 @@ def build_query_budget_accounting(final):
                     },
                     claim_id=record.get("claim_id"),
                 )
+                record["action_type"] = canonical.get("action_type")
+                record["action_id"] = canonical.get("action_id")
+                record["action_executor"] = canonical.get("action_executor")
+                record["action_result_trace"] = query_utils.merge_action_result_traces(
+                    list(record.get("action_result_trace") or [])
+                    + list(canonical.get("action_result_trace") or [])
+                )
+                construction = dict(
+                    record.get("query_construction_metadata") or {}
+                )
+                construction.update(
+                    canonical.get("query_construction_metadata") or {}
+                )
+                record["query_construction_metadata"] = construction
+                if query_utils.is_literature_backend(
+                    query.get("source")
+                    or query.get("database")
+                    or query.get("backend")
+                ):
+                    record["source_types_attempted"] = [
+                        source_type_for_action(
+                            record["action_type"],
+                            record.get("leaf_registry_key"),
+                        )
+                    ]
                 for field in (
                     "leaf_registry_key", "required_evidence_source_types",
                     "source_types_attempted", "target_reachable_under_current_plan",
@@ -13716,6 +13803,7 @@ def build_query_budget_accounting(final):
                     "proposal_source", "live_call_id", "failure_analysis", "strategy_change",
                     "proposal_query_text",
                     "accepted_query_or_action_id",
+                    "query_construction_metadata",
                 ):
                     if field not in record or record.get(field) in (None, [], ""):
                         record[field] = canonical.get(field)
@@ -17118,6 +17206,11 @@ def build_evidence_improvement_ledger(product_rows, phages, pairwise_matrix, pro
     timing_report = load_json_if_exists(outputs_dir / "pipeline_timing_report.json", {})
     pipeline_run = load_json_if_exists(outputs_dir / "evidence_pipeline_run.json", {})
     pipeline_context = load_json_if_exists(outputs_dir / "pipeline_execution_context.json", {})
+    controller_stop_reason = (
+        ((pipeline_run.get("phases") or {}).get("iterative") or {}).get(
+            "stop_reason"
+        )
+    )
     current_run_targeted_fetch = False if pipeline_context.get("cached_report_only") else targeted_fetch_ran_in_current_timing(timing_report)
     attach_current_run_fetch_evidence(phages, outputs_dir)
     proof_rows = build_literature_database_proof_rows(phages)
@@ -17346,6 +17439,7 @@ def build_evidence_improvement_ledger(product_rows, phages, pairwise_matrix, pro
             "cache_key": row.get("maturity_cache_key"),
             "cache_timestamp": cache_timestamp,
             "prior_attempt_summary": prior_attempt_summary,
+            "controller_stop_reason": controller_stop_reason,
         })
 
     relation_ledgers = []
@@ -20876,6 +20970,32 @@ def score_leaf_iteration_traces(leaf_claim_id, ledger_row, loaded_lineage=None):
             "terminal": True,
             "terminal_reason": "comprehensive_search_supports_insufficient_verdict",
             "strategy_signal": None,
+        })
+    controller_stop_reason = ledger_row.get("controller_stop_reason")
+    if (
+        traces
+        and not traces[-1].get("terminal")
+        and controller_stop_reason in {
+            "no_materially_new_external_strategy",
+            "no_materially_novel_strategy_after_replanner_execution",
+            "zero_records_after_retry",
+            "no_direct_candidates_after_retry",
+            "query_budget_exhausted",
+            "literature_cannot_resolve_claim",
+            "literature_or_database_evidence_cannot_resolve_claim",
+        }
+        and not any(trace.get("source_failures") for trace in traces)
+    ):
+        # A per-query zero-yield signal is not terminal. The same reason on
+        # the controller's final run record is: it is written only after the
+        # bounded iterative scheduler has no further executable slot.
+        traces[-1].update({
+            "next_action": "terminal_evidence_insufficient",
+            "iteration_outcome": "terminal_evidence_insufficient",
+            "terminal": True,
+            "terminal_reason": controller_stop_reason,
+            "strategy_signal": None,
+            "controller_stop_consumed": True,
         })
     return traces
 
