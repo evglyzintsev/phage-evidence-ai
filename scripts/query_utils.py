@@ -415,6 +415,24 @@ def deduplicate_query_pairs(query_pairs, max_results: int):
                 "evidence_request_id": query_obj.get("evidence_request_id"),
                 "iteration": query_obj.get("query_iteration"),
                 "logical_query_id": (primary or {}).get("logical_query_id") or logical_query_id(query_obj),
+                "proposal_source": query_obj.get("proposal_source"),
+                "live_call_id": query_obj.get("live_call_id"),
+                "proposal_query_text": query_obj.get("proposal_query_text")
+                or query_obj.get("europe_pmc_query")
+                or query_obj.get("pubmed_query"),
+                "accepted_query_or_action_id": query_obj.get(
+                    "accepted_query_or_action_id"
+                ),
+                "failure_analysis": query_obj.get("failure_analysis"),
+                "strategy_change": query_obj.get("strategy_change")
+                or query_obj.get("refinement_reason"),
+                "prior_strategy": query_obj.get("prior_strategy"),
+                "refinement_trigger": query_obj.get(
+                    "refinement_trigger"
+                ),
+                "query_diff_reason": query_obj.get("query_diff_reason"),
+                "terms_added": list(query_obj.get("terms_added") or []),
+                "terms_removed": list(query_obj.get("terms_removed") or []),
                 "reason": "exact_duplicate_query_pair",
             })
             continue
@@ -448,6 +466,24 @@ def deduplicate_query_pairs(query_pairs, max_results: int):
                 "evidence_request_id": query_obj.get("evidence_request_id"),
                 "iteration": query_obj.get("query_iteration"),
                 "logical_query_id": duplicate_of.get("logical_query_id") or logical_query_id(query_obj),
+                "proposal_source": query_obj.get("proposal_source"),
+                "live_call_id": query_obj.get("live_call_id"),
+                "proposal_query_text": query_obj.get("proposal_query_text")
+                or query_obj.get("europe_pmc_query")
+                or query_obj.get("pubmed_query"),
+                "accepted_query_or_action_id": query_obj.get(
+                    "accepted_query_or_action_id"
+                ),
+                "failure_analysis": query_obj.get("failure_analysis"),
+                "strategy_change": query_obj.get("strategy_change")
+                or query_obj.get("refinement_reason"),
+                "prior_strategy": query_obj.get("prior_strategy"),
+                "refinement_trigger": query_obj.get(
+                    "refinement_trigger"
+                ),
+                "query_diff_reason": query_obj.get("query_diff_reason"),
+                "terms_added": list(query_obj.get("terms_added") or []),
+                "terms_removed": list(query_obj.get("terms_removed") or []),
                 "reason": "semantic_duplicate_requires_material_strategy_difference",
             })
             duplicate_rejections.append(semantic_rejections[-1])

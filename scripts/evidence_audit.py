@@ -2789,6 +2789,39 @@ def has_clean_direct_claim_support(claim_result: dict):
     return False
 
 
+def direct_support_requires_resolving_source_upgrade(claim_result: dict) -> bool:
+    """Detect research-grade lifecycle support that still needs acquisition.
+
+    An abstract can establish a useful exact-phage lifecycle observation, but
+    the material lifecycle leaf explicitly asks for peer-reviewed full text or
+    exact experimental characterization.  Treating the abstract as a reason
+    not to schedule that configured route left a customer-facing leaf pending
+    with no executable request.
+    """
+    if claim_result.get("claim_type") != "lifestyle_safety":
+        return False
+    resolving_types = set(
+        claim_result.get("resolving_evidence_source_types") or []
+    )
+    if not resolving_types:
+        return False
+    direct_rows = [
+        ev
+        for bucket in ("supporting_evidence", "paper_evidence_used")
+        for ev in claim_result.get(bucket, []) or []
+        if ev.get("claim_support_quality") == "direct_support"
+        and ev.get("paper_json_route") == "supports_score_claim"
+        and not ev.get("metadata_warnings")
+    ]
+    if not direct_rows:
+        return False
+    return not any(
+        str(ev.get("source_type") or ev.get("evidence_type") or "")
+        in resolving_types
+        for ev in direct_rows
+    )
+
+
 def claim_needs_missing_evidence_request(claim_result: dict):
     if (
         claim_result.get("stop_early_reason") == "blocked_by_hard_safety_flags_or_manual_review"
@@ -2796,7 +2829,10 @@ def claim_needs_missing_evidence_request(claim_result: dict):
     ):
         return False
 
-    if has_clean_direct_claim_support(claim_result):
+    if (
+        has_clean_direct_claim_support(claim_result)
+        and not direct_support_requires_resolving_source_upgrade(claim_result)
+    ):
         return False
 
     if not evidence_policy.should_trigger_online_fetch(claim_result.get("claim_type")):
@@ -4163,6 +4199,7 @@ def record_llm_judge_attempt(
     status: str,
     elapsed_seconds: float,
     error=None,
+    structured_result=None,
 ) -> str:
     call_id = f"{_LLM_JUDGE_RUN_ID or 'run-unscoped'}:llm-call-{len(LLM_JUDGE_ATTEMPT_EVENTS) + 1:06d}"
     LLM_JUDGE_ATTEMPT_EVENTS.append({
@@ -4197,6 +4234,14 @@ def record_llm_judge_attempt(
         "durable_consumer": None,
         "elapsed_seconds": round(float(elapsed_seconds or 0.0), 3),
         "error": str(error or "")[:600] or None,
+        # Routing stages must retain the exact parsed proposal on the
+        # canonical attempt event.  Otherwise a later projection can prove
+        # that a call happened, but cannot prove which queries it produced.
+        "structured_result": (
+            dict(structured_result)
+            if isinstance(structured_result, dict)
+            else None
+        ),
     })
     return call_id
 
@@ -4227,15 +4272,17 @@ def record_llm_judge_plan_event(
         "claim_id": item.get("claim_id"),
         "claim_type": claim_type,
         "evidence_id": evidence_id,
-        "target_type": "manual_review",
+        "target_type": "automated_ambiguity",
         "identity_tier": item.get("identity_scope") or item.get("evidence_quality") or "unknown",
         "evidence_domain": item.get("required_domain") or required_evidence_domain(claim_type),
         "claim_domain": claim_type,
         "directness": "ambiguous_exact_candidate_screen",
-        "rejection_status": "accepted_manual_review_screen",
+        "rejection_status": "accepted_ambiguity_candidate",
         "should_judge": True,
         "skip_reason": None,
-        "source_selection_path": "evidence_audit.optional_llm_manual_review_screen",
+        "source_selection_path": (
+            "evidence_audit.automated_ambiguity_adjudication"
+        ),
         "cache_key": cache_key,
         "model": model,
         "planned_before_execution": True,
@@ -4398,6 +4445,7 @@ def run_scoped_llm_json_call(
                 timeout_seconds=timeout,
                 status=status,
                 elapsed_seconds=elapsed,
+                structured_result=result,
             ))
             LLM_JUDGE_COUNTERS["llm_judge_seconds"] = round(
                 LLM_JUDGE_COUNTERS.get("llm_judge_seconds", 0.0) + elapsed,
@@ -4955,7 +5003,7 @@ def record_llm_judge_event(item: dict, sample: str, claim_type: str) -> None:
         "plan_event_id": item.get("llm_plan_event_id"),
         "evidence_id": evidence_id,
         "evidence_source": evidence_key["source"],
-        "target_type": "manual_review",
+        "target_type": "automated_ambiguity",
         "screening_only": True,
         "attempted": attempted,
         "live": live,
@@ -5152,6 +5200,25 @@ def has_direct_lytic_absence_text(text: str) -> bool:
         any(term in normalized for term in generic_lytic_terms)
         and not any(term in normalized for term in physiological_arrest_terms)
     )
+
+
+def has_explicit_lifecycle_exclusion_text(text: str) -> bool:
+    """Return true only when the passage supports the full exclusion claim.
+
+    ``Virulent`` describes observed lifecycle behaviour, but by itself does
+    not state absence of lysogeny machinery, integrase, or prophage markers.
+    Those stronger facts need their own explicit language (and genomic-marker
+    absence remains independently owned by the sequence screen).
+    """
+    return text_has_any(text, [
+        "strictly lytic", "obligately lytic", "obligate lytic",
+        "no known lysogenic cycle", "no lysogenic cycle", "no lysogeny",
+        "no lysogen formation", "does not form lysogens",
+        "do not form lysogens", "lacks integrase", "lack integrase",
+        "no integrase", "no repressor", "no prophage genes",
+        "no integrase/repressor/prophage genes",
+        "absence of lysogeny genes",
+    ])
 
 
 def has_direct_lifestyle_risk_text(text: str) -> bool:
@@ -5863,9 +5930,26 @@ def assess_claim_support_quality(item: dict, sample: str, claim_type: str, repor
                 )
             )
         ):
+            if (
+                natural_candidate_lifecycle
+                and not has_explicit_lifecycle_exclusion_text(text)
+            ):
+                scoped_applicability = {
+                    **(lifecycle_applicability or {}),
+                    "evidence_assertion_scope": (
+                        "virulent_lifecycle_behavior_only"
+                    ),
+                    "genomic_marker_implication": False,
+                }
+                return claim_support_response(
+                    "partial_support",
+                    "The passage identifies the wild-type candidate as a virulent phage, supporting only virulent/lytic lifecycle behavior; it does not establish absence of lysogeny, integrase, repressor, or prophage markers.",
+                    "partially_supports_score_claim",
+                    applicability=scoped_applicability,
+                )
             return claim_support_response(
                 "direct_support",
-                "Direct lytic/no-lysogeny/no-integrase language supports the score.json lifestyle-marker absence claim.",
+                "Explicit strictly lytic or no-lysogeny language supports the observed lifecycle-behaviour claim; genomic-marker absence remains independently owned by the sequence screen.",
                 "supports_score_claim",
                 applicability=lifecycle_applicability,
             )

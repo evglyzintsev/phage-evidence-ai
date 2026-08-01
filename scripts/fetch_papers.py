@@ -525,6 +525,14 @@ def load_query_plan(query_plan: Path, max_queries_per_claim: int = 5, priorities
                 label_suffix = idx
             if not epmc_query:
                 continue
+            # Keep the exact proposal text distinct from the backend query.
+            # The executor may append a canonical candidate-identity filter,
+            # but that transport transformation must not erase which live LLM
+            # event produced the proposal.
+            proposal_query_text = (
+                query.get("proposal_query_text") or epmc_query
+                if isinstance(query, dict) else epmc_query
+            )
             identity_filter_mode = (
                 query.get("identity_filter_mode")
                 if isinstance(query, dict) else None
@@ -569,6 +577,33 @@ def load_query_plan(query_plan: Path, max_queries_per_claim: int = 5, priorities
                     query.get("required_domain") if isinstance(query, dict) else None
                 ) or request.get("required_domain") or request.get("evidence_domain"),
                 "strategy_class": strategy_class,
+                "proposal_query_text": proposal_query_text,
+                "proposal_source": (
+                    query.get("proposal_source") if isinstance(query, dict) else None
+                ) or "deterministic",
+                "live_call_id": (
+                    query.get("live_call_id") if isinstance(query, dict) else None
+                ),
+                "accepted_query_or_action_id": (
+                    query.get("accepted_query_or_action_id") if isinstance(query, dict) else None
+                ),
+                "failure_analysis": (
+                    query.get("failure_analysis") if isinstance(query, dict) else None
+                ),
+                "strategy_change": (
+                    query.get("strategy_change") if isinstance(query, dict) else None
+                ) or (
+                    query.get("refinement_reason") if isinstance(query, dict) else None
+                ),
+                "prior_strategy": (
+                    query.get("prior_strategy") if isinstance(query, dict) else None
+                ) or request.get("prior_strategy"),
+                "action_type": (
+                    query.get("action_type") if isinstance(query, dict) else None
+                ),
+                "action_sequence": (
+                    list(query.get("action_sequence") or []) if isinstance(query, dict) else []
+                ),
                 "identity_filter_mode": identity_filter_mode,
                 "normalized_query_hash": (
                     query.get("normalized_query_hash") if isinstance(query, dict) else None

@@ -68,7 +68,10 @@ class Issue133ApplicabilityRuntimeTests(unittest.TestCase):
             "lifestyle_safety",
             report_values={"integrase": False, "lysogeny": False},
         )
-        self.assertEqual(result["paper_json_route"], "supports_score_claim")
+        self.assertEqual(
+            result["paper_json_route"],
+            "partially_supports_score_claim",
+        )
         self.assertEqual(
             result["lifecycle_phenomenon"],
             "strictly_lytic_or_virulent",
@@ -79,6 +82,11 @@ class Issue133ApplicabilityRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(result["applicability_target_claim_id"], claim_id)
         self.assertEqual(result["applicability_judgment_status"], "resolved")
+        self.assertFalse(result["genomic_marker_implication"])
+        self.assertIn(
+            "does not establish absence",
+            result["route_reason"],
+        )
 
     def test_engineered_t7_lytic_sentence_does_not_generalize(self):
         result = evidence_audit.classify_lifecycle_applicability(

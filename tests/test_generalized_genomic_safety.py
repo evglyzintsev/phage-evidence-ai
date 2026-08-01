@@ -218,7 +218,16 @@ class GeneralizedGenomicSafetyTests(unittest.TestCase):
             "lifestyle_safety",
             report_values={"integrase": False, "lysogeny": False},
         )
-        self.assertEqual(result["paper_json_route"], "supports_score_claim")
+        self.assertEqual(
+            result["paper_json_route"],
+            "partially_supports_score_claim",
+        )
+        self.assertEqual(result["claim_support_quality"], "partial_support")
+        self.assertEqual(
+            result["evidence_assertion_scope"],
+            "virulent_lifecycle_behavior_only",
+        )
+        self.assertIn("does not establish absence", result["route_reason"])
         self.assertEqual(
             result["candidate_system"],
             "natural_wild_type",
@@ -258,7 +267,16 @@ class GeneralizedGenomicSafetyTests(unittest.TestCase):
             "lifestyle_safety",
             report_values={"lysogeny": False},
         )
-        self.assertEqual(result["paper_json_route"], "supports_score_claim")
+        self.assertEqual(
+            result["paper_json_route"],
+            "partially_supports_score_claim",
+        )
+        self.assertEqual(result["claim_support_quality"], "partial_support")
+        self.assertEqual(
+            result["evidence_assertion_scope"],
+            "virulent_lifecycle_behavior_only",
+        )
+        self.assertIn("does not establish absence", result["route_reason"])
         self.assertEqual(
             result["score_effect_scope"],
             "observed_lifecycle_behavior_claim",
@@ -1363,6 +1381,98 @@ class GeneralizedGenomicSafetyTests(unittest.TestCase):
             {row["terminal_fate"] for row in trace["records"]},
             {"rejected_wrong_identity", "rejected_wrong_domain"},
         )
+
+    def test_duplicate_backend_occurrences_share_one_candidate_claim_fate(self):
+        records = [
+            {
+                "candidate_id": "T7",
+                "triggered_by_claim_id": "T7_LIFECYCLE_BEHAVIOUR",
+                "title": "T7 expression-vector component",
+                "pmcid": "PMC10134795",
+                "slot_id": f"slot-{index}",
+                "logical_query_id": f"logical-{index}",
+                "backend_request_id": f"backend-{index}",
+                "query_iteration": index,
+                "pre_pdf_screen": {
+                    "metadata_identity_pass": False,
+                    "domain_pass": True,
+                    "directness_pass": True,
+                    "source_is_tool_component": True,
+                    "skip_reason": "tool_component",
+                },
+            }
+            for index in (1, 2)
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            outputs = Path(tmp)
+            metadata_dir = outputs / "targeted_fetch_metadata"
+            metadata_dir.mkdir()
+            (metadata_dir / "T7_iter.json").write_text(
+                json.dumps({
+                    "run_id": "run-test",
+                    "record_occurrence_ledger": records,
+                }),
+                encoding="utf-8",
+            )
+            trace = (
+                compare_scores
+                .build_post_fulltext_candidate_trace_artifact({
+                    "outputs_dir": str(outputs),
+                    "run_id": "run-test",
+                    "ranked_phages": [{"phage_id": "T7"}],
+                    "literature_database_proof_rows": [],
+                    "evidence_claim_links": [],
+                })
+            )
+        self.assertEqual(len(trace["retrieval_occurrences"]), 2)
+        projection_sets = [
+            tuple(row["candidate_claim_projection_ids"])
+            for row in trace["retrieval_occurrences"]
+        ]
+        self.assertTrue(all(projection_sets))
+        self.assertEqual(projection_sets[0], projection_sets[1])
+        self.assertEqual(
+            trace["summary"]["canonical_records"],
+            1,
+        )
+
+    def test_direct_canonical_reference_fulltext_is_strong_entity_evidence(self):
+        claim = {
+            "claim_id": "T7_LIFECYCLE_BEHAVIOUR",
+            "claim_type": "lifestyle_safety",
+            "claim_text": (
+                "T7 has a reported lytic/non-lysogenic lifecycle "
+                "interpretation."
+            ),
+        }
+        evidence = {
+            "source_title": "Wild-type T7 lifecycle characterization",
+            "source_type": "retrieved_full_text",
+            "pmid": "40407328",
+            "evidence_scope": "canonical_reference_entity",
+            "canonical_reference_accession": "NC_001604.1",
+            "exact_delfi_input_identity_proven": False,
+            "judgment_passage": (
+                "The wild-type T7 Escherichia coli phage is virulent "
+                "and follows a lytic lifecycle."
+            ),
+            "fulltext_checked": True,
+            "claim_support_quality": "direct_support",
+            "paper_json_route": "supports_score_claim",
+        }
+        item = compare_scores.build_literature_evidence_item(
+            claim,
+            evidence,
+            sample="T7",
+        )
+        proof = compare_scores.proof_row_from_evidence_item(
+            "T7",
+            item,
+        )
+        self.assertEqual(item["precision_score"], 0.9)
+        self.assertEqual(proof["proof_strength"], "strong")
+        self.assertEqual(proof["final_route"], "finalist")
+        self.assertFalse(item["exact_delfi_input_identity_proven"])
 
 
 if __name__ == "__main__":

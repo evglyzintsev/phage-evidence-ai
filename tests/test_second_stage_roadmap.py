@@ -592,6 +592,7 @@ class SecondStageRoadmapTests(unittest.TestCase):
             },
             {
                 "llm_live_calls_attempted": 0,
+                "llm_final_judge_live_calls_attempted": 3,
                 "llm_judge_cache_hits": 3,
                 "llm_calls_attempted": 3,
             },

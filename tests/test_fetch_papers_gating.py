@@ -503,6 +503,49 @@ class FetchPapersGatingTests(unittest.TestCase):
 
         self.assertEqual(queries[0]["expected_confidence_gain"], 0.08)
 
+    def test_query_plan_preserves_live_proposal_lineage_through_identity_filter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = Path(tmp) / "plan.json"
+            plan.write_text(json.dumps({
+                "sample": "Phi29",
+                "candidate_identity": {
+                    "candidate_aliases": ["Bacillus phage phi29"],
+                },
+                "requests": [{
+                    "claim_id": "Phi29_LIFECYCLE_BEHAVIOUR",
+                    "leaf_claim_id": "Phi29_LIFECYCLE_BEHAVIOUR",
+                    "claim_type": "temperate_lifestyle_risk",
+                    "candidate_id": "Phi29",
+                    "suggested_queries": [{
+                        "slot_id": "phi29-live-slot",
+                        "europe_pmc_query": '"Phi29" lifecycle behaviour',
+                        "pubmed_query": '"Phi29" lifecycle behaviour',
+                        "proposal_source": "live_llm",
+                        "live_call_id": "run-test:llm-call-000001",
+                        "accepted_query_or_action_id": "accepted-query-1",
+                    }],
+                }],
+            }), encoding="utf-8")
+
+            queries = fetch_papers.load_query_plan(
+                plan,
+                max_queries_per_claim=1,
+                identity_bootstrap={
+                    "status": "resolved",
+                    "candidate_aliases": ["Bacillus phage phi29"],
+                },
+            )
+
+        self.assertEqual(queries[0]["proposal_source"], "live_llm")
+        self.assertEqual(
+            queries[0]["live_call_id"], "run-test:llm-call-000001"
+        )
+        self.assertEqual(
+            queries[0]["proposal_query_text"], '"Phi29" lifecycle behaviour'
+        )
+        self.assertIn("Bacillus phage phi29", queries[0]["europe_pmc_query"])
+
+
     def test_failed_backend_query_is_logged_once(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

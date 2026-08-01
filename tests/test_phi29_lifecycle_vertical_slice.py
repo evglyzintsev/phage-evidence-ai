@@ -88,7 +88,14 @@ class Phi29LifecycleVerticalSliceTest(unittest.TestCase):
             self.assertEqual(lifecycle["terminal_state"], "pending_replan")
             self.assertFalse(lifecycle["execution_terminal"])
             self.assertFalse(lifecycle["scientifically_resolved"])
-            self.assertEqual(lifecycle["outstanding_slot_ids"], [])
+            # The configured lifecycle action is now materialized even in
+            # skip-fetch mode; the two slots remain outstanding because this
+            # fixture deliberately disables network execution.
+            self.assertEqual(len(lifecycle["outstanding_slot_ids"]), 2)
+            self.assertTrue(all(
+                slot_id.startswith(f"{CLAIM_ID}::external_literature_route::")
+                for slot_id in lifecycle["outstanding_slot_ids"]
+            ))
             self.assertEqual(
                 lifecycle["next_action"], "run_bounded_query_replanner"
             )
@@ -162,7 +169,19 @@ class Phi29LifecycleVerticalSliceTest(unittest.TestCase):
                 row for row in report["operation_execution_ledger"]["scientific_actions"]
                 if row.get("consumer_claim_id") == CLAIM_ID
             ]
-            self.assertEqual(lifecycle_actions, [])
+            planned_query_slots = [
+                row for row in lifecycle_actions
+                if row.get("action_type") == "evidence_query_slot"
+                and row.get("terminal") is False
+            ]
+            self.assertEqual(len(planned_query_slots), 2)
+            self.assertTrue(all(
+                row.get("executed") is False for row in lifecycle_actions
+            ))
+            self.assertTrue(all(
+                row.get("terminal_state") in {None, "planned", "skipped"}
+                for row in lifecycle_actions
+            ))
 
             self.assertIn(
                 CLAIM_ID,

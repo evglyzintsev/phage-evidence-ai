@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import sys
+from datetime import datetime
 from pathlib import Path
 
 
@@ -55,6 +56,7 @@ CANONICAL_LEAF_SOURCE_REGISTRY = {
 }
 CANONICAL_RUN_STATE_SCHEMA_VERSION = "2026-07-12.canonical-run-state-v1"
 CANONICAL_RUN_STATE_FIELDS = (
+    "run_input_manifest",
     "claim_execution_states",
     "query_budget_accounting",
     "evidence_improvement_ledger",
@@ -496,7 +498,7 @@ def build_metric_source(report):
         "LLM final-judge live calls attempted": run_summary.get("llm_final_judge_live_calls_attempted"),
         "LLM total live calls attempted": run_summary.get("llm_total_live_calls_attempted"),
         "LLM triage to finalist route": run_summary.get("llm_triage_to_finalist"),
-        "LLM triage to manual review": run_summary.get("llm_triage_to_manual_review"),
+        "LLM triage to automated ambiguity adjudication": run_summary.get("llm_triage_to_manual_review"),
         "LLM triage to rejected": run_summary.get("llm_triage_to_rejected"),
         "LLM triage skip reason": run_summary.get("llm_triage_skip_reason"),
         "Attempt literature-90 for targetable claims": run_summary.get("attempt_literature_90_for_targetable_claims"),
@@ -532,7 +534,7 @@ def build_metric_source(report):
         "LLM judgment target type": run_summary.get("llm_judgment_target_type"),
         "LLM judged finalist count": run_summary.get("llm_judged_finalist_count"),
         "LLM judged non-finalist count": run_summary.get("llm_judged_non_finalist_count"),
-        "LLM judged manual-review count": run_summary.get("llm_judged_manual_review_count"),
+        "LLM judged automated-ambiguity count": run_summary.get("llm_judged_manual_review_count"),
         "Unique finalist evidence count": run_summary.get("unique_finalist_evidence_count"),
         "Finalist evidence items with judgment": run_summary.get("finalist_evidence_items_with_judgment"),
         "Finalist evidence not judged reason": run_summary.get("finalist_evidence_not_judged_reason"),
@@ -810,7 +812,14 @@ def verify_required_artifacts(artifacts_dir, errors):
             add_error(errors, f"missing required artifact: {filename}")
 
 
-def verify_manifest(manifest, report_json_path, markdown_path, artifacts_dir, errors):
+def verify_manifest(
+    manifest,
+    report,
+    report_json_path,
+    markdown_path,
+    artifacts_dir,
+    errors,
+):
     expected_json = manifest.get("report_json_hash")
     expected_md = manifest.get("markdown_hash")
     if expected_json and expected_json != sha256_file(report_json_path):
@@ -829,10 +838,155 @@ def verify_manifest(manifest, report_json_path, markdown_path, artifacts_dir, er
     for field in ("git_commit_sha", "command_executed", "start_timestamp", "end_timestamp", "mode", "cache_mode"):
         if not manifest.get(field):
             add_error(errors, f"audit_manifest.json missing {field}")
+    if manifest.get("timing_owner") == "pipeline_wall_clock":
+        pipeline_paths = (
+            artifacts_dir.parent / "evidence_pipeline_run.json",
+            artifacts_dir.parent.parent / "logs" / "evidence_pipeline_run.json",
+        )
+        timing_paths = (
+            artifacts_dir.parent / "pipeline_timing_report.json",
+            artifacts_dir.parent.parent / "logs" / "pipeline_timing_report.json",
+        )
+        pipeline_run = next(
+            (read_json(path) for path in pipeline_paths if path.exists()),
+            {},
+        )
+        timing_report = next(
+            (read_json(path) for path in timing_paths if path.exists()),
+            {},
+        )
+        runtime_seconds = float(
+            pipeline_run.get("pipeline_runtime_seconds")
+            or pipeline_run.get("wall_clock_runtime_seconds")
+            or pipeline_run.get("elapsed_seconds")
+            or timing_report.get("pipeline_elapsed_seconds")
+            or 0.0
+        )
+        if manifest.get("start_timestamp") != pipeline_run.get("started_at_utc"):
+            add_error(errors, "audit manifest start does not match pipeline start")
+        if abs(float(manifest.get("pipeline_runtime_seconds") or 0.0) - runtime_seconds) > 0.01:
+            add_error(errors, "audit manifest pipeline runtime disagrees with terminal summary")
+        if abs(float(timing_report.get("pipeline_elapsed_seconds") or 0.0) - runtime_seconds) > 0.01:
+            add_error(errors, "pipeline timing report disagrees with terminal runtime")
+        try:
+            started_dt = datetime.fromisoformat(
+                str(manifest.get("start_timestamp")).replace("Z", "+00:00")
+            )
+            ended_dt = datetime.fromisoformat(
+                str(manifest.get("end_timestamp")).replace("Z", "+00:00")
+            )
+            duration = max(0.0, (ended_dt - started_dt).total_seconds())
+            if abs(duration - float(manifest.get("duration_seconds") or 0.0)) > 0.01:
+                add_error(errors, "audit manifest duration is not derived from its timestamps")
+            if abs(duration - runtime_seconds) > max(1.0, runtime_seconds * 0.01):
+                add_error(errors, "audit manifest duration contradicts pipeline runtime")
+        except (TypeError, ValueError):
+            add_error(errors, "audit manifest pipeline timing timestamps are invalid")
     if not isinstance(manifest.get("input_files"), list) or not manifest.get("input_files"):
         add_error(errors, "audit_manifest.json missing input_files with SHA256 hashes")
     if not manifest.get("score_json_hash"):
         add_error(errors, "audit_manifest.json missing score_json_hash")
+    input_files = manifest.get("input_files") or []
+    required_input_fields = {
+        "candidate_id", "source_identity", "sha256",
+        "schema_adapter", "schema_adapter_version",
+    }
+    for row in input_files:
+        missing = sorted(
+            field
+            for field in required_input_fields
+            if not row.get(field)
+        )
+        if missing:
+            add_error(
+                errors,
+                "audit input manifest row missing "
+                + ", ".join(missing),
+            )
+    aggregate_payload = {
+        "schema_version": (
+            "2026-07-30.multi-input-score-manifest-v1"
+        ),
+        "ordered_inputs": [
+            {
+                key: row.get(key)
+                for key in (
+                    "candidate_id", "source_identity", "sha256",
+                    "schema_adapter", "schema_adapter_version",
+                )
+            }
+            for row in input_files
+        ],
+    }
+    recomputed_aggregate = (
+        hashlib.sha256(
+            json.dumps(
+                aggregate_payload,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        if input_files
+        else None
+    )
+    if (
+        manifest.get("score_json_hash")
+        and manifest.get("score_json_hash")
+        != recomputed_aggregate
+    ):
+        add_error(
+            errors,
+            "audit input manifest aggregate score hash is invalid",
+        )
+    report_input_manifest = report.get("run_input_manifest") or {}
+    if report_input_manifest and (
+        report_input_manifest.get("input_files") != input_files
+        or report_input_manifest.get("score_json_hash")
+        != manifest.get("score_json_hash")
+    ):
+        add_error(
+            errors,
+            "report and audit artifact use different run input "
+            "manifests",
+        )
+    context_paths = (
+        artifacts_dir.parent / "pipeline_execution_context.json",
+        artifacts_dir.parent.parent / "logs"
+        / "pipeline_execution_context.json",
+    )
+    context = next(
+        (
+            read_json(path)
+            for path in context_paths
+            if path.exists()
+        ),
+        {},
+    )
+    registry = {
+        str(row.get("candidate_id") or ""): row
+        for row in (
+            (context.get("scientific_run_context") or {}).get(
+                "candidate_registry"
+            )
+            or []
+        )
+    }
+    for row in input_files:
+        registry_row = registry.get(str(row.get("candidate_id") or ""))
+        if not registry_row:
+            continue
+        source_path = Path(
+            str(registry_row.get("score_input_path") or "")
+        )
+        if source_path.exists() and (
+            sha256_file(source_path) != row.get("sha256")
+        ):
+            add_error(
+                errors,
+                f"{row.get('candidate_id')}: score input SHA256 "
+                "does not match discovered DELFI score file",
+            )
 
 
 def verify_metrics(report, search_rows, raw_records, evidence_links, errors):
@@ -903,6 +1057,7 @@ def verify_metrics(report, search_rows, raw_records, evidence_links, errors):
         and query_count_from_report(report) > 0
         and cache_hits == 0
         and not saved_fixture_actions_only
+        and not report.get("offline_screening_only")
     ):
         add_error(errors, "near-zero total_runtime_seconds with nonzero queries_attempted and zero cache_hits is not plausible current-run accounting")
 
@@ -1478,6 +1633,20 @@ def verify_genomic_safety_scope(report, markdown_text, errors):
                 errors,
                 f"{record.get('evidence_id')}: production evidence record lacks an automated fate",
             )
+    for operation in (
+        (report.get("llm_event_ledger") or {}).get(
+            "planned_operations"
+        )
+        or []
+    ):
+        if operation.get("target_type") in {
+            "manual_review", "human_review", "customer_review",
+        }:
+            add_error(
+                errors,
+                "production LLM ledger retains a manual-review "
+                "target",
+            )
 
 
 def verify_client_path_sanitization(report, markdown_text, errors):
@@ -1880,6 +2049,147 @@ def verify_candidate_score_consistency(report, errors):
         )
     ):
         add_error(errors, "client-publishable report includes a non-final candidate score-consistency verdict")
+
+
+def verify_final_leaf_projection_consistency(report, errors):
+    """Compare selected final projections to the canonical material ledger."""
+    canonical_rows = (
+        (report.get("primary_score_parent_assessment") or {}).get(
+            "canonical_material_leaf_ledger"
+        )
+        or (report.get("score_leaf_publication_gate") or {}).get(
+            "canonical_material_leaf_ledger"
+        )
+        or []
+    )
+    canonical = {
+        str(row.get("leaf_claim_id")): row.get("state")
+        for row in canonical_rows
+        if row.get("leaf_claim_id")
+    }
+    if not canonical:
+        return
+    roots = {
+        "ranked_phages": report.get("ranked_phages") or [],
+        "score_reliability_by_candidate": report.get("score_reliability_by_candidate") or {},
+        "claim_level_score_validation": report.get("claim_level_score_validation") or {},
+        "external_validation": report.get("external_validation") or {},
+        "technical_reliability": report.get("technical_reliability") or {},
+        "evidence_improvement_ledger": report.get("evidence_improvement_ledger") or [],
+        "candidate_score_consistency": report.get("candidate_score_consistency") or [],
+    }
+
+    def walk(value, path):
+        if isinstance(value, dict):
+            if value.get("diagnostic_only") is True or value.get("selected_audit_scope") is False:
+                return
+            leaf_id = str(value.get("leaf_claim_id") or "")
+            if leaf_id in canonical:
+                is_leaf_state_projection = bool(
+                    "terminal_state" in value
+                    or "assessment_state" in value
+                    or "leaf_audits_terminal" in value
+                )
+                if not is_leaf_state_projection:
+                    for key, child in value.items():
+                        walk(child, f"{path}.{key}")
+                    return
+                terminal = str(value.get("terminal_state") or "").lower()
+                state = str(
+                    value.get("assessment_state")
+                    or value.get("state")
+                    or ""
+                ).lower()
+                status = str(
+                    value.get("external_verdict")
+                    or value.get("external_validation")
+                    or value.get("status")
+                    or ""
+                ).lower()
+                # Scientific uncertainty is not the same thing as scheduler
+                # work remaining.  A terminal technical blocker legitimately
+                # carries an unresolved external verdict, so use that verdict
+                # only when the projection has no explicit execution state.
+                projection_pending = bool(
+                    terminal == "pending_replan"
+                    or state == "pending_automated_action"
+                    or (
+                        not terminal
+                        and not state
+                        and status in {"unresolved", "not_attempted"}
+                    )
+                )
+                canonical_pending = canonical[leaf_id] == "pending_automated_action"
+                if projection_pending != canonical_pending:
+                    add_error(
+                        errors,
+                        f"{leaf_id}: final projection {path} disagrees with canonical material-leaf state",
+                    )
+                return
+            for key, child in value.items():
+                if any(token in str(key).lower() for token in (
+                    "iteration_trace", "history", "prior_state",
+                    "planner_trace", "diagnostic_projection",
+                )):
+                    continue
+                walk(child, f"{path}.{key}")
+        elif isinstance(value, list):
+            for index, child in enumerate(value):
+                walk(child, f"{path}[{index}]")
+
+    for root_name, root in roots.items():
+        walk(root, root_name)
+
+    if report.get("execution_complete") is True:
+        for phage in report.get("ranked_phages") or []:
+            for leaf_id, route in (
+                (phage.get("external_evidence_route") or {}).get("leaf_routes") or {}
+            ).items():
+                if leaf_id in canonical and route.get("next_action"):
+                    add_error(
+                        errors,
+                        f"{leaf_id}: report says follow-up completed while a next action remains",
+                    )
+
+
+def verify_evidence_reason_scope(report, errors):
+    """Reject scientific rationales that outrun their recorded passage."""
+    for row in report.get("literature_database_proof_rows") or []:
+        if "LIFECYCLE_BEHAVIOUR" not in str(row.get("claim_id") or ""):
+            continue
+        passage = norm(
+            row.get("judgment_passage")
+            or row.get("snippet_or_finding")
+            or row.get("snippet")
+            or ""
+        )
+        reason = norm(
+            row.get("route_reason")
+            or row.get("why_it_supports_weakens_or_contradicts")
+            or ""
+        )
+        assertions = {
+            "no integrase": ("no integrase", "lacks integrase", "lack integrase"),
+            "no lysogeny": (
+                "no lysogeny", "no known lysogenic cycle",
+                "no lysogenic cycle", "does not form lysogens",
+                "strictly lytic", "obligately lytic", "obligate lytic",
+            ),
+        }
+        for assertion, passage_terms in assertions.items():
+            if assertion in reason and not any(term in passage for term in passage_terms):
+                add_error(
+                    errors,
+                    f"{row.get('claim_id')}: evidence reason claims {assertion} absent from its passage",
+                )
+        if (
+            row.get("score_effect_scope") == "observed_lifecycle_behavior_claim"
+            and row.get("genomic_marker_implication") is True
+        ):
+            add_error(
+                errors,
+                f"{row.get('claim_id')}: lifecycle evidence improperly claims genomic-marker scope",
+            )
 
 
 def verify_score_leaf_publication_gate(report, errors):
@@ -3013,7 +3323,15 @@ def verify_query_budget_accounting(accounting, report, errors):
             add_error(errors, "query accounting missing canonical_record_ledger")
             lineage = []
         raw_count = len(lineage)
-        unique_count = len({row.get("canonical_record_id") for row in lineage if row.get("canonical_record_id")})
+        unique_count = len({
+            (
+                row.get("candidate_id"),
+                row.get("leaf_claim_id") or row.get("claim_id"),
+                row.get("canonical_record_id"),
+            )
+            for row in lineage
+            if row.get("canonical_record_id")
+        })
         duplicate_count = sum(1 for row in lineage if row.get("is_duplicate_occurrence") is True)
         if int(accounting.get("raw_records_returned") or 0) != raw_count:
             add_error(errors, "canonical raw record count does not reconcile to canonical_record_ledger")
@@ -3981,7 +4299,11 @@ def verify_llm_judge_accounting(llm_accounting, run_summary, errors):
     judgment_links = int(finalists.get("claim_evidence_judgment_link_count") or 0)
     judged_finalists = int(finalists.get("llm_judged_finalist_count") or items_with_judgment or 0)
     judged_non_finalists = int(finalists.get("llm_judged_non_finalist_count") or 0)
-    judged_manual_review = int(finalists.get("llm_judged_manual_review_count") or 0)
+    judged_automated_ambiguity = int(
+        finalists.get("llm_judged_automated_ambiguity_count")
+        or finalists.get("llm_judged_manual_review_count")
+        or 0
+    )
     judge_finalists_only = bool(run_summary.get("judge_finalists_only_requested") or policy.get("judge_finalists_only_requested"))
     allow_non_finalist_debug = bool(run_summary.get("allow_non_finalist_llm_debug_judging") or policy.get("allow_non_finalist_llm_debug_judging"))
     # A configured local judge can be unavailable.  Failed calls are a
@@ -4002,7 +4324,20 @@ def verify_llm_judge_accounting(llm_accounting, run_summary, errors):
         add_error(errors, "LLM durable-consumer accounting does not reconcile with scientific work completed")
     if succeeded != scientific_work_completed:
         add_error(errors, "LLM scientific success count does not equal durable scientific work completed")
-    if cache_hits and attempted == 0 and int(run_summary.get("llm_calls_attempted") or 0) != 0:
+    # Generic LLM totals include routing-only query replanning and borderline
+    # triage.  Only the typed final-judge count can establish whether cached
+    # scientific judgments were incorrectly reported as live judge calls.
+    if (
+        cache_hits
+        and attempted == 0
+        and int(
+            run_summary.get(
+                "llm_final_judge_live_calls_attempted",
+                run_summary.get("llm_live_calls_attempted"),
+            )
+            or 0
+        ) != 0
+    ):
         add_error(errors, "cached judge hits are counted as live LLM calls attempted")
     successful_cache_hits = int(
         run_summary.get("llm_successful_judge_cache_hits", cache_hits) or 0
@@ -4017,16 +4352,16 @@ def verify_llm_judge_accounting(llm_accounting, run_summary, errors):
         add_error(errors, "claim-evidence judgment links are fewer than judged finalist evidence items")
     if judgment_links != total:
         add_error(errors, "claim-evidence judgment link count must equal total judgments used")
-    if not failed_only and unique_finalists == 0 and attempted > 0 and judged_non_finalists == 0 and judged_manual_review == 0:
-        add_error(errors, "judge-finalists-only live LLM calls occurred with zero finalist evidence and no non-finalist/manual-review target category")
+    if not failed_only and unique_finalists == 0 and attempted > 0 and judged_non_finalists == 0 and judged_automated_ambiguity == 0:
+        add_error(errors, "judge-finalists-only live LLM calls occurred with zero finalist evidence and no automated-ambiguity target category")
     if (
         not failed_only
         and judge_finalists_only
         and unique_finalists == 0
         and attempted > 0
-        and judged_manual_review == 0
+        and judged_automated_ambiguity == 0
     ):
-        add_error(errors, "judge-finalists-only live LLM calls occurred with zero finalist or manual-review evidence")
+        add_error(errors, "judge-finalists-only live LLM calls occurred with zero finalist or automated-ambiguity evidence")
     if (judged_non_finalists > 0 or finalists.get("llm_judgment_target_type") == "non_finalist_or_rejected_evidence") and not allow_non_finalist_debug:
         add_error(errors, "non-finalist/rejected evidence was LLM judged without --allow-non-finalist-llm-debug-judging")
     if run_summary.get("llm_rejudge_ranking_finalists_effective") is True and judged_finalists == 0:
@@ -4035,7 +4370,7 @@ def verify_llm_judge_accounting(llm_accounting, run_summary, errors):
         add_error(errors, "live LLM calls occurred but evidence_improvement_runtime_seconds is 0")
     if judged_finalists > unique_finalists:
         add_error(errors, "LLM judged finalist count exceeds unique finalist evidence count")
-    if judged_finalists + judged_non_finalists + judged_manual_review > max(total, attempted + cache_hits):
+    if judged_finalists + judged_non_finalists + judged_automated_ambiguity > max(total, attempted + cache_hits):
         add_error(errors, "LLM judgment target counts exceed total available judgments")
     if int(budget.get("llm_live_calls_budget_used") or 0) > int(budget.get("llm_live_calls_budget_total") or 0):
         add_error(errors, "LLM live-call budget used exceeds total")
@@ -4094,7 +4429,7 @@ def verify_llm_judge_plan(llm_plan, run_summary, errors):
         for field in required_fields:
             if field not in item:
                 add_error(errors, f"llm_judge_plan item missing {field}")
-        if item.get("should_judge") is True and item.get("target_type") not in {"finalist", "ranking", "contradiction", "manual_review"}:
+        if item.get("should_judge") is True and item.get("target_type") not in {"finalist", "ranking", "contradiction", "automated_ambiguity"}:
             add_error(errors, f"llm_judge_plan item {item.get('plan_item_id')} has invalid should_judge target_type")
         if item.get("should_judge") is False and not item.get("skip_reason"):
             add_error(errors, f"llm_judge_plan item {item.get('plan_item_id')} missing skip_reason")
@@ -4125,7 +4460,7 @@ def verify_llm_judge_plan(llm_plan, run_summary, errors):
             add_error(errors, "llm_judge_plan live_call_record missing allowed_by_plan=true")
         if record.get("plan_item_id") not in plan_ids:
             add_error(errors, "llm_judge_plan live_call_record references non-judgeable plan item")
-        if record.get("target_type") not in {"finalist", "ranking", "contradiction", "manual_review"} and not allow_non_finalist_debug:
+        if record.get("target_type") not in {"finalist", "ranking", "contradiction", "automated_ambiguity"} and not allow_non_finalist_debug:
             add_error(errors, "llm_judge_plan live_call_record targets non-finalist evidence without debug opt-in")
 
 
@@ -4291,7 +4626,12 @@ def verify_iterative_fetch_trace(iterative_trace, run_summary, report, errors):
         first_iteration = [row for row in claim_iterations if int(row.get("iteration_number") or 0) == 1]
         first_zero = bool(first_iteration) and sum(int(row.get("records_found") or 0) for row in first_iteration) == 0
         retried = any(int(row.get("iteration_number") or 0) >= 2 for row in claim_iterations)
-        if first_zero and not retried and disabled_reason != "explicitly_disabled_by_cli":
+        if (
+            first_zero
+            and not retried
+            and disabled_reason != "explicitly_disabled_by_cli"
+            and not report.get("offline_screening_only")
+        ):
             add_error(errors, f"{ledger_row.get('claim_id')}: zero-record literature search was exhausted without a refined retry")
         if ledger_row.get("improvement_status") in ATTEMPTED_EXHAUSTED_STATUSES and claim_iterations:
             final_stop = claim_iterations[-1].get("stop_reason")
@@ -4339,6 +4679,7 @@ def verify_post_fulltext_candidate_trace(trace, report, errors):
         return
     trace_summary = trace.get("summary") or {}
     records = trace.get("records") or []
+    retrieval_occurrences = trace.get("retrieval_occurrences") or []
     canonical_report = bool(report.get("canonical_state_hash"))
     consumed_resolving_link_ids = {
         str(link.get("evidence_link_id"))
@@ -4372,7 +4713,6 @@ def verify_post_fulltext_candidate_trace(trace, report, errors):
             "metadata_validation", "metadata_conflict", "metadata_conflict_fields",
             "run_id", "origin", "logical_query_id", "backend_request_id",
         )
-    raw_occurrence_ids = set()
     canonical_fate_keys = set()
     terminal_fate_counts = {}
     for row in records:
@@ -4401,6 +4741,64 @@ def verify_post_fulltext_candidate_trace(trace, report, errors):
                 f"post-fulltext resolving record {row.get('evidence_id')} "
                 "names a link that is not consumed resolving evidence",
             )
+        if resolving:
+            for link_id in row.get(
+                "consumed_evidence_link_ids"
+            ) or []:
+                link = next((
+                    item
+                    for item in report.get(
+                        "evidence_claim_links"
+                    )
+                    or []
+                    if str(item.get("evidence_link_id"))
+                    == str(link_id)
+                ), None)
+                if (
+                    not link
+                    or str(
+                        link.get("target_leaf_claim_id") or ""
+                    )
+                    != str(row.get("claim_id") or "")
+                    or str(
+                        link.get("candidate_id")
+                        or str(
+                            link.get(
+                                "target_leaf_claim_id"
+                            )
+                            or ""
+                        ).split("_", 1)[0]
+                    )
+                    != str(row.get("candidate_id") or "")
+                ):
+                    add_error(
+                        errors,
+                        "consumed EvidenceClaimLink does not match "
+                        "its exact candidate/claim fate",
+                    )
+            if (
+                row.get("projection_origin")
+                == "current_run_cross_claim_revalidation"
+            ):
+                lineage = row.get(
+                    "acquisition_revalidation_lineage"
+                ) or {}
+                for field in (
+                    "original_acquisition_run_id",
+                    "current_revalidation_run_id",
+                    "original_query_leaf_claim_id",
+                    "current_target_leaf_claim_id",
+                    "applicability_judgment",
+                    "final_current_run_fate",
+                    "current_evidence_link_id",
+                    "durable_consumer",
+                ):
+                    if not lineage.get(field):
+                        add_error(
+                            errors,
+                            "cross-claim resolving projection lacks "
+                            f"{field}",
+                        )
         if not resolving and not row.get("exact_rejection_reason"):
             add_error(errors, f"post-fulltext candidate {row.get('evidence_id')} lacks an exact terminal disposition reason")
         if row.get("final_route") not in {
@@ -4435,7 +4833,6 @@ def verify_post_fulltext_candidate_trace(trace, report, errors):
         ):
             add_error(errors, f"post-fulltext candidate {row.get('evidence_id')} terminalized without a full-text attempt")
         if canonical_report:
-            raw_occurrence_id = row.get("raw_occurrence_id")
             canonical_record_id = row.get("canonical_record_id")
             canonical_fate_key = (
                 row.get("candidate_id"),
@@ -4443,9 +4840,6 @@ def verify_post_fulltext_candidate_trace(trace, report, errors):
                 canonical_record_id,
             )
             terminal_fate = row.get("terminal_fate")
-            if raw_occurrence_id in raw_occurrence_ids:
-                add_error(errors, f"post-fulltext candidate {row.get('evidence_id')} repeats raw occurrence ID")
-            raw_occurrence_ids.add(raw_occurrence_id)
             if canonical_fate_key in canonical_fate_keys:
                 add_error(
                     errors,
@@ -4490,8 +4884,68 @@ def verify_post_fulltext_candidate_trace(trace, report, errors):
     ):
         add_error(errors, "post-fulltext finalist summary count does not match trace rows")
     if canonical_report:
-        if int(trace_summary.get("raw_occurrences_checked") or 0) < len(records):
-            add_error(errors, "post-fulltext summary omits raw candidate occurrences")
+        if not isinstance(
+            trace.get("retrieval_occurrences"), list
+        ):
+            add_error(
+                errors,
+                "post-fulltext trace lacks the canonical retrieval "
+                "occurrence ledger",
+            )
+        occurrence_ids = [
+            occurrence.get("raw_occurrence_id")
+            for occurrence in retrieval_occurrences
+        ]
+        if (
+            len(occurrence_ids)
+            != len(set(occurrence_ids))
+            or any(not occurrence_id for occurrence_id in occurrence_ids)
+        ):
+            add_error(
+                errors,
+                "retrieval occurrence ledger has missing or duplicate "
+                "raw occurrence IDs",
+            )
+        if int(trace_summary.get("raw_occurrences_checked") or 0) != len(
+            retrieval_occurrences
+        ):
+            add_error(
+                errors,
+                "post-fulltext summary does not reconcile the "
+                "retrieval occurrence ledger",
+            )
+        projection_ids = {
+            row.get("candidate_claim_projection_id")
+            or row.get("canonical_fate_id")
+            for row in records
+        }
+        for occurrence in retrieval_occurrences:
+            occurrence_projection_ids = set(
+                occurrence.get(
+                    "candidate_claim_projection_ids"
+                )
+                or []
+            )
+            if not occurrence.get("canonical_paper_record_id"):
+                add_error(
+                    errors,
+                    "retrieval occurrence lacks a canonical paper "
+                    "record",
+                )
+            if not occurrence_projection_ids:
+                add_error(
+                    errors,
+                    "retrieval occurrence has no candidate/claim "
+                    "projection",
+                )
+            elif not occurrence_projection_ids.issubset(
+                projection_ids
+            ):
+                add_error(
+                    errors,
+                    "retrieval occurrence references an unknown "
+                    "candidate/claim projection",
+                )
         if int(trace_summary.get("canonical_records") or 0) != len(canonical_fate_keys):
             add_error(errors, "post-fulltext canonical record count does not match trace rows")
         if trace_summary.get("fresh_terminal_fates") != terminal_fate_counts:
@@ -4508,7 +4962,7 @@ def verify_post_fulltext_candidate_trace(trace, report, errors):
                 add_error(errors, "post-fulltext all terminal fate counts do not reconcile fresh plus reused records")
         if trace_summary.get("one_terminal_fate_per_canonical_record") is not True:
             add_error(errors, "post-fulltext trace does not assert one terminal fate per canonical record")
-        lifecycle_occurrences = [
+        current_occurrences = [
             row
             for row in (
                 (report.get("query_budget_accounting") or {}).get(
@@ -4516,32 +4970,39 @@ def verify_post_fulltext_candidate_trace(trace, report, errors):
                 )
                 or []
             )
-            if str(row.get("claim_id") or "").endswith(
-                "_LIFECYCLE_BEHAVIOUR"
-            )
-            and row.get("origin") == "current_fetch"
+            if row.get("origin") == "current_fetch"
         ]
-        lifecycle_fate_keys = {
+        occurrence_ids_from_query_ledger = {
+            row.get("raw_occurrence_id")
+            for row in current_occurrences
+        }
+        occurrence_projection_keys = {
             (
-                str(row.get("claim_id") or "").split("_", 1)[0],
-                row.get("claim_id"),
+                projection.get("candidate_id"),
+                projection.get("claim_id"),
                 row.get("canonical_record_id"),
             )
-            for row in lifecycle_occurrences
-        }
-        if lifecycle_occurrences and int(
-            trace_summary.get("raw_occurrences_checked") or 0
-        ) != len(lifecycle_occurrences):
-            add_error(
-                errors,
-                "post-fulltext fate trace does not account for every "
-                "retrieved lifecycle occurrence",
+            for row in current_occurrences
+            for projection in (
+                row.get("candidate_claim_final_fates") or []
             )
-        if lifecycle_fate_keys and canonical_fate_keys != lifecycle_fate_keys:
+        }
+        if current_occurrences and set(occurrence_ids) != (
+            occurrence_ids_from_query_ledger
+        ):
             add_error(
                 errors,
-                "post-fulltext fate trace candidate/claim identities do not "
-                "match the lifecycle retrieval ledger",
+                "post-fulltext fate trace does not exactly reconcile "
+                "the canonical retrieval occurrence ledger",
+            )
+        if (
+            occurrence_projection_keys
+            and canonical_fate_keys != occurrence_projection_keys
+        ):
+            add_error(
+                errors,
+                "post-fulltext candidate/claim projections do not "
+                "match the canonical retrieval ledger",
             )
     if selected > 0 and reported_checked == 0:
         add_error(errors, "directness candidates with zero finalists require post-fulltext failure trace")
@@ -4660,12 +5121,16 @@ def verify_llm_triage_trace(trace, report, markdown_text, errors):
     enabled = bool(triage_summary.get("llm_triage_enabled"))
     per_claim_limit = int(triage_summary.get("max_llm_triage_calls_per_claim") or 0)
     total_limit = int(triage_summary.get("max_llm_triage_calls_total") or 0)
-    if planned > total_limit or attempted > total_limit:
+    # The configured triage budget limits scientific operations. A malformed
+    # response may consume a retry HTTP attempt under the same operation, so
+    # raw attempts remain governed by the canonical event/global transport
+    # ledgers rather than the operation limit.
+    if planned > total_limit:
         add_error(errors, "LLM triage exceeded total-call budget")
     if any(count > per_claim_limit for count in by_claim.values()):
         add_error(errors, "LLM triage exceeded per-claim budget")
-    if attempted > planned:
-        add_error(errors, "LLM triage attempted more live calls than planned")
+    # Retries are actual HTTP attempts under one planned scientific
+    # operation, so attempt count may exceed the operation-plan count.
     terminal_finalists = sum(
         1 for item in items
         if item.get("llm_status") == "ok"
@@ -4727,7 +5192,14 @@ def verify_llm_triage_trace(trace, report, markdown_text, errors):
 
     run_summary = summary(report)
     finalists = int(run_summary.get("unique_finalist_evidence_count") or run_summary.get("finalist_evidence_count") or 0)
-    final_calls = int(run_summary.get("llm_live_calls_attempted") or 0)
+    final_calls = int(
+        (
+            ((report.get("llm_usage") or {}).get("stages") or {})
+            .get("final_judge", {})
+            .get("live_calls_attempted")
+        )
+        or 0
+    )
     final_calls_failed_only = (
         final_calls > 0
         and int(run_summary.get("llm_live_calls_succeeded") or 0) == 0
@@ -4735,15 +5207,19 @@ def verify_llm_triage_trace(trace, report, markdown_text, errors):
     )
     if int(triage_summary.get("llm_final_judge_live_calls_attempted") or 0) != final_calls:
         add_error(errors, "LLM final-judge live-call count contradicts runtime summary")
-    manual_review_judgments = int(run_summary.get("llm_judged_manual_review_count") or 0)
+    automated_ambiguity_judgments = int(
+        run_summary.get("llm_judged_automated_ambiguity_count")
+        or run_summary.get("llm_judged_manual_review_count")
+        or 0
+    )
     if finalists == 0:
         expected = (
-            "LLM final judging evaluated manual-review evidence; no finalist evidence existed."
-            if manual_review_judgments > 0 else
+            "LLM final judging evaluated automated ambiguity evidence; no finalist evidence existed."
+            if automated_ambiguity_judgments > 0 else
             "LLM final judging was skipped because no finalist evidence existed."
         )
-        if final_calls > 0 and not final_calls_failed_only and manual_review_judgments == 0:
-            add_error(errors, "LLM final judge ran with zero finalist or manual-review evidence")
+        if final_calls > 0 and not final_calls_failed_only and automated_ambiguity_judgments == 0:
+            add_error(errors, "LLM final judge ran with zero finalist or automated-ambiguity evidence")
         if (
             triage_summary.get("final_judge_wording") != expected
             or (
@@ -4836,6 +5312,96 @@ def final_candidate_score_verdict_aggregate(route):
     )
 
 
+def verify_live_query_proposal_lineage(report, errors):
+    """Reconcile both directions of the live proposal/event contract."""
+    current_run_id = report.get("current_run_id") or report.get("run_id")
+    events = [
+        event
+        for event in (report.get("llm_event_ledger") or {}).get("events") or []
+        if event.get("stage") == "query_replanner"
+        and event.get("run_id") == current_run_id
+        and event.get("attempted") is True
+    ]
+    accounting = report.get("query_budget_accounting") or {}
+    # Executed slots are canonically represented by logical_query_records;
+    # query_slot_records owns generated/skipped capacity.  Reconcile both so
+    # final-plan compaction cannot make an executed historical iteration look
+    # unassigned.
+    slots = list(accounting.get("query_slot_records") or []) + list(
+        accounting.get("logical_query_records") or []
+    )
+    slots_by_event = {}
+    for slot in slots:
+        live_call_id = slot.get("live_call_id")
+        if live_call_id:
+            bucket = slots_by_event.setdefault(str(live_call_id), {})
+            slot_id = str(slot.get("slot_id"))
+            existing = bucket.get(slot_id)
+            if existing is None or (
+                existing.get("state") != "executed"
+                and slot.get("state") == "executed"
+            ):
+                bucket[slot_id] = slot
+
+    for event in events:
+        event_id = str(event.get("event_id") or "")
+        referenced = list((slots_by_event.get(event_id) or {}).values())
+        assigned_count = int(event.get("durably_assigned_query_slots") or 0)
+        accepted_count = int(event.get("proposals_accepted") or 0)
+        executed_count = int(event.get("query_slots_executed") or 0)
+        if assigned_count != len(referenced):
+            add_error(
+                errors,
+                f"{event_id}: query-replanner durable-slot count does not reconcile "
+                f"to canonical query accounting ({assigned_count} != {len(referenced)})",
+            )
+        accepted_ids = {
+            str(slot.get("accepted_query_or_action_id"))
+            for slot in referenced
+            if slot.get("accepted_query_or_action_id")
+        }
+        if accepted_count != len(accepted_ids):
+            add_error(
+                errors,
+                f"{event_id}: query-replanner accepted-proposal count does not "
+                f"reconcile to canonical query accounting ({accepted_count} != "
+                f"{len(accepted_ids)})",
+            )
+        canonical_executed = sum(
+            1 for slot in referenced if slot.get("state") == "executed"
+        )
+        if executed_count != canonical_executed:
+            add_error(
+                errors,
+                f"{event_id}: query-replanner executed-slot count does not "
+                f"reconcile to canonical query accounting ({executed_count} != "
+                f"{canonical_executed})",
+            )
+        produced_queries = {
+            str(query) for query in event.get("proposed_queries") or [] if query
+        }
+        for slot in referenced:
+            if slot.get("proposal_source") not in {
+                "live_llm", "live_llm_query_replanner",
+            }:
+                add_error(
+                    errors,
+                    f"{event_id}: referenced query slot lost live proposal source",
+                )
+            proposal_text = slot.get("proposal_query_text")
+            if not proposal_text:
+                add_error(
+                    errors,
+                    f"{event_id}: referenced query slot lost exact proposal text",
+                )
+            elif str(proposal_text) not in produced_queries:
+                add_error(
+                    errors,
+                    f"{event_id}: canonical query slot proposal text was not "
+                    "produced by its referenced event",
+                )
+
+
 def verify_typed_score_leaf_lineage(report, errors):
     """Enforce typed external lineage only for newly finalized canonical runs."""
     if not report.get("canonical_state_hash"):
@@ -4854,6 +5420,13 @@ def verify_typed_score_leaf_lineage(report, errors):
         add_error(errors, "canonical report contains legacy generic query_trace_ids/separator_query_trace")
 
     typed_id_fields = ("query_slot_ids", "logical_query_ids", "backend_request_ids")
+    current_run_id = report.get("current_run_id") or report.get("run_id")
+    llm_events_by_id = {
+        str(event.get("event_id")): event
+        for event in (report.get("llm_event_ledger") or {}).get("events") or []
+        if event.get("event_id")
+    }
+    verify_live_query_proposal_lineage(report, errors)
     material_specs_by_leaf = {}
     reported_claims_by_leaf = {}
     for candidate in report.get("ranked_phages") or []:
@@ -4895,7 +5468,25 @@ def verify_typed_score_leaf_lineage(report, errors):
         )
         for field in ("llm_live_calls", "llm_live_calls_attempted"):
             if int(run_summary.get(field) or 0) != finalist_live_calls:
-                add_error(errors, f"evidence improvement summary {field} is not derived from finalist_judge stage")
+                add_error(
+                    errors,
+                    f"evidence improvement summary {field} is not "
+                    "derived from the final-judge LLM event stage",
+                )
+        if (
+            int(
+                run_summary.get(
+                    "llm_final_judge_live_calls_attempted"
+                )
+                or 0
+            )
+            != finalist_live_calls
+        ):
+            add_error(
+                errors,
+                "final-judge call summary is not derived from the "
+                "final_judge ledger stage",
+            )
 
     for phage in report.get("ranked_phages") or []:
         sample = phage.get("phage_id")
@@ -5085,7 +5676,21 @@ def verify_typed_score_leaf_lineage(report, errors):
                 ):
                     add_error(errors, f"{sample}/{leaf_claim_id}: pending terminal route disagrees with its last iteration trace")
                 if route.get("terminal_state") != "pending_replan" and last_trace.get("iteration_outcome") == "pending_replan" and not last_trace.get("terminal"):
-                    add_error(errors, f"{sample}/{leaf_claim_id}: terminal route overwrote a nonterminal pending iteration trace")
+                    controller_trace = (
+                        route.get("controller_terminalization_trace") or {}
+                    )
+                    if not (
+                        controller_trace.get("terminal") is True
+                        and controller_trace.get("prior_iteration_outcome")
+                        == "pending_replan"
+                        and controller_trace.get(
+                            "scientific_exhaustion_claimed"
+                        )
+                        is False
+                        and controller_trace.get("controller_stop_reason")
+                        == route.get("controller_stop_reason")
+                    ):
+                        add_error(errors, f"{sample}/{leaf_claim_id}: terminal route overwrote a nonterminal pending iteration trace")
             if route.get("terminal_state") == "no_materially_new_strategy":
                 final_trace = route.get("final_iteration_trace")
                 if not isinstance(final_trace, dict) or final_trace.get("terminal") is not True:
@@ -5144,8 +5749,39 @@ def verify_typed_score_leaf_lineage(report, errors):
                         errors,
                         f"{ledger_row.get('claim_id')}: backend failure is reported as zero scientific evidence",
                     )
-            if query.get("proposal_source") in {"live_llm", "live_llm_query_replanner"} and not query.get("live_call_id"):
-                add_error(errors, f"{ledger_row.get('claim_id')}: live LLM query proposal has no live_call_id")
+            if query.get("proposal_source") in {"live_llm", "live_llm_query_replanner"}:
+                live_call_id = query.get("live_call_id")
+                if not live_call_id:
+                    add_error(errors, f"{ledger_row.get('claim_id')}: live LLM query proposal has no live_call_id")
+                    continue
+                event = llm_events_by_id.get(str(live_call_id))
+                if not event:
+                    add_error(errors, f"{ledger_row.get('claim_id')}: live LLM query proposal references a missing event")
+                    continue
+                if event.get("run_id") != current_run_id:
+                    add_error(errors, f"{ledger_row.get('claim_id')}: live LLM query proposal references a different run")
+                if event.get("stage") != "query_replanner":
+                    add_error(errors, f"{ledger_row.get('claim_id')}: live LLM query proposal references a non-replanner event")
+                if event.get("candidate_id") != query.get("candidate_id"):
+                    add_error(errors, f"{ledger_row.get('claim_id')}: live LLM query event candidate mismatch")
+                if event.get("claim_id") != query.get("leaf_claim_id"):
+                    add_error(errors, f"{ledger_row.get('claim_id')}: live LLM query event claim mismatch")
+                if event.get("attempted") is not True:
+                    add_error(errors, f"{ledger_row.get('claim_id')}: live LLM query event was not attempted")
+                proposed = {
+                    str(item)
+                    for item in event.get("proposed_queries") or []
+                    if item
+                }
+                query_text = (
+                    query.get("proposal_query_text")
+                    or query.get("query")
+                    or query.get("query_text")
+                )
+                if query_text not in proposed:
+                    add_error(errors, f"{ledger_row.get('claim_id')}: live LLM query text is absent from its proposal event")
+                if int(event.get("durably_assigned_query_slots") or 0) < 1:
+                    add_error(errors, f"{ledger_row.get('claim_id')}: live LLM proposal event has no durable query slot")
         route = ledger_row.get("external_evidence_route") or {}
         if route.get("active"):
             for field in typed_id_fields:
@@ -5745,7 +6381,15 @@ def verify_proof_row_effect_fields(report, markdown_text, errors):
                 add_error(errors, f"{row.get('claim_id')}: weakened/manual-review proof row missing status_effect")
             if row.get("status_effect") == "manual_review_required" and row.get("manual_review_triggered") is not True:
                 add_error(errors, f"{row.get('claim_id')}: manual-review status effect lacks manual_review_triggered=true")
-    if "Confidence delta" in markdown_text and ("Status effect" not in markdown_text or "Effect direction" not in markdown_text or "Manual review triggered" not in markdown_text):
+    if "Confidence delta" in markdown_text and (
+        "Status effect" not in markdown_text
+        or "Effect direction" not in markdown_text
+        or (
+            "Manual review triggered" not in markdown_text
+            and "Automated ambiguity adjudication triggered"
+            not in markdown_text
+        )
+    ):
         add_error(errors, "Markdown proof table shows confidence effect without status/effect explanation")
 
 
@@ -6991,7 +7635,13 @@ def verify_proposed_score_audit(audit, artifacts_dir, errors):
         score_input_path = Path(score_input_value)
         if contract.get("score_input_binding_status") != "bound_existing_score_json":
             add_error(errors, f"{candidate}: proposed score audit is not bound to an existing score JSON")
-        elif score_input_value.startswith("input://"):
+        elif score_input_value.startswith(
+            (
+                "input://",
+                "score-input://",
+                "artifact://external/",
+            )
+        ):
             if not contract.get("score_input_sha256"):
                 add_error(
                     errors,
@@ -7646,6 +8296,40 @@ def verify_finalization_artifacts(
         add_error(errors, "concise Markdown publication wording contradicts JSON")
     if concise_semantics != full_semantics:
         add_error(errors, "concise and full Markdown semantic envelopes differ")
+    layout_path = Path(report_json_path).parent.parent / "run_layout.json"
+    if layout_path.exists():
+        layout = read_json(layout_path)
+        duplicate_measurement = layout.get(
+            "staging_duplicate_measurement"
+        ) or {}
+        if (
+            report.get("strict_verification_passed") is True
+            and int(duplicate_measurement.get("redundant_physical_bytes") or 0)
+            > 0
+        ):
+            add_error(
+                errors,
+                "successful finalization retained redundant byte-identical staging data",
+            )
+    if report.get("audit_scope") == "genomic_safety_schema_parent_only":
+        if "## Developer/Audit Detail" in concise_text:
+            add_error(
+                errors,
+                "concise genomic-safety Markdown contains developer "
+                "accounting",
+            )
+        if "## Developer/Audit Detail" not in full_text:
+            add_error(
+                errors,
+                "full genomic-safety Markdown lacks developer/audit "
+                "detail",
+            )
+        if concise_text == full_text or len(full_text) <= len(concise_text):
+            add_error(
+                errors,
+                "concise and full genomic-safety Markdown do not have "
+                "distinct report semantics",
+            )
     transient_reference = re.compile(r"/runs/[^/\s]+/temporary/")
     if any(
         transient_reference.search(text)
@@ -7732,7 +8416,14 @@ def verify(report_json_path: Path, markdown_path: Path, artifacts_dir: Path, str
     candidate_identity_contract = read_json(artifacts_dir / "candidate_identity_contract.json")
     pairwise_schedule = read_json(artifacts_dir / "pairwise_schedule.json")
 
-    verify_manifest(manifest, report_json_path, markdown_path, artifacts_dir, errors)
+    verify_manifest(
+        manifest,
+        report,
+        report_json_path,
+        markdown_path,
+        artifacts_dir,
+        errors,
+    )
     verify_canonical_run_state(report, report_json_path, markdown_path, artifacts_dir, errors)
     verify_metrics(report, search_rows, raw_records, evidence_links, errors)
     verify_short_descriptions(report, report_json_path.parent, errors)
@@ -7746,6 +8437,8 @@ def verify(report_json_path: Path, markdown_path: Path, artifacts_dir: Path, str
     verify_screen_cache_contract(report, errors)
     verify_candidate_score_consistency(report, errors)
     verify_score_leaf_publication_gate(report, errors)
+    verify_final_leaf_projection_consistency(report, errors)
+    verify_evidence_reason_scope(report, errors)
     verify_status_and_trace(report, confidence_trace, errors)
     verify_confidence_component_trace(confidence_component_trace, report, errors)
     verify_claim_execution_states(claim_execution_states, report, markdown_text, errors)

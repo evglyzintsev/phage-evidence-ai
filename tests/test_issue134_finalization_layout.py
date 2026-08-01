@@ -1,5 +1,8 @@
 import io
 import json
+import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -18,6 +21,206 @@ import verify_audit_integrity  # noqa: E402
 
 
 class Issue134FinalizationLayoutTests(unittest.TestCase):
+    def test_verifier_rejects_replanner_event_without_canonical_slots(self):
+        report = {
+            "run_id": "run-lineage",
+            "current_run_id": "run-lineage",
+            "llm_event_ledger": {"events": [{
+                "event_id": "run-lineage:llm-call-000001",
+                "run_id": "run-lineage",
+                "stage": "query_replanner",
+                "attempted": True,
+                "proposed_queries": ['"Phi29" lifecycle'],
+                "proposals_accepted": 1,
+                "durably_assigned_query_slots": 1,
+                "query_slots_executed": 0,
+            }]},
+            "query_budget_accounting": {"query_slot_records": []},
+        }
+        errors = []
+
+        verify_audit_integrity.verify_live_query_proposal_lineage(
+            report, errors
+        )
+
+        self.assertTrue(any("durable-slot count" in error for error in errors))
+        self.assertTrue(any("accepted-proposal count" in error for error in errors))
+
+    def test_exact_customer_profile_three_candidate_offline_integration(self):
+        """Exercise production orchestration with deterministic I/O bounds."""
+        with tempfile.TemporaryDirectory(
+            prefix="issue134-customer-profile-"
+        ) as tmp:
+            root = Path(tmp)
+            reports = root / "reports"
+            outputs = root / "outputs"
+            reports.mkdir()
+            for candidate in ("Phi29", "T3", "T7"):
+                shutil.copy2(
+                    ROOT / "reports" / f"{candidate}_score.json",
+                    reports / f"{candidate}_score.json",
+                )
+            command = [
+                sys.executable,
+                str(ROOT / "scripts" / "run_evidence_pipeline.py"),
+                "--reports-dir", str(reports),
+                "--outputs-dir", str(outputs),
+                "--mode", "deep-research",
+                "--run-profile", "full-phage-literature-profile",
+                "--precision-profile", "literature-90",
+                "--attempt-literature-90-for-targetable-claims",
+                "--genomic-safety-only",
+                "--report-audience", "client",
+                "--min-genomic-safety-score", "0",
+                "--full-clean-rebuild",
+                "--force-audit",
+                "--force-fetch",
+                "--force-research",
+                "--force-literature-fetch",
+                "--enable-iterative-fetch",
+                "--use-llm-judge",
+                "--enable-llm-borderline-triage",
+                "--max-live-llm-calls-total", "0",
+                "--max-iterations-per-leaf", "1",
+                "--max-queries-per-iteration", "1",
+                "--max-records-per-iteration", "1",
+                "--max-fulltexts-per-leaf", "0",
+                "--max-evidence-runtime-seconds", "60",
+                "--max-backend-requests-total", "20",
+                "--max-results", "1",
+                "--offline-screening-only",
+                "--ignore-manual-papers",
+                "--continue-on-audit-error",
+                "--verify-audit-integrity",
+                "--strict-audit-integrity",
+                "--report-detail", "full",
+                "--audit-workers", "1",
+                "--targeted-fetch-workers", "1",
+            ]
+            completed = subprocess.run(
+                command,
+                cwd=ROOT,
+                env={**os.environ, "PYTHONHASHSEED": "0"},
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=90,
+                check=False,
+            )
+            self.assertEqual(completed.returncode, 2, completed.stdout)
+            pointer = json.loads(
+                (outputs / "latest" / "draft" / "run_pointer.json")
+                .read_text(encoding="utf-8")
+            )
+            run_dir = outputs / "runs" / pointer["run_id"]
+            report = json.loads(
+                (
+                    run_dir / "reports"
+                    / "ranking_validation_report.json"
+                ).read_text(encoding="utf-8")
+            )
+            completion = json.loads(
+                (run_dir / "reports" / "run_completion.json")
+                .read_text(encoding="utf-8")
+            )
+            concise = (
+                run_dir / "reports" / "ranking_validation_report.md"
+            ).read_bytes()
+            detailed = (
+                run_dir / "reports"
+                / "ranking_validation_report_full.md"
+            ).read_bytes()
+
+        self.assertEqual(
+            [
+                row["candidate_id"]
+                for row in report["run_input_manifest"]["input_files"]
+            ],
+            ["Phi29", "T3", "T7"],
+        )
+        self.assertEqual(
+            report["audit_scope"],
+            "genomic_safety_schema_parent_only",
+        )
+        self.assertEqual(report["ranking_status"], "not_assessed")
+        self.assertEqual(report["report_audience"], "client")
+        self.assertTrue(completion["strict_verification_passed"])
+        self.assertNotEqual(concise, detailed)
+
+    def test_run_input_manifest_binds_every_score_file_in_candidate_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            t7 = reports / "T7_scores.json"
+            phi29 = reports / "Phi29_scores.json"
+            t7.write_text('{"sample":"T7"}', encoding="utf-8")
+            phi29.write_text('{"sample":"Phi29"}', encoding="utf-8")
+
+            first = run_evidence_pipeline.build_run_level_input_manifest(
+                [t7, phi29], reports,
+            )
+            second = run_evidence_pipeline.build_run_level_input_manifest(
+                [phi29, t7], reports,
+            )
+
+        self.assertEqual(first, second)
+        self.assertEqual(first["input_count"], 2)
+        self.assertEqual(
+            [row["candidate_id"] for row in first["input_files"]],
+            ["Phi29", "T7"],
+        )
+        self.assertTrue(first["score_json_hash"])
+        self.assertEqual(
+            first["score_json_hash"],
+            first["multi_input_score_hash"]["sha256"],
+        )
+        self.assertTrue(all(
+            row["schema_adapter"]
+            == run_evidence_pipeline.SCORE_SCHEMA_ADAPTER
+            for row in first["input_files"]
+        ))
+
+    def test_archived_controller_stop_has_separate_truthful_terminal_trace(self):
+        phages = [{
+            "external_evidence_route": {
+                "leaf_routes": {
+                    "T7_LIFECYCLE_BEHAVIOUR": {
+                        "terminal_state": "pending_replan",
+                        "more_fetching_can_help": True,
+                        "iteration_traces": [{
+                            "iteration_outcome": "pending_replan",
+                            "terminal": False,
+                        }],
+                    },
+                },
+            },
+        }]
+        compare_scores.apply_controller_stop_to_pending_leaf_routes(
+            phages,
+            {
+                "phases": {
+                    "iterative": {
+                        "stop_reason": "backlog_processing_incomplete",
+                    },
+                },
+            },
+        )
+        route = phages[0]["external_evidence_route"]["leaf_routes"][
+            "T7_LIFECYCLE_BEHAVIOUR"
+        ]
+        self.assertEqual(
+            route["iteration_traces"][-1]["iteration_outcome"],
+            "pending_replan",
+        )
+        self.assertFalse(route["iteration_traces"][-1]["terminal"])
+        self.assertTrue(
+            route["controller_terminalization_trace"]["terminal"]
+        )
+        self.assertFalse(
+            route["controller_terminalization_trace"][
+                "scientific_exhaustion_claimed"
+            ]
+        )
+
     def test_reused_judgment_links_do_not_claim_current_llm_operation_target(self):
         with tempfile.TemporaryDirectory() as tmp:
             ledger = compare_scores.build_operation_execution_ledger({
@@ -241,9 +444,20 @@ class Issue134FinalizationLayoutTests(unittest.TestCase):
             reusable = layout.evidence / "execution_workspace"
             self.assertFalse(layout.workspace.exists())
             self.assertTrue(reusable.exists())
-            self.assertEqual(
-                (layout.reports / "ranking_validation_report.md").stat().st_ino,
-                (reusable / "ranking_validation_report.md").stat().st_ino,
+            self.assertFalse(
+                (reusable / "ranking_validation_report.json").exists()
+            )
+            self.assertFalse(
+                (reusable / "ranking_validation_report.md").exists()
+            )
+            self.assertFalse(
+                (
+                    reusable
+                    / "ranking_validation_report_full.md"
+                ).exists()
+            )
+            self.assertFalse(
+                (reusable / "run_completion.json").exists()
             )
             self.assertEqual(
                 (

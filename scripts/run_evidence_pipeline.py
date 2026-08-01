@@ -28,6 +28,9 @@ REPORTS_DIR = BASE_DIR / "reports"
 OUTPUTS_DIR = BASE_DIR / "outputs"
 QWEN8_JUDGE_MODEL = "qwen3:8b"
 RUN_MANIFEST_VERSION = "2026-07-07.layered-v1"
+RUN_INPUT_MANIFEST_VERSION = "2026-07-30.multi-input-score-manifest-v1"
+SCORE_SCHEMA_ADAPTER = "DelfiReportedFieldsV1Adapter"
+SCORE_SCHEMA_ADAPTER_VERSION = "1.0"
 EVIDENCE_NEED_PLAN_VERSION = "2026-07-07.score-first-v1"
 FETCH_ATTEMPT_MANIFEST_VERSION = "2026-07-08.fetch-attempt-v1"
 DEFAULT_MIN_GENOMIC_SAFETY_SCORE = compare_scores.MIN_RANKING_GENOMIC_SAFETY_SCORE
@@ -652,6 +655,45 @@ def evidence_processing_backlog(outputs_dir: Path, targeted_fetch_phase: dict):
                 # still-unresolved leaves. It remains in metadata for audit.
                 continue
             title = str(record.get("title") or "").strip().lower()
+            source_text = " ".join(
+                str(record.get(field) or "")
+                for field in ("title", "abstract", "snippet")
+            )
+            deterministic_terminal_fate = None
+            if (
+                screen.get("source_is_tool_component")
+                or screen.get("source_is_component_or_family")
+                or reference_identity.source_is_tool_or_component_text(
+                    source_text
+                )
+                or (
+                    str(record.get("candidate_id") or sample).lower() == "t7"
+                    and any(
+                        marker in source_text.lower()
+                        for marker in (
+                            "expression vector",
+                            "heterologous holin",
+                            "promoter derived from gene 10",
+                            "bl21 de3",
+                            "bl21(de3)",
+                            "t7select",
+                        )
+                    )
+                )
+            ):
+                deterministic_terminal_fate = "rejected_wrong_identity"
+            elif screen.get("metadata_identity_pass") is False:
+                deterministic_terminal_fate = "rejected_wrong_identity"
+            elif screen.get("domain_pass") is False:
+                deterministic_terminal_fate = "rejected_wrong_domain"
+            elif screen.get("directness_pass") is False:
+                deterministic_terminal_fate = "accepted_context_only"
+            if deterministic_terminal_fate:
+                # These records already have a complete autonomous fate. They
+                # remain in retrieval metadata and the canonical fate trace,
+                # but must not stall an unrelated bounded query replan merely
+                # because the audit backend did not serialize a paper row.
+                continue
             attempts = (
                 record.get("download_attempts") or record.get("fulltext_attempts")
                 or record.get("html_fulltext_attempts") or []
@@ -682,6 +724,22 @@ def evidence_processing_backlog(outputs_dir: Path, targeted_fetch_phase: dict):
                     screen.get("llm_judgment_candidate")
                     and judged_count_by_claim.get(claim_id, 0) >= candidate_limit
                 )
+                # The full audit is the canonical scientific selector. Once
+                # its requested full-text action has completed, an unselected
+                # record has a terminal nonresolving disposition. Preserve a
+                # separately explicit candidate-limit exhaustion, since that
+                # is a policy blocker rather than scientific rejection.
+                if (
+                    not candidate_limit_exhausted
+                    and (
+                        not screen.get(
+                            "selected_for_expensive_fulltext"
+                        )
+                        or attempts
+                        or obtained
+                    )
+                ):
+                    continue
                 pending.append({
                     "sample": sample,
                     "record_title": record.get("title"),
@@ -768,6 +826,72 @@ def sha256_file(path: Path):
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def build_run_level_input_manifest(score_files, reports_dir: Path) -> dict:
+    """Bind the run to every discovered score input with one ordered hash."""
+    reports_dir = Path(reports_dir).resolve()
+    records = []
+    for score_file in sorted(
+        (Path(path).resolve() for path in score_files),
+        key=lambda path: (sample_from_score(path), path.name),
+    ):
+        candidate_id = sample_from_score(score_file)
+        try:
+            relative_identity = score_file.relative_to(reports_dir).as_posix()
+        except ValueError:
+            relative_identity = score_file.name
+        records.append({
+            "candidate_id": candidate_id,
+            "source_identity": f"score-input://{relative_identity}",
+            "run_relative_source_identity": relative_identity,
+            "sha256": sha256_file(score_file),
+            "schema_adapter": SCORE_SCHEMA_ADAPTER,
+            "schema_adapter_version": SCORE_SCHEMA_ADAPTER_VERSION,
+        })
+    aggregate_payload = {
+        "schema_version": RUN_INPUT_MANIFEST_VERSION,
+        "ordered_inputs": [
+            {
+                key: record.get(key)
+                for key in (
+                    "candidate_id",
+                    "source_identity",
+                    "sha256",
+                    "schema_adapter",
+                    "schema_adapter_version",
+                )
+            }
+            for record in records
+        ],
+    }
+    aggregate_hash = (
+        hashlib.sha256(
+            json.dumps(
+                aggregate_payload,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        if records
+        else None
+    )
+    return {
+        "schema_version": RUN_INPUT_MANIFEST_VERSION,
+        "hash_algorithm": "sha256",
+        "aggregate_semantics": (
+            "sha256_of_canonical_json_over_ordered_candidate_source_hash_"
+            "and_schema_adapter_records"
+        ),
+        "input_count": len(records),
+        "input_files": records,
+        "score_json_hash": aggregate_hash,
+        "multi_input_score_hash": {
+            "version": RUN_INPUT_MANIFEST_VERSION,
+            "sha256": aggregate_hash,
+        },
+    }
 
 
 def hash_existing_files(paths):
@@ -2277,8 +2401,21 @@ def canonical_query_metadata(query: dict, request: dict, query_text: str) -> dic
         "action_result_trace": action_trace,
         "proposal_source": query.get("proposal_source") or "deterministic",
         "live_call_id": query.get("live_call_id"),
+        "proposal_query_text": query.get("proposal_query_text") or query_text,
         "failure_analysis": query.get("failure_analysis"),
         "strategy_change": query.get("strategy_change") or query.get("refinement_reason"),
+        "prior_strategy": query.get("prior_strategy")
+        or request.get("prior_strategy"),
+        "refinement_trigger": query.get("refinement_trigger")
+        or request.get("refinement_trigger"),
+        "query_diff_reason": query.get("query_diff_reason")
+        or request.get("query_diff_reason"),
+        "terms_added": list(
+            query.get("terms_added") or request.get("terms_added") or []
+        ),
+        "terms_removed": list(
+            query.get("terms_removed") or request.get("terms_removed") or []
+        ),
         "accepted_query_or_action_id": query.get("accepted_query_or_action_id") or action_trace[0]["action_id"],
         "normalized_query_hash": hashlib.sha256(normalized_payload.encode("utf-8")).hexdigest(),
         "target_leaf_claim_ids": list(dict.fromkeys(
@@ -2435,6 +2572,11 @@ def canonicalize_planner_query_slot(slot: dict, run_id=None) -> dict:
         "claim_type": slot.get("claim_type"),
         "evidence_domain": slot.get("required_domain") or slot.get("evidence_domain"),
         "required_evidence_route": slot.get("required_route") or slot.get("route") or "literature",
+        "prior_strategy": slot.get("prior_strategy"),
+        "refinement_trigger": slot.get("refinement_trigger"),
+        "query_diff_reason": slot.get("query_diff_reason"),
+        "terms_added": list(slot.get("terms_added") or []),
+        "terms_removed": list(slot.get("terms_removed") or []),
     }
     query = {
         "slot_id": slot.get("slot_id"),
@@ -2450,6 +2592,15 @@ def canonicalize_planner_query_slot(slot: dict, run_id=None) -> dict:
         "source_types_attempted": list(slot.get("source_types_attempted") or []),
         "action_result_trace": list(slot.get("action_result_trace") or []),
         "strategy_class": slot.get("strategy_class"),
+        "live_call_id": slot.get("live_call_id"),
+        "accepted_query_or_action_id": slot.get(
+            "accepted_query_or_action_id"
+        ),
+        "prior_strategy": slot.get("prior_strategy"),
+        "refinement_trigger": slot.get("refinement_trigger"),
+        "query_diff_reason": slot.get("query_diff_reason"),
+        "terms_added": list(slot.get("terms_added") or []),
+        "terms_removed": list(slot.get("terms_removed") or []),
     }
     metadata = canonical_query_metadata(query, request, query_text)
     action_trace = list(slot.get("action_result_trace") or metadata.get("action_result_trace") or [])
@@ -2489,6 +2640,18 @@ def canonicalize_planner_query_slot(slot: dict, run_id=None) -> dict:
         "normalized_query": canonical.get("normalized_query") or query_text,
         "normalized_query_hash": canonical.get("normalized_query_hash"),
         "backend_requests": list(slot.get("backend_requests") or []),
+        "prior_strategy": slot.get("prior_strategy")
+        or metadata.get("prior_strategy"),
+        "refinement_trigger": slot.get("refinement_trigger")
+        or metadata.get("refinement_trigger"),
+        "query_diff_reason": slot.get("query_diff_reason")
+        or metadata.get("query_diff_reason"),
+        "terms_added": list(
+            slot.get("terms_added") or metadata.get("terms_added") or []
+        ),
+        "terms_removed": list(
+            slot.get("terms_removed") or metadata.get("terms_removed") or []
+        ),
     })
     return slot
 
@@ -2910,7 +3073,16 @@ def refined_queries_for_request(request, sample, score_payload, outcome, iterati
     score_focus_a, score_focus_b = score_claim_literature_focus(request)
     rejection_counts = outcome.get("rejection_reason_counts") or {}
     records_found = int(outcome.get("records_found") or 0)
-    refinement_trigger = refinement_trigger_for_outcome(outcome)
+    refinement_trigger = (
+        refinement_trigger_for_outcome(outcome)
+        or outcome.get("refinement_trigger")
+        or (
+            "unresolved_score_leaf"
+            if int(iteration or 1) > 1
+            and request_is_score_critical(request)
+            else None
+        )
+    )
     if rejection_counts.get("routing_invariant_failure"):
         return [], "routing_invariant_failure_fix_router_before_refetch"
     score_claim = request_is_score_critical(request)
@@ -3025,7 +3197,10 @@ def refined_queries_for_request(request, sample, score_payload, outcome, iterati
         normalize_query_text(
             query.get("europe_pmc_query") or query.get("query") if isinstance(query, dict) else query
         )
-        for query in request.get("suggested_queries") or []
+        for query in (
+            list(request.get("suggested_queries") or [])
+            + list(outcome.get("query_history") or [])
+        )
     }
     replanner_eligible = refinement_trigger in {
         "zero_identity_survivors",
@@ -3087,6 +3262,10 @@ def refined_queries_for_request(request, sample, score_payload, outcome, iterati
                     llm_result.get("reason") if llm_result and llm_result.get("status") == "ok" else reason
                 ),
                 "refinement_trigger": refinement_trigger,
+                "prior_strategy": request.get("strategy_class")
+                or request.get("query_strategy")
+                or request.get("query_source")
+                or "initial_exact_candidate_domain_strategy",
                 "action_type": action_type,
                 "action_sequence": action_sequence,
                 "proposal_source": proposal_source,
@@ -3113,6 +3292,10 @@ def refined_queries_for_request(request, sample, score_payload, outcome, iterati
                 "refinement_reason": reason,
                 "query_diff_reason": f"{reason}; forced_material_difference_from_prior_iteration",
                 "refinement_trigger": refinement_trigger,
+                "prior_strategy": request.get("strategy_class")
+                or request.get("query_strategy")
+                or request.get("query_source")
+                or "initial_exact_candidate_domain_strategy",
                 "action_type": action_type,
                 "action_sequence": action_sequence,
                 "proposal_source": (
@@ -3637,6 +3820,166 @@ def build_iteration_fetch_traces(targeted_fetch_phase, iteration, max_iterations
     return traces, outcomes
 
 
+def rederive_iteration_outcomes_after_audit(
+    outputs_dir: Path,
+    traces: list[dict],
+    outcomes: dict,
+    iteration: int,
+    max_iterations: int,
+):
+    """Replace prefilter promise with the full audit's scientific result.
+
+    Retrieval directness is only a candidate-selection signal.  It cannot
+    suppress a replan after the full audit assigns every survivor a
+    nonresolving fate.
+    """
+    outputs_dir = Path(outputs_dir)
+    rederived = []
+    for claim_id, outcome in (outcomes or {}).items():
+        sample = canonical_candidate_id({"claim_id": claim_id})
+        backend = load_json_file(
+            Path(audit_output_paths(outputs_dir, sample)["backend_json"])
+        ) or {}
+        claim = next((
+            row for row in backend.get("claim_audits") or []
+            if row.get("claim_id") == claim_id
+        ), None)
+        if not claim:
+            continue
+        reported_status = str(
+            (claim.get("paper_json_consistency") or {}).get("status")
+            or claim.get("literature_consistency")
+            or ""
+        )
+        proof_rows = []
+        for evidence in (
+            (claim.get("paper_json_consistency") or {}).get("evidence")
+            or claim.get("paper_evidence_used")
+            or []
+        ):
+            item = compare_scores.build_literature_evidence_item(
+                claim,
+                evidence,
+                sample=sample,
+            )
+            proof_rows.append(
+                compare_scores.proof_row_from_evidence_item(
+                    sample,
+                    item,
+                )
+            )
+        accepted_proof_rows = [
+            row for row in proof_rows
+            if row.get("final_route") == "finalist"
+            and row.get("verdict") in {
+                "supported",
+                "partially_supported",
+                "weakened",
+                "contradicted",
+            }
+        ]
+        resolving = bool(accepted_proof_rows)
+        status = (
+            reported_status
+            if resolving
+            else "does_not_address"
+            if reported_status in {
+                "supports",
+                "weakens",
+                "contradicts",
+            }
+            else reported_status
+        )
+        outcome["post_audit_scientific_status"] = status or "unresolved"
+        outcome["post_audit_rederived"] = True
+        outcome["evidence_link_count"] = 1 if resolving else 0
+        outcome["more_fetching_can_help"] = not resolving
+        outcome["post_audit_proof_routes"] = [
+            {
+                "final_route": row.get("final_route"),
+                "verdict": row.get("verdict"),
+                "proof_strength": row.get("proof_strength"),
+                "exact_rejection_reason": row.get(
+                    "exact_rejection_reason"
+                ),
+            }
+            for row in proof_rows
+        ]
+        if not resolving:
+            outcome["prefilter_directness_survivors"] = int(
+                outcome.get("records_after_directness_filter") or 0
+            )
+            outcome["records_after_directness_filter"] = 0
+            outcome["new_directness_survivors"] = 0
+            outcome.setdefault("rejection_reason_counts", {})[
+                "post_audit_nonresolving_fate"
+            ] = max(
+                1,
+                int(
+                    outcome["rejection_reason_counts"].get(
+                        "post_audit_nonresolving_fate"
+                    )
+                    or 0
+                ),
+            )
+        for trace in traces or []:
+            if (
+                trace.get("claim_id")
+                or trace.get("leaf_claim_id")
+            ) != claim_id:
+                continue
+            trace["post_audit_scientific_status"] = (
+                status or "unresolved"
+            )
+            trace["post_audit_rederived"] = True
+            trace["resolving_evidence_link_count"] = (
+                1 if resolving else 0
+            )
+            if not resolving:
+                trace["prefilter_directness_survivors"] = int(
+                    trace.get("records_after_directness_filter") or 0
+                )
+                trace["records_after_directness_filter"] = 0
+                trace["directness_survivors"] = 0
+                trace["new_directness_survivors"] = 0
+                trace["refinement_trigger"] = (
+                    "zero_usable_evidence_links"
+                )
+                trace["stop_reason"] = (
+                    "post_audit_no_resolving_evidence"
+                )
+                trace["next_action"] = (
+                    "run_bounded_query_replanner"
+                    if iteration < max_iterations
+                    else (
+                        "no_materially_novel_strategy_after_"
+                        "replanner_execution"
+                    )
+                )
+                trace["iteration_outcome"] = (
+                    "pending_replan"
+                    if iteration < max_iterations
+                    else (
+                        "no_materially_novel_strategy_after_"
+                        "replanner_execution"
+                    )
+                )
+        rederived.append({
+            "claim_id": claim_id,
+            "post_audit_scientific_status": status or "unresolved",
+            "resolving_evidence_found": resolving,
+            "accepted_proof_row_count": len(accepted_proof_rows),
+            "next_action": (
+                "publish_external_verdict"
+                if resolving else
+                "run_bounded_query_replanner"
+                if iteration < max_iterations else
+                "no_materially_novel_strategy_after_replanner_execution"
+            ),
+        })
+    return rederived
+
+
 def adaptive_extension_reasons(outcomes):
     """Grant a bounded next strategy when unresolved evidence remains searchable.
 
@@ -3682,6 +4025,15 @@ def outcome_supports_adaptive_extension(outcome):
     rejection_counts = outcome.get("rejection_reason_counts") or {}
     return int(outcome.get("records_after_domain_filter") or 0) > 0 and any(
         key in rejection_counts for key in {"identity_not_exact", "wrong_domain", "context_only", "tool_component_only", "manual_review"}
+    )
+
+
+def outcome_needs_replan(outcome):
+    """Use the post-audit scientific fate, never prefilter directness."""
+    return bool(
+        outcome
+        and int(outcome.get("evidence_link_count") or 0) == 0
+        and outcome.get("more_fetching_can_help") is not False
     )
 
 
@@ -4365,6 +4717,7 @@ def append_fetch_attempts(outputs_dir: Path, sample: str, summary: dict, retry_a
                     "action_result_trace": list(pair.get("action_result_trace") or []),
                     "proposal_source": pair.get("proposal_source"),
                     "live_call_id": pair.get("live_call_id"),
+                    "proposal_query_text": pair.get("proposal_query_text"),
                     "failure_analysis": pair.get("failure_analysis"),
                     "strategy_change": pair.get("strategy_change") or pair.get("refinement_reason"),
                     "accepted_query_or_action_id": pair.get("accepted_query_or_action_id"),
@@ -5314,7 +5667,7 @@ def build_evidence_need_plan(args, score_files, iteration=1, prior_iteration_out
             for claim_id, outcome in (prior_iteration_outcomes or {}).items():
                 if not claim_belongs_to_sample(claim_id, sample):
                     continue
-                if claim_id in known_claim_ids or int(outcome.get("records_after_directness_filter") or 0) > 0:
+                if claim_id in known_claim_ids or not outcome_needs_replan(outcome):
                     continue
                 recovered = adaptive_retry_request_for_outcome(sample, claim_id, outcome, iteration)
                 if recovered:
@@ -5342,7 +5695,7 @@ def build_evidence_need_plan(args, score_files, iteration=1, prior_iteration_out
                 if (
                     not outcome
                     or leaf_claim_id in planned_claim_ids
-                    or int(outcome.get("records_after_directness_filter") or 0) > 0
+                    or not outcome_needs_replan(outcome)
                 ):
                     continue
                 recovered = adaptive_retry_request_for_outcome(
@@ -5401,7 +5754,7 @@ def build_evidence_need_plan(args, score_files, iteration=1, prior_iteration_out
             if (
                 not outcome
                 or leaf_claim_id in planned_claim_ids
-                or int(outcome.get("records_after_directness_filter") or 0) > 0
+                or not outcome_needs_replan(outcome)
             ):
                 continue
             recovered = adaptive_retry_request_for_outcome(
@@ -5639,6 +5992,22 @@ def build_evidence_need_plan(args, score_files, iteration=1, prior_iteration_out
             "reason": rejected.get("reason"),
             "propagation_reason": "candidate_wide_duplicate_query",
             "primary_slot_id": rejected.get("primary_slot_id"),
+            "proposal_source": rejected.get("proposal_source"),
+            "live_call_id": rejected.get("live_call_id"),
+            "proposal_query_text": rejected.get("proposal_query_text")
+            or rejected.get("query"),
+            "accepted_query_or_action_id": rejected.get(
+                "accepted_query_or_action_id"
+            ),
+            "failure_analysis": rejected.get("failure_analysis"),
+            "strategy_change": rejected.get("strategy_change"),
+            "prior_strategy": rejected.get("prior_strategy"),
+            "refinement_trigger": rejected.get(
+                "refinement_trigger"
+            ),
+            "query_diff_reason": rejected.get("query_diff_reason"),
+            "terms_added": list(rejected.get("terms_added") or []),
+            "terms_removed": list(rejected.get("terms_removed") or []),
         })
     planned_query_slot_records.extend(semantic_rejected_slots)
     generated_query_pairs = len(unique_planned_query_pairs)
@@ -5666,6 +6035,20 @@ def build_evidence_need_plan(args, score_files, iteration=1, prior_iteration_out
             "stop_reason": None,
             "action_type": query.get("action_type"),
             "proposal_source": query.get("proposal_source"),
+            "live_call_id": query.get("live_call_id"),
+            "proposal_query_text": query.get("proposal_query_text")
+            or query.get("europe_pmc_query"),
+            "failure_analysis": query.get("failure_analysis"),
+            "strategy_change": query.get("strategy_change")
+            or query.get("refinement_reason"),
+            "accepted_query_or_action_id": query.get(
+                "accepted_query_or_action_id"
+            ),
+            "prior_strategy": query.get("prior_strategy"),
+            "refinement_trigger": query.get("refinement_trigger"),
+            "query_diff_reason": query.get("query_diff_reason"),
+            "terms_added": list(query.get("terms_added") or []),
+            "terms_removed": list(query.get("terms_removed") or []),
             "action_result_trace": list(query.get("action_result_trace") or []),
             "source_types_attempted": list(query.get("source_types_attempted") or []),
             "leaf_registry_key": query.get("leaf_registry_key"),
@@ -6533,6 +6916,15 @@ def _audit_phase_worker(job: dict):
             max_timeouts=getattr(args, "max_llm_timeouts_per_run", None),
             disable_after_timeout_rate=getattr(args, "disable_live_llm_after_timeout_rate", None),
         )
+    affected_claim_ids = None
+    if getattr(args, "genomic_safety_only", False):
+        score_payload = load_json_file(score_file) or {}
+        affected_claim_ids = (
+            claim_spec.score_parent_required_leaf_ids(
+                score_payload,
+                "genomic_safety",
+            )
+        )
     backend = evidence_audit.run_audit(
         score_file,
         include_manual_papers=not args.ignore_manual_papers,
@@ -6546,6 +6938,7 @@ def _audit_phase_worker(job: dict):
         judge_finalists_only=getattr(args, "judge_finalists_only", True),
         allow_non_finalist_llm_debug_judging=getattr(args, "allow_non_finalist_llm_debug_judging", False),
         audit_mode=audit_mode,
+        affected_claim_ids=affected_claim_ids,
         rag_context_path=job.get("rag_context_path"),
         rag_claim_ids=job.get("rag_claim_ids"),
         reuse_llm_run_service=True,
@@ -7217,6 +7610,9 @@ def write_pipeline_execution_context(args, outputs_dir: Path):
         "scientific_run_context": dict(
             getattr(args, "scientific_run_context", {}) or {}
         ),
+        "run_input_manifest": dict(
+            getattr(args, "run_input_manifest", {}) or {}
+        ),
         "audit_scope": (
             "genomic_safety_schema_parent_only"
             if getattr(args, "genomic_safety_only", False)
@@ -7224,6 +7620,9 @@ def write_pipeline_execution_context(args, outputs_dir: Path):
         ),
         "genomic_safety_only": bool(
             getattr(args, "genomic_safety_only", False)
+        ),
+        "offline_screening_only": bool(
+            getattr(args, "offline_screening_only", False)
         ),
         "lifecycle_literature_only": bool(
             getattr(args, "lifecycle_literature_only", False)
@@ -7640,7 +8039,64 @@ def project_run_artifacts(layout: OutputLayout, completion: dict):
     temporary_preserved = not bool(completion.get("strict_verification_passed"))
     reusable_workspace = layout.evidence / "execution_workspace"
     if not temporary_preserved and layout.workspace.exists():
+        # Canonical reports already have immutable owners under reports/.
+        # Unlink their staging hardlinks before retaining the reusable raw
+        # execution workspace, so a successful run has one report owner
+        # rather than reports/ plus a misleading temporary copy.
+        for name in (
+            "ranking_validation_report.json",
+            "ranking_validation_report.md",
+            "ranking_validation_report_full.md",
+            "run_completion.json",
+        ):
+            staged = layout.workspace / name
+            if staged.exists():
+                staged.unlink()
         os.replace(layout.workspace, reusable_workspace)
+
+    staging_duplicate_measurement = {
+        "files_compared": 0,
+        "byte_identical_projection_pairs": 0,
+        "hardlinked_projection_pairs": 0,
+        "redundant_physical_bytes": 0,
+        "measurement_scope": "execution_workspace_vs_final_projection",
+    }
+    if reusable_workspace.exists():
+        projected_by_size = {}
+        for projection_root in (
+            layout.reports, layout.candidates, layout.traces,
+            layout.logs, layout.verification,
+        ):
+            for path in projection_root.rglob("*"):
+                if path.is_file():
+                    projected_by_size.setdefault(path.stat().st_size, []).append(path)
+        for staged in reusable_workspace.rglob("*"):
+            if not staged.is_file():
+                continue
+            matches = projected_by_size.get(staged.stat().st_size) or []
+            if not matches:
+                continue
+            staging_duplicate_measurement["files_compared"] += 1
+            staged_hash = sha256_file(staged)
+            for projected in matches:
+                if sha256_file(projected) != staged_hash:
+                    continue
+                staging_duplicate_measurement[
+                    "byte_identical_projection_pairs"
+                ] += 1
+                same_inode = (
+                    staged.stat().st_dev == projected.stat().st_dev
+                    and staged.stat().st_ino == projected.stat().st_ino
+                )
+                if same_inode:
+                    staging_duplicate_measurement[
+                        "hardlinked_projection_pairs"
+                    ] += 1
+                else:
+                    staging_duplicate_measurement[
+                        "redundant_physical_bytes"
+                    ] += staged.stat().st_size
+                break
 
     layout_manifest = {
         "schema_version": "2026-07-26.output-layout-v1",
@@ -7663,6 +8119,11 @@ def project_run_artifacts(layout: OutputLayout, completion: dict):
             "copy_cross_filesystem_fallback" in projection_strategies
         ),
         "targeted_metadata_owner": str(reusable_workspace),
+        "canonical_report_owner": str(layout.reports),
+        "successful_staging_report_copies_removed": (
+            not temporary_preserved
+        ),
+        "staging_duplicate_measurement": staging_duplicate_measurement,
         "all_generated_artifacts_beneath_outputs_or_cache_root": True,
     }
     _atomic_write_json(layout.run_dir / "run_layout.json", layout_manifest)
@@ -7742,8 +8203,14 @@ def write_report_verification_status(outputs_dir: Path, validated: bool, errors:
             "structurally_valid_draft" if structural_valid else
             "invalid_draft"
         )
-        if not (structural_valid and client_publishable):
-            report["report_audience"] = "developer"
+        # Audience describes the requested projection, while publication_state
+        # and client_ready describe whether that projection may be published.
+        # A structurally valid but scientifically incomplete client audit is a
+        # client-shaped draft, not a competing developer-audience report.
+        report["report_audience"] = (
+            report.get("requested_report_audience")
+            or report.get("report_audience")
+        )
         report["client_ready"] = bool(structural_valid and client_publishable)
         report["verifier_errors"] = [] if validated else list(errors or [])
         operation_ledger = report.get("operation_execution_ledger") or {}
@@ -8534,11 +9001,23 @@ def build_run_completion(
             "llm_attempts": sum(1 for event in candidate_events if event.get("attempted") is True),
             "llm_successes": sum(
                 1 for event in candidate_events
-                if event.get("attempted") is True
-                and event.get("timed_out") is not True
-                and event.get("error") in {None, ""}
+                if event.get("scientific_work_completed") is True
             ),
-            "llm_timeouts": sum(1 for event in candidate_events if event.get("timed_out") is True),
+            "llm_transport_successes": sum(
+                1
+                for event in candidate_events
+                if event.get("transport_succeeded") is True
+            ),
+            "llm_parsed_outputs": sum(
+                1
+                for event in candidate_events
+                if event.get("structured_output_parsed") is True
+            ),
+            "llm_timeouts": sum(
+                1
+                for event in candidate_events
+                if event.get("timeout") is True
+            ),
             "llm_judgments_consumed": int(consistency.get("llm_judgments_consumed") or 0) or sum(
                 1 for event in candidate_events
                 if event.get("stage") in {"final_judge", "finalist_judge"}
@@ -8683,6 +9162,14 @@ def build_run_completion(
         "canonical_state": str(canonical_state_path),
         "persistent_run_directory": str(outputs_dir),
         "artifact_manifest": str(manifest_path),
+        "run_input_manifest": dict(
+            report.get("run_input_manifest")
+            or context.get("run_input_manifest")
+            or (context.get("scientific_run_context") or {}).get(
+                "run_input_manifest"
+            )
+            or {}
+        ),
         "artifact_hashes": {
             "report_json": manifest.get("report_json_hash"),
             "markdown": manifest.get("markdown_hash"),
@@ -8967,6 +9454,13 @@ def run_pipeline(args):
         ),
     )
     args.scientific_run_context = run_context.to_dict()
+    args.run_input_manifest = build_run_level_input_manifest(
+        scoped_score_files,
+        reports_dir,
+    )
+    args.scientific_run_context["run_input_manifest"] = dict(
+        args.run_input_manifest
+    )
     scientific_run_context_path = layout.traces / "scientific_run_context.json"
     scientific_run_context_path.write_text(
         json.dumps(args.scientific_run_context, indent=2, ensure_ascii=False)
@@ -8987,6 +9481,7 @@ def run_pipeline(args):
         "screening_capabilities": args.screening_capability_snapshot,
         "screening_capability_artifact": str(screening_capability_path),
         "scientific_run_context": args.scientific_run_context,
+        "run_input_manifest": args.run_input_manifest,
         "scientific_run_context_artifact": str(scientific_run_context_path),
         "score_files": [str(p) for p in score_files],
         "customer_scope": customer_scope,
@@ -9278,6 +9773,12 @@ def run_pipeline(args):
         )
         iterative_state["claim_traces"].extend(iteration_traces)
         if current_iteration_outcomes:
+            for claim_id, outcome in current_iteration_outcomes.items():
+                previous = prior_iteration_outcomes.get(claim_id) or {}
+                outcome["query_history"] = list(dict.fromkeys(
+                    list(previous.get("query_history") or [])
+                    + list(outcome.get("query_history") or [])
+                ))
             prior_iteration_outcomes = current_iteration_outcomes
             if any(
                 int(outcome.get("records_after_directness_filter") or 0) > 0
@@ -9371,6 +9872,23 @@ def run_pipeline(args):
                     "stage": f"post_fetch_audit{suffix}",
                     "completed": completed_audit,
                 }
+
+        post_audit_rederivation = (
+            rederive_iteration_outcomes_after_audit(
+                outputs_dir,
+                iteration_traces,
+                current_iteration_outcomes,
+                iteration,
+                max_iterations,
+            )
+        )
+        iterative_state.setdefault(
+            "post_audit_outcome_rederivations",
+            [],
+        ).append({
+            "iteration": iteration,
+            "claims": post_audit_rederivation,
+        })
 
         processing_gate = evidence_processing_backlog(outputs_dir, targeted_fetch_phase)
         processing_gate["iteration"] = iteration
