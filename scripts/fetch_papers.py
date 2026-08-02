@@ -553,13 +553,31 @@ def load_query_plan(query_plan: Path, max_queries_per_claim: int = 5, priorities
             if key in seen:
                 continue
             seen.add(key)
+            slot_id = (
+                query.get("slot_id")
+                if isinstance(query, dict) and query.get("slot_id")
+                else f"{request.get('claim_id')}::iteration-{int(data.get('iteration', data.get('query_iteration', 1)) or 1)}::position-{idx}"
+            )
+            proposal_source = (
+                query.get("proposal_source") if isinstance(query, dict) else None
+            ) or "deterministic_refinement"
+            lineage = query_utils.proposal_lineage(
+                {
+                    **(query if isinstance(query, dict) else {}),
+                    "proposal_source": proposal_source,
+                    "proposal_query_text": proposal_query_text,
+                    "compiled_identity_expanded_text": epmc_query,
+                    "normalized_logical_query": (
+                        query_utils.normalize_query_text(epmc_query)
+                    ),
+                    "europe_pmc_query": epmc_query,
+                    "pubmed_query": pubmed_query,
+                },
+                slot_ids=[slot_id],
+            )
             query_pairs.append(query_utils.with_logical_query_id({
                 "label": f"targeted {request.get('claim_id')} #{label_suffix}",
-                "slot_id": (
-                    query.get("slot_id")
-                    if isinstance(query, dict) and query.get("slot_id")
-                    else f"{request.get('claim_id')}::iteration-{int(data.get('iteration', data.get('query_iteration', 1)) or 1)}::position-{idx}"
-                ),
+                "slot_id": slot_id,
                 "slot_position": idx,
                 "europe_pmc_query": epmc_query,
                 "pubmed_query": pubmed_query,
@@ -578,11 +596,31 @@ def load_query_plan(query_plan: Path, max_queries_per_claim: int = 5, priorities
                 ) or request.get("required_domain") or request.get("evidence_domain"),
                 "strategy_class": strategy_class,
                 "proposal_query_text": proposal_query_text,
-                "proposal_source": (
-                    query.get("proposal_source") if isinstance(query, dict) else None
-                ) or "deterministic",
+                "proposal_source": proposal_source,
+                "proposal_id": lineage.get("proposal_id"),
+                "proposal_event_id": lineage.get("proposal_event_id"),
+                "raw_proposal_text": lineage.get("raw_proposal_text"),
+                "compiled_identity_expanded_text": lineage.get(
+                    "compiled_identity_expanded_text"
+                ),
+                "normalized_logical_query": lineage.get(
+                    "normalized_logical_query"
+                ),
+                "triggering_failed_llm_call_ids": lineage.get(
+                    "triggering_failed_llm_call_ids"
+                ),
+                "fallback_reason": lineage.get("fallback_reason"),
+                "deterministic_strategy": lineage.get(
+                    "deterministic_strategy"
+                ),
+                "deterministic_strategy_version": lineage.get(
+                    "deterministic_strategy_version"
+                ),
+                "proposal_lineage": lineage,
                 "live_call_id": (
-                    query.get("live_call_id") if isinstance(query, dict) else None
+                    query.get("live_call_id")
+                    if isinstance(query, dict)
+                    and proposal_source == "live_llm" else None
                 ),
                 "accepted_query_or_action_id": (
                     query.get("accepted_query_or_action_id") if isinstance(query, dict) else None
@@ -3448,6 +3486,17 @@ def fetch_for_score(
         label = query_obj["label"]
         epmc_query = query_obj["europe_pmc_query"]
         pubmed_query = query_obj["pubmed_query"]
+        lineage_fields = {
+            "proposal_id": query_obj.get("proposal_id"),
+            "compiled_query_id": (
+                (query_obj.get("proposal_lineage") or {}).get(
+                    "compiled_query_id"
+                )
+            ),
+            "proposal_event_id": query_obj.get("proposal_event_id"),
+            "proposal_source": query_obj.get("proposal_source"),
+            "proposal_lineage": query_obj.get("proposal_lineage"),
+        }
 
         if novelty_stop_reason:
             for database, query in (("Europe PMC", epmc_query), ("PubMed", pubmed_query)):
@@ -3482,6 +3531,7 @@ def fetch_for_score(
                     "strategy_class": query_obj.get("strategy_class") or "deterministic_base_search",
                     "normalized_query_hash": query_obj.get("normalized_query_hash"),
                     "target_leaf_claim_ids": query_obj.get("target_leaf_claim_ids") or [query_obj.get("leaf_claim_id")],
+                    **lineage_fields,
                 })
             continue
 
@@ -3522,6 +3572,7 @@ def fetch_for_score(
             "strategy_class": query_obj.get("strategy_class") or "deterministic_base_search",
             "normalized_query_hash": query_obj.get("normalized_query_hash"),
             "target_leaf_claim_ids": query_obj.get("target_leaf_claim_ids") or [query_obj.get("leaf_claim_id")],
+            **lineage_fields,
                     "error": epmc_error,
                     "executed": True,
                     "attempt_count": 1,
@@ -3550,6 +3601,7 @@ def fetch_for_score(
                 "strategy_class": query_obj.get("strategy_class") or "deterministic_base_search",
                 "normalized_query_hash": query_obj.get("normalized_query_hash"),
                 "expected_confidence_gain": query_obj.get("expected_confidence_gain"),
+                **lineage_fields,
             })
             epmc_normalized_records.append(record)
             epmc_raw_by_record[id(record)] = raw_record
@@ -3600,6 +3652,7 @@ def fetch_for_score(
             "strategy_class": query_obj.get("strategy_class") or "deterministic_base_search",
             "normalized_query_hash": query_obj.get("normalized_query_hash"),
             "target_leaf_claim_ids": query_obj.get("target_leaf_claim_ids") or [query_obj.get("leaf_claim_id")],
+            **lineage_fields,
             "error": pubmed_error,
             "executed": True,
             "attempt_count": 1,
@@ -3626,6 +3679,7 @@ def fetch_for_score(
             record["strategy_class"] = query_obj.get("strategy_class") or "deterministic_base_search"
             record["normalized_query_hash"] = query_obj.get("normalized_query_hash")
             record["expected_confidence_gain"] = query_obj.get("expected_confidence_gain")
+            record.update(lineage_fields)
 
         record_index, pubmed_novelty = process_query_records(
             pubmed_records,
@@ -3708,6 +3762,17 @@ def fetch_for_score(
         log.setdefault("backend_request_id", "backend-" + hashlib.sha256(
             f"{log.get('logical_query_id') or ''}|{log.get('database') or ''}|{log.get('query') or ''}".encode("utf-8")
         ).hexdigest()[:20])
+        log["backend_query"] = log.get("query")
+        lineage = dict(log.get("proposal_lineage") or {})
+        if lineage:
+            lineage["execution_result"] = {
+                "backend": log.get("database"),
+                "backend_request_id": log.get("backend_request_id"),
+                "status": log.get("status"),
+                "executed": bool(log.get("executed")),
+                "records_found": int(log.get("result_count") or 0),
+            }
+            log["proposal_lineage"] = lineage
 
     all_processed_records = accepted_records + rejected_records
     metadata_conflict_records = [

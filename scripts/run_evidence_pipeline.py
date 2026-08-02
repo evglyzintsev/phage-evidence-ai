@@ -2345,7 +2345,11 @@ def canonical_strategy_class(query: dict, request: dict) -> str:
         return "live_llm_replanner"
     if proposal_source in {"cached_llm", "cached_llm_query_replanner"}:
         return "cached_llm_replanner"
-    if proposal_source in {"deterministic", "deterministic_query_refinement"}:
+    if proposal_source in {
+        "deterministic", "deterministic_query_refinement",
+        "deterministic_refinement",
+        "deterministic_fallback_after_llm_failure",
+    }:
         return "deterministic_refinement"
     if isinstance(query, dict) and (
         query.get("refinement_reason")
@@ -2381,6 +2385,30 @@ def canonical_query_metadata(query: dict, request: dict, query_text: str) -> dic
         )
         if source_type in compare_scores.CANONICAL_LEAF_SOURCE_TYPES
     })
+    normalized_proposal_source = str(
+        query.get("proposal_source") or "deterministic_refinement"
+    )
+    if normalized_proposal_source in {
+        "deterministic", "deterministic_query_refinement",
+    }:
+        normalized_proposal_source = "deterministic_refinement"
+    proposal_input = {
+        **query,
+        "proposal_source": normalized_proposal_source,
+        "compiled_identity_expanded_text": (
+            query.get("compiled_identity_expanded_text") or query_text
+        ),
+        "normalized_logical_query": query_utils.normalize_query_text(
+            query_text
+        ),
+        "europe_pmc_query": query.get("europe_pmc_query") or query_text,
+        "pubmed_query": pubmed_query,
+    }
+    lineage = query_utils.proposal_lineage(
+        proposal_input,
+        slot_ids=[query.get("slot_id")] if query.get("slot_id") else [],
+        execution_result=query.get("execution_result"),
+    )
     return {
         "candidate_id": canonical_candidate_id(request),
         "primary_leaf_claim_id": leaf_claim_id,
@@ -2402,9 +2430,30 @@ def canonical_query_metadata(query: dict, request: dict, query_text: str) -> dic
         "query_construction_metadata": dict(
             query.get("query_construction_metadata") or {}
         ),
-        "proposal_source": query.get("proposal_source") or "deterministic",
-        "live_call_id": query.get("live_call_id"),
-        "proposal_query_text": query.get("proposal_query_text") or query_text,
+        "proposal_source": normalized_proposal_source,
+        "proposal_id": lineage.get("proposal_id"),
+        "proposal_event_id": lineage.get("proposal_event_id"),
+        "live_call_id": (
+            query.get("live_call_id")
+            if normalized_proposal_source == "live_llm" else None
+        ),
+        "proposal_query_text": lineage.get("raw_proposal_text"),
+        "raw_proposal_text": lineage.get("raw_proposal_text"),
+        "compiled_identity_expanded_text": lineage.get(
+            "compiled_identity_expanded_text"
+        ),
+        "normalized_logical_query": lineage.get(
+            "normalized_logical_query"
+        ),
+        "triggering_failed_llm_call_ids": lineage.get(
+            "triggering_failed_llm_call_ids"
+        ),
+        "fallback_reason": lineage.get("fallback_reason"),
+        "deterministic_strategy": lineage.get("deterministic_strategy"),
+        "deterministic_strategy_version": lineage.get(
+            "deterministic_strategy_version"
+        ),
+        "proposal_lineage": lineage,
         "failure_analysis": query.get("failure_analysis"),
         "strategy_change": query.get("strategy_change") or query.get("refinement_reason"),
         "prior_strategy": query.get("prior_strategy")
@@ -2452,6 +2501,26 @@ def build_canonical_query_record(
     slot_id = query.get("slot_id") or canonical_query_slot_id(
         request, query_iteration, slot_position, query_text
     )
+    metadata["proposal_lineage"] = query_utils.proposal_lineage(
+        {**query, **metadata},
+        slot_ids=[slot_id],
+        execution_result=query.get("execution_result"),
+    )
+    metadata["proposal_id"] = metadata["proposal_lineage"]["proposal_id"]
+    # The canonical record owns proposal identity.  Backend request stubs may
+    # have been created before identity expansion and therefore carry the
+    # provisional IDs from the input query.  Rebind those stubs to the final
+    # lineage here so a request can never point at a competing proposal owner.
+    canonical_backend_requests = []
+    for backend_request in (
+        backend_requests or query.get("backend_requests") or []
+    ):
+        canonical_request = dict(backend_request)
+        canonical_request["proposal_id"] = metadata["proposal_id"]
+        canonical_request["compiled_query_id"] = metadata[
+            "proposal_lineage"
+        ]["compiled_query_id"]
+        canonical_backend_requests.append(canonical_request)
     record = query_utils.build_canonical_query_record(
         {
             **query,
@@ -2459,7 +2528,7 @@ def build_canonical_query_record(
             "claim_id": query.get("claim_id") or request.get("claim_id"),
             "slot_id": slot_id,
             "logical_query_text": query_text,
-            "backend_requests": list(backend_requests or query.get("backend_requests") or []),
+            "backend_requests": canonical_backend_requests,
             "run_id": run_id or query.get("run_id") or request.get("run_id"),
             "scope": scope,
         },
@@ -2477,7 +2546,7 @@ def build_canonical_query_record(
         state=state,
         backend_request_ids=[
             item.get("backend_request_id") or item.get("backend_call_id")
-            for item in (backend_requests or query.get("backend_requests") or [])
+            for item in canonical_backend_requests
             if item.get("backend_request_id") or item.get("backend_call_id")
         ],
         action_result_trace=action_result_trace if action_result_trace is not None else metadata.get("action_result_trace") or [],
@@ -2493,7 +2562,7 @@ def build_canonical_query_record(
         "slot_state": state,
         "route": request.get("required_evidence_route") or request.get("route_name") or "literature",
         "required_route": metadata.get("required_route"),
-        "backend_requests": list(backend_requests or query.get("backend_requests") or []),
+        "backend_requests": canonical_backend_requests,
     })
     return record
 
@@ -2606,28 +2675,28 @@ def canonicalize_planner_query_slot(slot: dict, run_id=None) -> dict:
         "terms_removed": list(slot.get("terms_removed") or []),
     }
     metadata = canonical_query_metadata(query, request, query_text)
-    action_trace = list(slot.get("action_result_trace") or metadata.get("action_result_trace") or [])
-    canonical = query_utils.build_canonical_query_record(
+    action_trace = list(
+        slot.get("action_result_trace")
+        or metadata.get("action_result_trace") or []
+    )
+    canonical = build_canonical_query_record(
         {
             **slot,
-            **metadata,
+            **query,
             "slot_id": slot.get("slot_id"),
             "logical_query_id": slot.get("logical_query_id"),
-            "candidate_id": slot.get("candidate_id") or metadata.get("candidate_id"),
-            "primary_leaf_claim_id": slot.get("primary_leaf_claim_id") or metadata.get("primary_leaf_claim_id"),
-            "leaf_registry_key": slot.get("leaf_registry_key") or metadata.get("leaf_registry_key"),
-            "action_type": slot.get("action_type") or metadata.get("action_type"),
             "proposal_source": proposal_source,
-            "source_types_attempted": list(slot.get("source_types_attempted") or metadata.get("source_types_attempted") or []),
-            "normalized_query": slot.get("normalized_query") or query_text,
-            "normalized_query_hash": slot.get("normalized_query_hash") or metadata.get("normalized_query_hash"),
-            "iteration": int(slot.get("iteration") or slot.get("query_iteration") or 1),
-            "state": state,
-            "run_id": run_id or slot.get("run_id"),
-            "scope": slot.get("scope") or "current_run",
-            "backend_request_ids": list(slot.get("backend_request_ids") or []),
+            "backend_requests": list(slot.get("backend_requests") or []),
             "action_result_trace": action_trace,
-        }
+        },
+        request,
+        iteration=int(slot.get("iteration") or slot.get("query_iteration") or 1),
+        position=int(slot.get("slot_position") or slot.get("position") or 1),
+        state=state,
+        backend_requests=list(slot.get("backend_requests") or []),
+        action_result_trace=action_trace,
+        run_id=run_id or slot.get("run_id"),
+        scope=slot.get("scope") or "current_run",
     )
     slot.update(canonical)
     slot.update({
@@ -3002,6 +3071,7 @@ def call_llm_query_replanner(args, request, sample, outcome, deterministic_queri
             "attempt_ids": attempt_ids,
             "attempt_statuses": list(execution.get("attempt_statuses") or []),
             "status": "ok",
+            "parsed_success": True,
         }
     return {
         "refined_query_variants": deterministic_queries[:max_queries],
@@ -3013,10 +3083,15 @@ def call_llm_query_replanner(args, request, sample, outcome, deterministic_queri
         "cache_hit": False,
         "run_reuse": False,
         "live_call_attempted": bool(execution.get("live_call_attempted")),
-        "live_call_id": attempt_ids[-1] if attempt_ids else None,
+        "live_call_id": None,
+        "triggering_failed_llm_call_ids": attempt_ids,
         "attempt_ids": attempt_ids,
         "attempt_statuses": list(execution.get("attempt_statuses") or []),
         "status": execution.get("status"),
+        "parsed_success": False,
+        "fallback_reason": str(
+            execution.get("error") or execution.get("status")
+        ),
     }
 
 
@@ -3236,6 +3311,16 @@ def refined_queries_for_request(request, sample, score_payload, outcome, iterati
         args._llm_query_replanner_used_by_claim = used_by_claim
 
     refined = []
+    def replanner_proposal_source(result):
+        if result and result.get("parsed_success"):
+            return "cached_llm" if result.get("cache_hit") else "live_llm"
+        if result and result.get("triggering_failed_llm_call_ids"):
+            return "deterministic_fallback_after_llm_failure"
+        # A disabled/budget-blocked replanner did not create or trigger the
+        # deterministic query.  It is ordinary deterministic refinement, not
+        # an LLM-failure fallback.
+        return "deterministic_refinement"
+
     if not optional_replan_blocked:
         for index, query in enumerate(queries, start=1):
             if not query or normalize_query_text(query) in prior:
@@ -3246,11 +3331,7 @@ def refined_queries_for_request(request, sample, score_payload, outcome, iterati
             construction_metadata = refinement_query_construction_metadata(
                 reason, index
             )
-            proposal_source = (
-                "live_llm" if llm_result and llm_result.get("live_call_attempted") else
-                "cached_llm" if llm_result and llm_result.get("cache_hit") else
-                "deterministic"
-            )
+            proposal_source = replanner_proposal_source(llm_result)
             accepted_action_id = "accepted-query-action-" + hashlib.sha256(
                 f"{request.get('claim_id')}|{iteration}|{index}|{query}".encode("utf-8")
             ).hexdigest()[:20]
@@ -3271,7 +3352,31 @@ def refined_queries_for_request(request, sample, score_payload, outcome, iterati
                 "action_sequence": action_sequence,
                 "query_construction_metadata": construction_metadata,
                 "proposal_source": proposal_source,
-                "live_call_id": llm_result.get("live_call_id") if llm_result else None,
+                "live_call_id": (
+                    llm_result.get("live_call_id")
+                    if proposal_source == "live_llm" else None
+                ),
+                "proposal_event_id": (
+                    llm_result.get("live_call_id")
+                    if proposal_source in {"live_llm", "cached_llm"} else None
+                ),
+                "raw_proposal_text": query,
+                "triggering_failed_llm_call_ids": list(
+                    (llm_result or {}).get(
+                        "triggering_failed_llm_call_ids"
+                    ) or []
+                ),
+                "fallback_reason": (
+                    (llm_result or {}).get("fallback_reason")
+                    if proposal_source
+                    == "deterministic_fallback_after_llm_failure"
+                    else None
+                ),
+                "deterministic_strategy": reason,
+                "deterministic_strategy_version": (
+                    query_utils.DETERMINISTIC_QUERY_STRATEGY_VERSION
+                    if proposal_source.startswith("deterministic_") else None
+                ),
                 "failure_analysis": (
                     llm_result.get("reason") if llm_result and llm_result.get("status") == "error" else None
                 ),
@@ -3304,12 +3409,33 @@ def refined_queries_for_request(request, sample, score_payload, outcome, iterati
                 "action_type": action_type,
                 "action_sequence": action_sequence,
                 "query_construction_metadata": construction_metadata,
-                "proposal_source": (
-                    "live_llm" if llm_result and llm_result.get("live_call_attempted") else
-                    "cached_llm" if llm_result and llm_result.get("cache_hit") else
-                    "deterministic"
+                "proposal_source": replanner_proposal_source(llm_result),
+                "live_call_id": (
+                    llm_result.get("live_call_id")
+                    if llm_result and llm_result.get("parsed_success")
+                    and not llm_result.get("cache_hit") else None
                 ),
-                "live_call_id": llm_result.get("live_call_id") if llm_result else None,
+                "proposal_event_id": (
+                    llm_result.get("live_call_id")
+                    if llm_result and llm_result.get("parsed_success") else None
+                ),
+                "raw_proposal_text": fallback,
+                "triggering_failed_llm_call_ids": list(
+                    (llm_result or {}).get(
+                        "triggering_failed_llm_call_ids"
+                    ) or []
+                ),
+                "fallback_reason": (
+                    (llm_result or {}).get("fallback_reason")
+                    if llm_result and not llm_result.get("parsed_success")
+                    else None
+                ),
+                "deterministic_strategy": reason,
+                "deterministic_strategy_version": (
+                    query_utils.DETERMINISTIC_QUERY_STRATEGY_VERSION
+                    if not llm_result or not llm_result.get("parsed_success")
+                    else None
+                ),
                 "failure_analysis": (
                     llm_result.get("reason") if llm_result and llm_result.get("status") == "error" else None
                 ),
@@ -3323,10 +3449,18 @@ def refined_queries_for_request(request, sample, score_payload, outcome, iterati
     deterministic_executed = bool(replanner_eligible and refined)
     live_executed = bool(llm_result and llm_result.get("live_call_attempted"))
     cached_executed = bool(llm_result and llm_result.get("cache_hit"))
+    parsed_llm = bool(llm_result and llm_result.get("parsed_success"))
+    fallback_executed = bool(
+        llm_result
+        and not parsed_llm
+        and llm_result.get("triggering_failed_llm_call_ids")
+        and refined
+    )
     proposal_source = (
-        "live_llm" if live_executed else
-        "cached_llm" if cached_executed else
-        "deterministic" if deterministic_executed else
+        "cached_llm" if parsed_llm and cached_executed else
+        "live_llm" if parsed_llm else
+        "deterministic_fallback_after_llm_failure" if fallback_executed else
+        "deterministic_refinement" if deterministic_executed else
         None
     )
     replanner_trace = {
@@ -3335,12 +3469,20 @@ def refined_queries_for_request(request, sample, score_payload, outcome, iterati
         "replanner_requested": bool(replanner_eligible),
         "replanner_executed": deterministic_executed,
         "replanner_type": (
-            "live_llm_query_replanner" if live_executed else
-            "cached_llm_query_replanner" if cached_executed else
+            "cached_llm_query_replanner" if parsed_llm and cached_executed else
+            "live_llm_query_replanner" if parsed_llm else
+            "deterministic_fallback_after_llm_failure" if fallback_executed else
             "deterministic_query_refinement" if deterministic_executed else
             None
         ),
-        "proposals_generated": len(llm_result.get("refined_query_variants") or []) if llm_result else len(queries),
+        "llm_proposals_generated": (
+            len(llm_result.get("refined_query_variants") or [])
+            if parsed_llm else 0
+        ),
+        "deterministic_fallback_proposals_generated": (
+            len(refined) if fallback_executed else 0
+        ),
+        "proposals_generated": len(refined),
         "proposals_accepted": len(refined),
         "logical_queries_executed": 0,
         "backend_requests_executed": 0,
@@ -3359,7 +3501,19 @@ def refined_queries_for_request(request, sample, score_payload, outcome, iterati
         "live_call_attempted": live_executed,
         "cache_hit": cached_executed,
         "proposal_source": proposal_source,
-        "live_call_id": llm_result.get("live_call_id") if llm_result else None,
+        "live_call_id": (
+            llm_result.get("live_call_id") if parsed_llm else None
+        ),
+        "llm_attempt_outcome": (
+            llm_result.get("status") if llm_result else "not_attempted"
+        ),
+        "triggering_failed_llm_call_ids": list(
+            (llm_result or {}).get("triggering_failed_llm_call_ids") or []
+        ),
+        "fallback_reason": (
+            (llm_result or {}).get("fallback_reason")
+            if fallback_executed else None
+        ),
         "failure_analysis": (
             llm_result.get("reason") if llm_result and llm_result.get("status") == "error" else
             None if deterministic_executed else
@@ -6098,6 +6252,18 @@ def build_evidence_need_plan(args, score_files, iteration=1, prior_iteration_out
             "primary_slot_id": rejected.get("primary_slot_id"),
             "proposal_source": rejected.get("proposal_source"),
             "live_call_id": rejected.get("live_call_id"),
+            "proposal_event_id": rejected.get("proposal_event_id"),
+            "raw_proposal_text": rejected.get("raw_proposal_text"),
+            "triggering_failed_llm_call_ids": list(
+                rejected.get("triggering_failed_llm_call_ids") or []
+            ),
+            "fallback_reason": rejected.get("fallback_reason"),
+            "deterministic_strategy": rejected.get(
+                "deterministic_strategy"
+            ),
+            "deterministic_strategy_version": rejected.get(
+                "deterministic_strategy_version"
+            ),
             "proposal_query_text": rejected.get("proposal_query_text")
             or rejected.get("query"),
             "accepted_query_or_action_id": rejected.get(
@@ -6140,6 +6306,18 @@ def build_evidence_need_plan(args, score_files, iteration=1, prior_iteration_out
             "action_type": query.get("action_type"),
             "proposal_source": query.get("proposal_source"),
             "live_call_id": query.get("live_call_id"),
+            "proposal_event_id": query.get("proposal_event_id"),
+            "raw_proposal_text": query.get("raw_proposal_text"),
+            "triggering_failed_llm_call_ids": list(
+                query.get("triggering_failed_llm_call_ids") or []
+            ),
+            "fallback_reason": query.get("fallback_reason"),
+            "deterministic_strategy": query.get(
+                "deterministic_strategy"
+            ),
+            "deterministic_strategy_version": query.get(
+                "deterministic_strategy_version"
+            ),
             "proposal_query_text": query.get("proposal_query_text")
             or query.get("europe_pmc_query"),
             "failure_analysis": query.get("failure_analysis"),
@@ -7905,10 +8083,14 @@ def write_verification_sidecar(
     markdown = outputs_dir / "ranking_validation_report.md"
     full_markdown = outputs_dir / "ranking_validation_report_full.md"
     output_paths = output_paths or {}
+    canonical_errors = list(dict.fromkeys(
+        str(error) for error in verification.get("errors") or [] if error
+    ))
+    passed = bool(verification.get("passed")) and not canonical_errors
     payload = {
         "schema_version": "2026-07-21.single-pass-verification-v1",
         "generated_at_utc": utc_now(),
-        "passed": bool(verification.get("passed")),
+        "passed": passed,
         "strict": bool(verification.get("strict")),
         "strict_requested": bool(verification.get("strict_requested", verification.get("strict"))),
         "strict_executed": bool(verification.get("strict_executed", verification.get("strict"))),
@@ -7916,10 +8098,18 @@ def write_verification_sidecar(
             verification.get("strict_passed")
             if verification.get("strict_passed") is not None
             else verification.get("strict") and verification.get("passed")
-        ),
+        ) and not canonical_errors,
         "skipped": bool(verification.get("skipped")),
-        "error_count": int(verification.get("error_count") or 0),
-        "errors": list(verification.get("errors") or []),
+        "error_count": len(canonical_errors),
+        "errors": canonical_errors,
+        "scientific_verifier_errors": list(dict.fromkeys(
+            str(error) for error in
+            verification.get("scientific_verifier_errors") or [] if error
+        )),
+        "finalization_verifier_errors": list(dict.fromkeys(
+            str(error) for error in
+            verification.get("finalization_verifier_errors") or [] if error
+        )),
         "report_json": str(output_paths.get("json") or report_json),
         "report_json_sha256": sha256_file(report_json) if report_json.exists() else None,
         "report_markdown": str(output_paths.get("concise_markdown") or markdown),
@@ -7941,8 +8131,11 @@ def _atomic_write_json(path: Path, payload: dict):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    temporary.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(temporary, path)
+    try:
+        temporary.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _atomic_project_file(source: Path, destination: Path):
@@ -7952,13 +8145,16 @@ def _atomic_project_file(source: Path, destination: Path):
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
     try:
-        os.link(source, temporary)
-        strategy = "hardlink"
-    except OSError:
-        shutil.copy2(source, temporary)
-        strategy = "copy_cross_filesystem_fallback"
-    os.replace(temporary, destination)
-    return strategy
+        try:
+            os.link(source, temporary)
+            strategy = "hardlink"
+        except OSError:
+            shutil.copy2(source, temporary)
+            strategy = "copy_cross_filesystem_fallback"
+        os.replace(temporary, destination)
+        return strategy
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _atomic_project_tree(source: Path, destination: Path):
@@ -8098,7 +8294,17 @@ def project_run_artifacts(layout: OutputLayout, completion: dict):
 
     artifacts = layout.workspace / "audit_integrity_artifacts"
     if artifacts.exists():
-        os.replace(artifacts, layout.traces / "audit_integrity")
+        # Finalization can be retried after a verifier repair.  A directory
+        # os.replace cannot replace the prior non-empty projection on macOS.
+        # Project each immutable file atomically, then unlink only the staging
+        # tree; this preserves unique diagnostics and avoids a second byte
+        # owner through same-filesystem hardlinks.
+        projection_strategies.extend(
+            _atomic_project_tree(
+                artifacts, layout.traces / "audit_integrity"
+            )
+        )
+        shutil.rmtree(artifacts)
     invalid_drafts = layout.workspace / "invalid_drafts"
     if invalid_drafts.exists():
         # The standalone verifier resolves artifact://run/invalid_drafts
@@ -8155,6 +8361,25 @@ def project_run_artifacts(layout: OutputLayout, completion: dict):
         ):
             staged = layout.workspace / name
             if staged.exists():
+                staged.unlink()
+        # These report-derived artifacts have canonical owners inside the
+        # integrity trace.  Older writers also left independently serialized
+        # top-level copies in the execution workspace.  Drop only copies
+        # proven byte-identical to their final trace owner.
+        for name in (
+            "runtime_profile.json",
+            "document_hash_index.json",
+            "text_extraction_cache.json",
+            "ranking_quality_metrics.json",
+            "confidence_calibration.json",
+        ):
+            staged = layout.workspace / name
+            projected = layout.traces / "audit_integrity" / name
+            if (
+                staged.exists() and projected.exists()
+                and staged.stat().st_size == projected.stat().st_size
+                and sha256_file(staged) == sha256_file(projected)
+            ):
                 staged.unlink()
         os.replace(layout.workspace, reusable_workspace)
 
@@ -8293,7 +8518,13 @@ def write_report_verification_status(outputs_dir: Path, validated: bool, errors:
         # incomplete/legacy draft to false keeps failed verification states
         # conservative while preserving the independent report-generation
         # ledger semantics for fully described reports.
-        client_publishable = bool(report.get("client_publishable"))
+        publication_eligible = bool(
+            report.get(
+                "publication_eligible_pending_strict_verification"
+            )
+        )
+        client_publishable = bool(structural_valid and publication_eligible)
+        report["client_publishable"] = client_publishable
         report["current_run_valid"] = structural_valid
         report["current_run_errors"] = [] if validated else list(errors or [])
         report["current_run_error_count"] = 0 if validated else len(errors or [])
@@ -8531,12 +8762,22 @@ def finalize_canonical_outputs(
     strict_executed = bool(verification.get("strict_executed", strict_requested))
     strict_passed = bool(verification.get("strict_passed", strict_requested and verification.get("passed")))
     output_paths = final_report_paths(layout)
-    publishable = bool(completion.get("client_publishable") and strict_passed)
+    publication_eligible = bool(
+        completion.get("publication_eligible_pending_strict_verification")
+    )
+    publishable = bool(publication_eligible and strict_passed)
     completion.update({
         "strict_verification_requested": strict_requested,
         "strict_verification_executed": strict_executed,
         "strict_verification_passed": strict_passed,
         "integrity_valid": strict_passed,
+        "scientifically_eligible_for_client_report": bool(
+            completion.get("scientifically_eligible_for_client_report")
+        ),
+        "publication_eligible_pending_strict_verification": (
+            publication_eligible
+        ),
+        "client_publishable": publishable,
         "exit_status": 0 if publishable and completion.get("audit_complete") else 2 if strict_passed else 1,
         "persistent_run_directory": str(layout.run_dir),
         "report": str(output_paths["json"]),
@@ -8605,7 +8846,7 @@ def finalize_canonical_outputs(
             "structurally_valid_draft" if strict_passed else
             "invalid_draft"
         ),
-        "client_publishable": bool(completion.get("client_publishable")),
+        "client_publishable": publishable,
         "canonical_state_path": str(output_paths["canonical_state"]),
         "artifact_manifest": str(output_paths["artifact_manifest"]),
         "output_paths": {
@@ -8632,6 +8873,20 @@ def finalize_canonical_outputs(
         "artifact_manifest": str(output_paths["artifact_manifest"]),
     })
     report["machine_readable_source_of_truth"] = source_of_truth
+    report["verification_result_owner"] = {
+        "artifact": str(output_paths["verification"]),
+        "authoritative": True,
+        "owns": [
+            "scientific_verifier_errors",
+            "finalization_verifier_errors",
+            "errors",
+            "error_count",
+            "passed",
+            "strict_passed",
+            "report_hashes",
+            "verification_timestamp",
+        ],
+    }
     if layout.structured:
         for candidate, descriptor in (
             report.get("final_short_descriptions") or {}
@@ -8693,14 +8948,16 @@ def finalize_canonical_outputs(
     )
     sidecar = write_verification_sidecar(
         workspace,
-        verification,
+        {
+            **verification,
+            "scientific_verifier_errors": list(
+                verification.get("errors") or []
+            ),
+            "finalization_verifier_errors": [],
+        },
         report_generation_count=int(summary.get("report_generation_count") or 0),
         verifier_count=int(summary.get("verifier_count") or 0),
         output_paths=output_paths,
-    )
-    compare_scores.apply_canonical_run_state_metadata(
-        workspace,
-        finalized_at_utc=finalized_at_utc,
     )
     completion = load_json_file(workspace / "run_completion.json") or completion
     sidecar = load_json_file(workspace / "audit_integrity_verification.json") or sidecar
@@ -8714,6 +8971,10 @@ def finalize_canonical_outputs(
         strict=False,
     )
     if semantic_errors:
+        scientific_errors = list(verification.get("errors") or [])
+        combined_errors = list(dict.fromkeys(
+            [*scientific_errors, *semantic_errors]
+        ))
         completion.update({
             "integrity_valid": False,
             "client_publishable": False,
@@ -8730,7 +8991,7 @@ def finalize_canonical_outputs(
             "strict_verification_passed": False,
             "exit_status": 1,
             "publication_state": "invalid_draft",
-            "verifier_errors": list(report.get("verifier_errors") or []) + semantic_errors,
+            "verifier_errors": combined_errors,
         })
         report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
         compare_scores.write_markdown_report(concise, report, report_detail="summary")
@@ -8757,14 +9018,17 @@ def finalize_canonical_outputs(
         )
         sidecar = write_verification_sidecar(
             workspace,
-            {**verification, "passed": False, "strict_passed": False, "errors": semantic_errors},
+            {
+                **verification,
+                "passed": False,
+                "strict_passed": False,
+                "errors": combined_errors,
+                "scientific_verifier_errors": scientific_errors,
+                "finalization_verifier_errors": semantic_errors,
+            },
             report_generation_count=int(summary.get("report_generation_count") or 0),
             verifier_count=int(summary.get("verifier_count") or 0),
             output_paths=output_paths,
-        )
-        compare_scores.apply_canonical_run_state_metadata(
-            workspace,
-            finalized_at_utc=finalized_at_utc,
         )
         completion = load_json_file(workspace / "run_completion.json") or completion
         sidecar = load_json_file(workspace / "audit_integrity_verification.json") or sidecar
@@ -8972,7 +9236,14 @@ def build_run_completion(
         publication_gate.get("score_invalidation_achieved") is True
         and evidence_invariants_satisfied
     )
-    client_publishable = report.get("client_publishable") is True and evidence_invariants_satisfied
+    publication_eligibility = bool(
+        report.get("publication_eligible_pending_strict_verification")
+        and evidence_invariants_satisfied
+    )
+    client_publishable = bool(
+        report.get("client_publishable") is True
+        and evidence_invariants_satisfied
+    )
     external_validation_achieved = (
         report.get("external_validation_achieved") is True and evidence_invariants_satisfied
     )
@@ -8983,7 +9254,13 @@ def build_run_completion(
     candidate_score_validation = []
     consistency_by_candidate = {
         str(row.get("candidate_id")): row
-        for row in report.get("candidate_score_consistency") or []
+        for row in (
+            report.get("candidate_score_consistency")
+            or (
+                report.get("primary_score_parent_assessment") or {}
+            ).get("candidate_assessments")
+            or []
+        )
         if row.get("candidate_id")
     }
     flow_by_candidate = {
@@ -9065,10 +9342,17 @@ def build_run_completion(
             "scientific_validation_complete": bool(consistency.get("scientific_validation_complete")),
             "execution_complete": bool(consistency.get("execution_complete")),
             "ranking_reliability_confidence": float(consistency.get("ranking_reliability_confidence") or 0.0),
-            "material_claims_addressed": list(consistency.get(
-                "material_claims_addressed",
-                verdict.get("material_score_claims_addressed") or [],
-            )),
+            "material_claims_addressed": (
+                list(consistency.get("material_claims_addressed") or [])
+                if isinstance(
+                    consistency.get("material_claims_addressed"), list
+                )
+                else list(dict.fromkeys([
+                    *list(consistency.get("supported_claim_ids") or []),
+                    *list(consistency.get("weakened_claim_ids") or []),
+                    *list(consistency.get("contradicted_claim_ids") or []),
+                ]))
+            ),
             "material_claims_total": int(consistency.get(
                 "material_claims_total",
                 len(verdict.get("material_score_claim_ids") or []),
@@ -9231,6 +9515,12 @@ def build_run_completion(
         "target_confidence_achieved": target_confidence_achieved,
         "exact_ranking_validated": exact_ranking_validated,
         "client_publishable": client_publishable,
+        "scientifically_eligible_for_client_report": bool(
+            report.get("scientifically_eligible_for_client_report")
+        ),
+        "publication_eligible_pending_strict_verification": (
+            publication_eligibility
+        ),
         "required_score_leaves": {
             "terminal": sum(
                 1 for leaf in required_leaves

@@ -8,6 +8,13 @@ QUERY_UTILS_VERSION = "2026-07-11.normalized-query-v2"
 CANONICAL_QUERY_RECORD_SCHEMA_VERSION = "2026-07-17.canonical-query-record-v1"
 CANONICAL_QUERY_SCOPES = {"current_run", "reused_history"}
 CANONICAL_QUERY_STATES = {"planned", "generated", "executed", "skipped", "failed"}
+CANONICAL_PROPOSAL_SOURCES = {
+    "live_llm",
+    "cached_llm",
+    "deterministic_refinement",
+    "deterministic_fallback_after_llm_failure",
+}
+DETERMINISTIC_QUERY_STRATEGY_VERSION = "2026-08-02.deterministic-query-refinement-v1"
 CANONICAL_QUERY_ROUTE_TYPES = {
     "external_literature_route",
     "external_database_route",
@@ -410,6 +417,83 @@ def with_logical_query_id(query_obj: dict) -> dict:
     return item
 
 
+def proposal_lineage(query_obj: dict, *, slot_ids=None, execution_result=None) -> dict:
+    """Return one stable raw-proposal-to-backend transformation lineage."""
+    source = dict(query_obj or {})
+    proposal_source = str(source.get("proposal_source") or "deterministic_refinement")
+    if proposal_source in {"deterministic", "deterministic_query_refinement"}:
+        proposal_source = "deterministic_refinement"
+    raw_text = str(
+        source.get("raw_proposal_text")
+        or source.get("proposal_query_text")
+        or source.get("query")
+        or source.get("europe_pmc_query")
+        or source.get("pubmed_query")
+        or source.get("logical_query_text")
+        or ""
+    ).strip()
+    compiled_text = str(
+        source.get("compiled_identity_expanded_text")
+        or source.get("europe_pmc_query")
+        or source.get("logical_query_text")
+        or raw_text
+    ).strip()
+    normalized = normalize_query_text(
+        source.get("normalized_logical_query") or compiled_text
+    )
+    proposal_event_id = source.get("proposal_event_id")
+    if proposal_source == "live_llm":
+        proposal_event_id = proposal_event_id or source.get("live_call_id")
+    trigger_ids = sorted({
+        str(value)
+        for value in (
+            source.get("triggering_failed_llm_call_ids") or []
+        )
+        if value
+    })
+    identity = {
+        "source": proposal_source,
+        "event": proposal_event_id,
+        "raw": raw_text,
+        "failed_events": trigger_ids,
+        "strategy_version": source.get("deterministic_strategy_version"),
+    }
+    proposal_id = source.get("proposal_id") or "proposal-" + hashlib.sha256(
+        json.dumps(identity, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()[:20]
+    compiled_query_id = source.get("compiled_query_id") or "compiled-query-" + hashlib.sha256(
+        f"{proposal_id}|{compiled_text}".encode("utf-8")
+    ).hexdigest()[:20]
+    return {
+        "schema_version": "2026-08-02.proposal-query-lineage-v1",
+        "proposal_id": proposal_id,
+        "compiled_query_id": compiled_query_id,
+        "proposal_event_id": proposal_event_id,
+        "raw_proposal_text": raw_text,
+        "proposal_source": proposal_source,
+        "triggering_failed_llm_call_ids": trigger_ids,
+        "fallback_reason": source.get("fallback_reason"),
+        "deterministic_strategy": source.get("deterministic_strategy"),
+        "deterministic_strategy_version": source.get(
+            "deterministic_strategy_version"
+        ),
+        "compiled_identity_expanded_text": compiled_text,
+        "normalized_logical_query": normalized,
+        "backend_queries": {
+            "Europe PMC": str(source.get("europe_pmc_query") or compiled_text),
+            "PubMed": str(source.get("pubmed_query") or compiled_text),
+        },
+        "slot_ids": sorted({
+            str(value) for value in (
+                slot_ids
+                or source.get("slot_ids")
+                or [source.get("slot_id")]
+            ) if value
+        }),
+        "execution_result": execution_result or source.get("execution_result"),
+    }
+
+
 def canonical_query_scope(query_obj: dict, default: str = "current_run") -> str:
     """Classify query lineage without treating reused history as live work."""
     explicit = str((query_obj or {}).get("scope") or "").strip()
@@ -680,6 +764,18 @@ def deduplicate_query_pairs(query_pairs, max_results: int):
                 "logical_query_id": (primary or {}).get("logical_query_id") or logical_query_id(query_obj),
                 "proposal_source": query_obj.get("proposal_source"),
                 "live_call_id": query_obj.get("live_call_id"),
+                "proposal_event_id": query_obj.get("proposal_event_id"),
+                "raw_proposal_text": query_obj.get("raw_proposal_text"),
+                "triggering_failed_llm_call_ids": list(
+                    query_obj.get("triggering_failed_llm_call_ids") or []
+                ),
+                "fallback_reason": query_obj.get("fallback_reason"),
+                "deterministic_strategy": query_obj.get(
+                    "deterministic_strategy"
+                ),
+                "deterministic_strategy_version": query_obj.get(
+                    "deterministic_strategy_version"
+                ),
                 "proposal_query_text": query_obj.get("proposal_query_text")
                 or query_obj.get("europe_pmc_query")
                 or query_obj.get("pubmed_query"),
@@ -731,6 +827,18 @@ def deduplicate_query_pairs(query_pairs, max_results: int):
                 "logical_query_id": duplicate_of.get("logical_query_id") or logical_query_id(query_obj),
                 "proposal_source": query_obj.get("proposal_source"),
                 "live_call_id": query_obj.get("live_call_id"),
+                "proposal_event_id": query_obj.get("proposal_event_id"),
+                "raw_proposal_text": query_obj.get("raw_proposal_text"),
+                "triggering_failed_llm_call_ids": list(
+                    query_obj.get("triggering_failed_llm_call_ids") or []
+                ),
+                "fallback_reason": query_obj.get("fallback_reason"),
+                "deterministic_strategy": query_obj.get(
+                    "deterministic_strategy"
+                ),
+                "deterministic_strategy_version": query_obj.get(
+                    "deterministic_strategy_version"
+                ),
                 "proposal_query_text": query_obj.get("proposal_query_text")
                 or query_obj.get("europe_pmc_query")
                 or query_obj.get("pubmed_query"),

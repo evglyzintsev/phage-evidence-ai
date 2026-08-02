@@ -54,6 +54,14 @@ LITERATURE_ACTION_TYPES = {
 LITERATURE_BACKENDS = {"pubmed", "europe pmc", "europe_pmc", "epmc"}
 
 
+def normalize_query_text(query):
+    text = str(query or "").lower().strip()
+    text = re.sub(r"\s+", " ", text)
+    text = re.sub(r"([,;:])\1+", r"\1", text)
+    text = re.sub(r"([!?])\1+", r"\1", text)
+    return re.sub(r"\.{2,}", ".", text)
+
+
 def action_backend_contract_mismatch(query, action) -> bool:
     """Return whether a claimed executed action contradicts its real backend."""
     backend = str(
@@ -1938,6 +1946,13 @@ def reconstruct_publication_from_raw_routes(report):
 
 def verify_candidate_score_consistency(report, errors):
     """Check the single public score-consistency verdict for every candidate."""
+    if report.get("audit_scope") == "genomic_safety_schema_parent_only":
+        if report.get("candidate_score_consistency") is not None:
+            add_error(
+                errors,
+                "genomic-safety client report retains competing whole-DELFI candidate consistency rows",
+            )
+        return
     rows = report.get("candidate_score_consistency") or []
     ranked = report.get("ranked_phages") or []
     expected_candidates = {
@@ -2276,13 +2291,12 @@ def verify_score_leaf_publication_gate(report, errors):
                 "all_required_leaf_confidence_targets_achieved"
             )
         )
-        client_publishable = execution_complete and pending == 0
+        publication_eligible = execution_complete and pending == 0
         expected = {
             "audit_complete": execution_complete,
             "execution_complete": execution_complete,
             "scientific_validation_complete": scientific_complete,
             "target_confidence_achieved": target_confidence_achieved,
-            "client_publishable": client_publishable,
         }
         for field, value in expected.items():
             if report.get(field) is not value:
@@ -2306,7 +2320,7 @@ def verify_score_leaf_publication_gate(report, errors):
             "selected_scope_target_confidence_achieved": (
                 target_confidence_achieved
             ),
-            "client_report_valid": client_publishable,
+            "client_report_valid": publication_eligible,
             "whole_delfi_assessment_complete": False,
         }
         for field, expected_value in separate_scoped_fields.items():
@@ -2316,6 +2330,40 @@ def verify_score_leaf_publication_gate(report, errors):
                     f"scoped report {field} does not reconstruct from the "
                     "selected genomic-safety parent",
                 )
+        eligibility_fields = {
+            "scientifically_eligible_for_client_report": (
+                publication_eligible
+            ),
+            "publication_eligible_pending_strict_verification": (
+                publication_eligible
+            ),
+        }
+        for field, expected_value in eligibility_fields.items():
+            if report.get(field) is not expected_value:
+                add_error(
+                    errors,
+                    f"scoped report {field} does not reconstruct from the selected scope",
+                )
+            if gate.get(field) is not expected_value:
+                add_error(
+                    errors,
+                    f"scoped publication gate {field} disagrees with report",
+                )
+        if "client_publishable" in gate:
+            add_error(
+                errors,
+                "scoped publication gate competes with the authoritative final publication field",
+            )
+        expected_final_publication = bool(
+            publication_eligible
+            and report.get("strict_verification_passed") is True
+            and report.get("report_valid") is True
+        )
+        if report.get("client_publishable") is not expected_final_publication:
+            add_error(
+                errors,
+                "final client publication does not reconstruct from eligibility and strict verification",
+            )
             if gate.get(field) is not expected_value:
                 add_error(
                     errors,
@@ -2330,6 +2378,15 @@ def verify_score_leaf_publication_gate(report, errors):
         developer_projection = report.get(
             "developer_only_whole_delfi_projection"
         ) or {}
+        for competing_field in (
+            "claim_level_score_validation",
+            "candidate_score_consistency",
+        ):
+            if report.get(competing_field) is not None:
+                add_error(
+                    errors,
+                    f"selected-scope client report exposes competing {competing_field}",
+                )
         if developer_projection and (
             developer_projection.get("scope") != "whole_delfi_not_audited"
             or developer_projection.get("authoritative_for_selected_scope")
@@ -3859,14 +3916,31 @@ def verify_evidence_need_plan(plan, errors, query_accounting=None):
             if field not in item:
                 add_error(errors, f"query replanner item {item.get('claim_id')} missing {field}")
         replanner_type = item.get("replanner_type")
-        if replanner_type not in {None, "deterministic_query_refinement", "cached_llm_query_replanner", "live_llm_query_replanner"}:
+        if replanner_type not in {
+            None, "deterministic_query_refinement",
+            "deterministic_fallback_after_llm_failure",
+            "cached_llm_query_replanner", "live_llm_query_replanner",
+        }:
             add_error(errors, f"query replanner item {item.get('claim_id')} has invalid replanner_type")
         if replanner_type == "live_llm_query_replanner" and item.get("live_call_attempted") is not True:
             add_error(errors, f"query replanner item {item.get('claim_id')} labels a non-live call as live LLM")
-        if item.get("live_call_attempted") is True and replanner_type != "live_llm_query_replanner":
+        if (
+            item.get("live_call_attempted") is True
+            and replanner_type not in {
+                "live_llm_query_replanner",
+                "deterministic_fallback_after_llm_failure",
+            }
+        ):
             add_error(errors, f"query replanner item {item.get('claim_id')} has a live call without live_llm_query_replanner type")
         if replanner_type == "deterministic_query_refinement" and item.get("live_call_attempted") is True:
             add_error(errors, f"deterministic query refinement item {item.get('claim_id')} incorrectly records a live LLM call")
+        if replanner_type == "deterministic_fallback_after_llm_failure" and not item.get(
+            "triggering_failed_llm_call_ids"
+        ):
+            add_error(
+                errors,
+                f"query replanner item {item.get('claim_id')} fallback lacks failed-call history",
+            )
         if item.get("triggered") and not item.get("refined_query_variants"):
             add_error(errors, f"llm_query_replanner item {item.get('claim_id')} triggered without refined variants")
         used = bool(item.get("live_call_attempted") or item.get("cache_hit"))
@@ -5552,6 +5626,90 @@ def verify_live_query_proposal_lineage(report, errors):
     slots = list(accounting.get("query_slot_records") or []) + list(
         accounting.get("logical_query_records") or []
     )
+    events_by_id = {
+        str(event.get("event_id")): event
+        for event in events
+        if event.get("event_id")
+    }
+    canonical_slots = {}
+    for slot in slots:
+        slot_id = str(slot.get("slot_id") or "")
+        if not slot_id:
+            continue
+        existing = canonical_slots.get(slot_id)
+        if existing is None or (
+            existing.get("state") != "executed"
+            and slot.get("state") == "executed"
+        ):
+            canonical_slots[slot_id] = slot
+    for slot in canonical_slots.values():
+        source = slot.get("proposal_source")
+        lineage = slot.get("proposal_lineage") or {}
+        if source in {
+            "live_llm", "cached_llm", "deterministic_refinement",
+            "deterministic_fallback_after_llm_failure",
+        }:
+            if not lineage.get("proposal_id"):
+                add_error(errors, "query slot is missing stable proposal_id")
+                continue
+            if lineage.get("proposal_source") != source:
+                add_error(errors, "query proposal source disagrees with lineage")
+            compiled = str(
+                lineage.get("compiled_identity_expanded_text") or ""
+            )
+            normalized = str(lineage.get("normalized_logical_query") or "")
+            if not compiled or normalized != normalize_query_text(
+                compiled
+            ):
+                add_error(
+                    errors,
+                    "query proposal lineage lost compiled-to-normalized mapping",
+                )
+            backend_queries = lineage.get("backend_queries") or {}
+            if not backend_queries.get("PubMed") or not backend_queries.get(
+                "Europe PMC"
+            ):
+                add_error(errors, "query proposal lineage lacks backend queries")
+            compiled_id = lineage.get("compiled_query_id")
+            for request in slot.get("backend_requests") or []:
+                if request.get("proposal_id") != lineage.get("proposal_id"):
+                    add_error(
+                        errors,
+                        "backend request does not reference its proposal",
+                    )
+                if request.get("compiled_query_id") != compiled_id:
+                    add_error(
+                        errors,
+                        "backend request does not reference its compiled query",
+                    )
+        if source == "deterministic_fallback_after_llm_failure":
+            if slot.get("live_call_id") or lineage.get("proposal_event_id"):
+                add_error(
+                    errors,
+                    "deterministic fallback is owned by a live LLM event",
+                )
+            trigger_ids = list(
+                lineage.get("triggering_failed_llm_call_ids") or []
+            )
+            if not trigger_ids or not lineage.get("fallback_reason"):
+                add_error(
+                    errors,
+                    "deterministic fallback lacks failed-call history or reason",
+                )
+            if not lineage.get("deterministic_strategy") or not lineage.get(
+                "deterministic_strategy_version"
+            ):
+                add_error(
+                    errors,
+                    "deterministic fallback lacks strategy provenance",
+                )
+            for event_id in trigger_ids:
+                event = events_by_id.get(str(event_id))
+                if not event or event.get("structured_output_parsed") is True:
+                    add_error(
+                        errors,
+                        "deterministic fallback trigger is not a failed LLM parse",
+                    )
     slots_by_event = {}
     for slot in slots:
         live_call_id = slot.get("live_call_id")
@@ -5610,7 +5768,11 @@ def verify_live_query_proposal_lineage(report, errors):
                     errors,
                     f"{event_id}: referenced query slot lost live proposal source",
                 )
-            proposal_text = slot.get("proposal_query_text")
+            lineage = slot.get("proposal_lineage") or {}
+            proposal_text = (
+                lineage.get("raw_proposal_text")
+                or slot.get("proposal_query_text")
+            )
             if not proposal_text:
                 add_error(
                     errors,
@@ -5621,6 +5783,11 @@ def verify_live_query_proposal_lineage(report, errors):
                     errors,
                     f"{event_id}: canonical query slot proposal text was not "
                     "produced by its referenced event",
+                )
+            if lineage.get("proposal_event_id") != event_id:
+                add_error(
+                    errors,
+                    f"{event_id}: compiled query lost its proposal event parent",
                 )
 
 
@@ -6011,7 +6178,11 @@ def verify_typed_score_leaf_lineage(report, errors):
                             f"{ledger_row.get('claim_id')}: action type/executor/backend mismatch",
                         )
             if query.get("proposal_source") in {"live_llm", "live_llm_query_replanner"}:
-                live_call_id = query.get("live_call_id")
+                lineage = query.get("proposal_lineage") or {}
+                live_call_id = (
+                    lineage.get("proposal_event_id")
+                    or query.get("live_call_id")
+                )
                 if not live_call_id:
                     add_error(errors, f"{ledger_row.get('claim_id')}: live LLM query proposal has no live_call_id")
                     continue
@@ -6029,13 +6200,16 @@ def verify_typed_score_leaf_lineage(report, errors):
                     add_error(errors, f"{ledger_row.get('claim_id')}: live LLM query event claim mismatch")
                 if event.get("attempted") is not True:
                     add_error(errors, f"{ledger_row.get('claim_id')}: live LLM query event was not attempted")
+                if event.get("structured_output_parsed") is not True:
+                    add_error(errors, f"{ledger_row.get('claim_id')}: failed LLM parse owns a live proposal")
                 proposed = {
                     str(item)
                     for item in event.get("proposed_queries") or []
                     if item
                 }
                 query_text = (
-                    query.get("proposal_query_text")
+                    lineage.get("raw_proposal_text")
+                    or query.get("proposal_query_text")
                     or query.get("query")
                     or query.get("query_text")
                 )
@@ -6043,6 +6217,26 @@ def verify_typed_score_leaf_lineage(report, errors):
                     add_error(errors, f"{ledger_row.get('claim_id')}: live LLM query text is absent from its proposal event")
                 if int(event.get("durably_assigned_query_slots") or 0) < 1:
                     add_error(errors, f"{ledger_row.get('claim_id')}: live LLM proposal event has no durable query slot")
+            elif query.get("proposal_source") == (
+                "deterministic_fallback_after_llm_failure"
+            ):
+                lineage = query.get("proposal_lineage") or {}
+                if query.get("live_call_id") or lineage.get(
+                    "proposal_event_id"
+                ):
+                    add_error(
+                        errors,
+                        f"{ledger_row.get('claim_id')}: deterministic fallback retains live LLM ownership",
+                    )
+                for event_id in lineage.get(
+                    "triggering_failed_llm_call_ids"
+                ) or []:
+                    event = llm_events_by_id.get(str(event_id))
+                    if not event or event.get("structured_output_parsed") is True:
+                        add_error(
+                            errors,
+                            f"{ledger_row.get('claim_id')}: fallback trigger is not a failed replanner event",
+                        )
         route = ledger_row.get("external_evidence_route") or {}
         if route.get("active"):
             for field in typed_id_fields:
@@ -8544,6 +8738,15 @@ def verify_finalization_artifacts(
         add_error(errors, "verification sidecar strict_executed mismatch")
     if sidecar.get("strict_passed") != bool(report.get("strict_verification_passed")):
         add_error(errors, "verification sidecar strict_passed mismatch")
+    stored_errors = list(sidecar.get("errors") or [])
+    if int(sidecar.get("error_count") or 0) != len(stored_errors):
+        add_error(errors, "verification sidecar error_count does not equal stored errors")
+    categorized_errors = list(dict.fromkeys([
+        *list(sidecar.get("scientific_verifier_errors") or []),
+        *list(sidecar.get("finalization_verifier_errors") or []),
+    ]))
+    if categorized_errors and categorized_errors != stored_errors:
+        add_error(errors, "verification sidecar lost scientific or finalization errors")
     if strict_expected and sidecar.get("strict_executed") is not True:
         add_error(errors, "strict verification was requested but not executed")
     if report.get("client_publishable") and not sidecar.get("strict_passed"):

@@ -11266,6 +11266,15 @@ def build_llm_event_ledger(final):
     pipeline_run = load_json_if_exists(outputs_dir / "evidence_pipeline_run.json", {}) if outputs_dir else {}
     timing_report = load_json_if_exists(outputs_dir / "pipeline_timing_report.json", {}) if outputs_dir else {}
     run_id = pipeline_run.get("run_id") or final.get("current_run_id")
+    actual_attempt_ledger = pipeline_run.get("llm_attempt_ledger")
+    actual_attempt_ledger_present = isinstance(actual_attempt_ledger, dict)
+    actual_attempts = list((actual_attempt_ledger or {}).get("events") or [])
+    successful_replanner_call_ids = {
+        str(attempt.get("call_id"))
+        for attempt in actual_attempts
+        if attempt.get("stage") == "query_replanner"
+        and attempt.get("structured_output_parsed") is True
+    }
     events = []
     seen = set()
     audited_candidates = {
@@ -11303,7 +11312,19 @@ def build_llm_event_ledger(final):
 
     def collect_query_slots(value):
         if isinstance(value, dict):
-            live_call_id = value.get("live_call_id")
+            proposal_source = value.get("proposal_source")
+            live_call_id = (
+                value.get("proposal_event_id") or value.get("live_call_id")
+                if proposal_source in {
+                    "live_llm", "live_llm_query_replanner"
+                }
+                else None
+            )
+            if (
+                live_call_id
+                and str(live_call_id) not in successful_replanner_call_ids
+            ):
+                live_call_id = None
             query_text = (
                 value.get("query_text")
                 or value.get("logical_query_text")
@@ -11343,9 +11364,6 @@ def build_llm_event_ledger(final):
         seen.add(event_id)
         events.append(event)
 
-    actual_attempt_ledger = pipeline_run.get("llm_attempt_ledger")
-    actual_attempt_ledger_present = isinstance(actual_attempt_ledger, dict)
-    actual_attempts = list((actual_attempt_ledger or {}).get("events") or [])
     planned_operations = []
     planned_ids = set()
     for plan in (
@@ -11439,13 +11457,7 @@ def build_llm_event_ledger(final):
             proposal_result.get("refined_query_variants") or []
         )
         proposed_queries = []
-        for query in raw_proposed_queries + [
-            slot.get("query_text")
-            or slot.get("logical_query_text")
-            or slot.get("europe_pmc_query")
-            or slot.get("query")
-            for slot in proposal_slots
-        ]:
+        for query in raw_proposed_queries:
             if query and query not in proposed_queries:
                 proposed_queries.append(query)
         accepted_proposals = {
@@ -14664,7 +14676,39 @@ def build_query_budget_accounting(final):
                 load_json_if_exists(outputs_dir / "fetch_attempt_manifest.json", {})
             )
         proposals_by_live_call = {}
-        for attempt in (pipeline_run.get("llm_attempt_ledger") or {}).get("events") or []:
+        replanner_attempts = [
+            attempt for attempt in
+            (pipeline_run.get("llm_attempt_ledger") or {}).get("events") or []
+            if attempt.get("stage") == "query_replanner"
+        ]
+        attempts_by_id = {
+            str(attempt.get("call_id")): attempt
+            for attempt in replanner_attempts
+            if attempt.get("call_id")
+        }
+        failed_attempt_chain_by_final_id = {}
+        failed_attempt_chains_by_target = {}
+        pending_retry_by_target = {}
+        for attempt in replanner_attempts:
+            target_key = (
+                attempt.get("candidate_id"), attempt.get("claim_id")
+            )
+            call_id = str(attempt.get("call_id") or "")
+            if int(attempt.get("attempt_number") or 1) == 1:
+                pending_retry_by_target[target_key] = [call_id]
+            elif call_id:
+                chain = list(pending_retry_by_target.get(target_key) or [])
+                chain.append(call_id)
+                pending_retry_by_target[target_key] = chain
+            if str(attempt.get("status") or "").endswith("_exhausted"):
+                completed_chain = list(
+                    pending_retry_by_target.get(target_key) or [call_id]
+                )
+                failed_attempt_chain_by_final_id[call_id] = completed_chain
+                failed_attempt_chains_by_target.setdefault(
+                    target_key, []
+                ).append(completed_chain)
+        for attempt in replanner_attempts:
             if attempt.get("stage") != "query_replanner" or not attempt.get("call_id"):
                 continue
             proposal_result = attempt.get("structured_result") or {}
@@ -14676,9 +14720,265 @@ def build_query_budget_accounting(final):
                     outputs_dir / "llm_query_replanner_cache" / f"{cache_digest}.json",
                     {},
                 ).get("result") or {}
-            proposals_by_live_call[str(attempt.get("call_id"))] = list(
-                proposal_result.get("refined_query_variants") or []
+            if (
+                attempt.get("structured_output_parsed") is True
+                and proposal_result.get("refined_query_variants")
+            ):
+                proposals_by_live_call[str(attempt.get("call_id"))] = list(
+                    proposal_result.get("refined_query_variants") or []
+                )
+
+        fallback_iterations_by_target = {}
+        for slot in (
+            list(historical_live_slots.values())
+            + list(logical_query_records)
+            + list(canonical_slot_records)
+        ):
+            if slot.get("proposal_source") != (
+                "deterministic_fallback_after_llm_failure"
+            ):
+                continue
+            target_key = (
+                slot.get("candidate_id")
+                or claim_sample_hint(slot.get("claim_id")),
+                slot.get("claim_id") or slot.get("leaf_claim_id"),
             )
+            iteration_number = int(
+                slot.get("iteration") or slot.get("query_iteration") or 1
+            )
+            fallback_iterations_by_target.setdefault(
+                target_key, set()
+            ).add(iteration_number)
+        fallback_chain_by_target_iteration = {}
+        for target_key, iterations in fallback_iterations_by_target.items():
+            chains = failed_attempt_chains_by_target.get(target_key) or []
+            for iteration_number, chain in zip(
+                sorted(iterations), chains
+            ):
+                fallback_chain_by_target_iteration[
+                    (target_key, iteration_number)
+                ] = chain
+
+        def normalize_proposal_owner(slot):
+            slot = dict(slot or {})
+            event_id = str(slot.get("live_call_id") or "")
+            event = attempts_by_id.get(event_id) or {}
+            proposed_queries = proposals_by_live_call.get(event_id) or []
+            query_text = (
+                slot.get("proposal_query_text")
+                or slot.get("query_text")
+                or slot.get("logical_query_text")
+                or slot.get("query")
+                or slot.get("normalized_query")
+                or ""
+            )
+            if not str(query_text).strip():
+                # Empty skipped rows are unused capacity, not query
+                # proposals.  Giving them deterministic proposal provenance
+                # invents a transformation chain that never existed.
+                for key in (
+                    "proposal_source", "proposal_id", "proposal_event_id",
+                    "live_call_id", "proposal_query_text",
+                    "raw_proposal_text", "compiled_identity_expanded_text",
+                    "normalized_logical_query", "compiled_query_id",
+                    "triggering_failed_llm_call_ids", "fallback_reason",
+                    "deterministic_strategy",
+                    "deterministic_strategy_version", "proposal_lineage",
+                ):
+                    slot.pop(key, None)
+                return slot
+            if event_id and (
+                event.get("structured_output_parsed") is not True
+                or not proposed_queries
+            ):
+                trigger_ids = (
+                    failed_attempt_chain_by_final_id.get(event_id)
+                    or [event_id]
+                )
+                slot.update({
+                    "proposal_source": (
+                        "deterministic_fallback_after_llm_failure"
+                    ),
+                    "live_call_id": None,
+                    "proposal_event_id": None,
+                    "triggering_failed_llm_call_ids": trigger_ids,
+                    "fallback_reason": (
+                        event.get("error") or event.get("status")
+                        or "LLM query replanner did not produce parsed JSON"
+                    ),
+                    "deterministic_strategy": (
+                        slot.get("strategy_change")
+                        or slot.get("refinement_reason")
+                        or "archived_deterministic_refinement"
+                    ),
+                    "deterministic_strategy_version": (
+                        query_utils.DETERMINISTIC_QUERY_STRATEGY_VERSION
+                    ),
+                    "proposal_query_text": query_text,
+                    "raw_proposal_text": query_text,
+                })
+            elif slot.get("proposal_source") == (
+                "deterministic_fallback_after_llm_failure"
+            ):
+                target_key = (
+                    slot.get("candidate_id")
+                    or claim_sample_hint(slot.get("claim_id")),
+                    slot.get("claim_id") or slot.get("leaf_claim_id"),
+                )
+                iteration_number = int(
+                    slot.get("iteration")
+                    or slot.get("query_iteration") or 1
+                )
+                trigger_ids = fallback_chain_by_target_iteration.get(
+                    (target_key, iteration_number)
+                ) or []
+                if trigger_ids:
+                    final_event = attempts_by_id.get(trigger_ids[-1]) or {}
+                    slot.update({
+                        "live_call_id": None,
+                        "proposal_event_id": None,
+                        "triggering_failed_llm_call_ids": trigger_ids,
+                        "fallback_reason": (
+                            final_event.get("error")
+                            or final_event.get("status")
+                            or "LLM query replanner did not produce parsed JSON"
+                        ),
+                        "deterministic_strategy": (
+                            slot.get("strategy_change")
+                            or slot.get("refinement_reason")
+                            or "archived_deterministic_refinement"
+                        ),
+                        "deterministic_strategy_version": (
+                            query_utils.DETERMINISTIC_QUERY_STRATEGY_VERSION
+                        ),
+                        "proposal_query_text": query_text,
+                        "raw_proposal_text": query_text,
+                    })
+                else:
+                    # No failed live call triggered this iteration.  The old
+                    # projection label was over-broad; preserve the query as
+                    # ordinary deterministic refinement.
+                    slot.update({
+                        "proposal_source": "deterministic_refinement",
+                        "live_call_id": None,
+                        "proposal_event_id": None,
+                        "triggering_failed_llm_call_ids": [],
+                        "fallback_reason": None,
+                        "deterministic_strategy": (
+                            slot.get("strategy_change")
+                            or slot.get("refinement_reason")
+                            or "archived_deterministic_refinement"
+                        ),
+                        "deterministic_strategy_version": (
+                            query_utils.DETERMINISTIC_QUERY_STRATEGY_VERSION
+                        ),
+                    })
+            elif event_id:
+                proposal_text = slot.get("proposal_query_text")
+                if proposal_text not in proposed_queries:
+                    position = int(slot.get("position") or 0)
+                    proposal_text = (
+                        proposed_queries[position - 1]
+                        if position and position <= len(proposed_queries)
+                        else query_text
+                    )
+                slot.update({
+                    "proposal_source": "live_llm",
+                    "proposal_event_id": event_id,
+                    "proposal_query_text": proposal_text,
+                    "raw_proposal_text": proposal_text,
+                })
+            elif slot.get("proposal_source") in {
+                None, "", "deterministic", "deterministic_query_refinement",
+            }:
+                slot["proposal_source"] = "deterministic_refinement"
+                slot.setdefault(
+                    "deterministic_strategy_version",
+                    query_utils.DETERMINISTIC_QUERY_STRATEGY_VERSION,
+                )
+            lineage = query_utils.proposal_lineage(
+                {
+                    **slot,
+                    "compiled_identity_expanded_text": (
+                        slot.get("compiled_identity_expanded_text")
+                        or slot.get("query_text")
+                        or slot.get("logical_query_text")
+                        or slot.get("normalized_query")
+                        or query_text
+                    ),
+                    "europe_pmc_query": (
+                        slot.get("europe_pmc_query") or query_text
+                    ),
+                    "pubmed_query": slot.get("pubmed_query") or query_text,
+                },
+                slot_ids=[slot.get("slot_id")],
+                execution_result={
+                    "state": query_utils.canonical_query_state(slot),
+                    "backend_request_ids": list(
+                        slot.get("backend_request_ids") or []
+                    ),
+                },
+            )
+            compiled_query_id = "compiled-query-" + hashlib.sha256(
+                (
+                    str(lineage.get("proposal_id") or "")
+                    + "|"
+                    + str(
+                        lineage.get("compiled_identity_expanded_text") or ""
+                    )
+                ).encode("utf-8")
+            ).hexdigest()[:20]
+            backend_requests = []
+            for request in slot.get("backend_requests") or []:
+                request = dict(request)
+                backend_name = str(
+                    request.get("backend")
+                    or request.get("database")
+                    or request.get("source")
+                    or ""
+                )
+                request.update({
+                    "proposal_id": lineage.get("proposal_id"),
+                    "compiled_query_id": compiled_query_id,
+                    "backend_query": (
+                        (lineage.get("backend_queries") or {}).get(
+                            backend_name
+                        )
+                        or request.get("query")
+                        or lineage.get("compiled_identity_expanded_text")
+                    ),
+                })
+                backend_requests.append(request)
+            lineage["compiled_query_id"] = compiled_query_id
+            lineage["execution_result"] = {
+                **dict(lineage.get("execution_result") or {}),
+                "backend_request_ids": [
+                    request.get("backend_request_id")
+                    or request.get("backend_call_id")
+                    for request in backend_requests
+                    if request.get("backend_request_id")
+                    or request.get("backend_call_id")
+                ],
+            }
+            slot.update({
+                "proposal_id": lineage.get("proposal_id"),
+                "proposal_lineage": lineage,
+                "compiled_identity_expanded_text": lineage.get(
+                    "compiled_identity_expanded_text"
+                ),
+                "normalized_logical_query": lineage.get(
+                    "normalized_logical_query"
+                ),
+                "compiled_query_id": compiled_query_id,
+                "backend_requests": backend_requests,
+            })
+            return slot
+
+        logical_query_records = [
+            normalize_proposal_owner(record)
+            for record in logical_query_records
+        ]
+        accounting["logical_query_records"] = logical_query_records
         canonical_slots_by_id = {
             str(row.get("slot_id")): row
             for row in canonical_slot_records
@@ -14709,7 +15009,9 @@ def build_query_budget_accounting(final):
             slot_id = record.get("slot_id")
             if slot_id:
                 records_by_slot.setdefault(slot_id, []).append(record)
-        for slot in canonical_slot_records:
+        for slot_index, slot in enumerate(canonical_slot_records):
+            slot = normalize_proposal_owner(slot)
+            canonical_slot_records[slot_index] = slot
             slot_id = slot.get("slot_id")
             # A multi-iteration plan may carry forward a legacy slot
             # projection from the previous iteration.  It remains part of
@@ -14730,6 +15032,20 @@ def build_query_budget_accounting(final):
                 slot["backend_requests"] = [
                     request for record in executed for request in record.get("backend_requests") or []
                 ]
+                # The executed logical-query record is the canonical owner of
+                # proposal identity.  Do not retain the planner projection's
+                # independently materialized proposal IDs while attaching the
+                # executed record's backend requests.
+                for key in (
+                    "proposal_source", "proposal_id", "proposal_event_id",
+                    "live_call_id", "proposal_query_text",
+                    "raw_proposal_text", "compiled_identity_expanded_text",
+                    "normalized_logical_query", "compiled_query_id",
+                    "triggering_failed_llm_call_ids", "fallback_reason",
+                    "deterministic_strategy",
+                    "deterministic_strategy_version", "proposal_lineage",
+                ):
+                    slot[key] = executed[0].get(key)
                 slot["stop_reason"] = None
             elif planned and slot.get("state") not in {"skipped"}:
                 slot["state"] = "generated"
@@ -14752,32 +15068,10 @@ def build_query_budget_accounting(final):
             ).hexdigest())
             slot.setdefault("backend_requests", [])
             slot.setdefault("stop_reason", slot.get("reason") if slot.get("state") == "skipped" else None)
-            if slot.get("live_call_id"):
-                slot["proposal_source"] = "live_llm"
-                proposed_queries = proposals_by_live_call.get(
-                    str(slot.get("live_call_id"))
-                ) or []
-                proposal_query_text = slot.get("proposal_query_text")
-                if proposal_query_text not in proposed_queries:
-                    position = int(slot.get("position") or 0)
-                    proposal_query_text = (
-                        proposed_queries[position - 1]
-                        if position and position <= len(proposed_queries)
-                        else None
-                    )
-                # Archived pre-lineage adapters stored the unmodified LLM
-                # proposal directly as query_text. Preserve that immutable
-                # text explicitly when no cached structured result survives.
-                slot["proposal_query_text"] = (
-                    proposal_query_text
-                    or slot.get("query_text")
-                    or slot.get("logical_query_text")
-                    or slot.get("query")
-                )
             if slot.get("state") in {"generated", "executed"}:
                 action_type = slot.get("action_type") or "keyword_literature_search"
                 proposal_source = slot.get("proposal_source") or (
-                    "deterministic" if str(slot.get("strategy_class") or "").startswith("deterministic") else None
+                    "deterministic_refinement" if str(slot.get("strategy_class") or "").startswith("deterministic") else None
                 )
                 action_id = slot.get("action_id") or "evidence-action-" + hashlib.sha256(
                     f"{slot.get('slot_id')}|{slot.get('query_text')}|{action_type}".encode("utf-8")
@@ -14813,6 +15107,35 @@ def build_query_budget_accounting(final):
                     action_result_trace=action_trace,
                 ))
         accounting["query_slot_records"] = canonical_slot_records
+    # The evidence-improvement ledger is a client projection of the canonical
+    # query ledger, never a second proposal writer.  Rebind every projected
+    # query by slot ID after archived-state reconstruction so failed LLM calls
+    # cannot survive there as apparent live proposal owners.
+    proposal_owner_by_slot = {
+        str(record.get("slot_id")): record
+        for record in accounting.get("query_slot_records") or []
+        if record.get("slot_id")
+    }
+    for record in accounting.get("logical_query_records") or []:
+        if record.get("slot_id"):
+            proposal_owner_by_slot[str(record["slot_id"])] = record
+    proposal_owner_fields = (
+        "proposal_source", "proposal_id", "proposal_event_id",
+        "live_call_id", "proposal_query_text", "raw_proposal_text",
+        "compiled_identity_expanded_text", "normalized_logical_query",
+        "compiled_query_id", "triggering_failed_llm_call_ids",
+        "fallback_reason", "deterministic_strategy",
+        "deterministic_strategy_version", "proposal_lineage",
+        "backend_requests", "backend_request_ids",
+    )
+    for ledger_row in final.get("evidence_improvement_ledger") or []:
+        for query in ledger_row.get("queries_attempted") or []:
+            owner = proposal_owner_by_slot.get(str(query.get("slot_id") or ""))
+            if not owner:
+                continue
+            for field in proposal_owner_fields:
+                if field in owner:
+                    query[field] = owner.get(field)
     budget_ledger = build_canonical_budget_ledger(
         logical_query_records,
         accounting.get("query_slot_records") or [],
@@ -15429,6 +15752,16 @@ def build_operation_execution_ledger(final):
     deterministic_replanner_executed = sum(
         1 for item in replanner_items if item.get("replanner_type") == "deterministic_query_refinement"
     )
+    fallback_slots = [
+        slot for slot in query_accounting.get("query_slot_records") or []
+        if slot.get("proposal_source")
+        == "deterministic_fallback_after_llm_failure"
+    ]
+    fallback_proposal_ids = {
+        str(slot.get("proposal_id") or slot.get("slot_id"))
+        for slot in fallback_slots
+        if slot.get("proposal_id") or slot.get("slot_id")
+    }
     replanner_executed = int(replanner_stage.get("executed") or 0)
     replanner_succeeded = int(replanner_stage.get("succeeded") or 0)
     replanner_skipped_reason = None
@@ -15591,6 +15924,30 @@ def build_operation_execution_ledger(final):
                 "executed_replans": deterministic_replanner_executed,
                 "decision_effect": "query_routing_only_no_llm_or_confidence_effect",
             },
+        ),
+        operation_execution_row(
+            "deterministic_fallback_after_llm_failure",
+            requested=bool(fallback_slots),
+            planned=bool(fallback_slots),
+            executed=bool(fallback_slots),
+            succeeded=bool(fallback_slots),
+            achieved_target=bool(fallback_slots),
+            actuals={
+                "fallback_proposals": len(fallback_proposal_ids),
+                "accepted_query_slots": len(fallback_slots),
+                "triggering_failed_llm_call_ids": sorted({
+                    str(call_id)
+                    for slot in fallback_slots
+                    for call_id in slot.get(
+                        "triggering_failed_llm_call_ids"
+                    ) or []
+                    if call_id
+                }),
+                "decision_effect": (
+                    "deterministic_query_generation_after_failed_llm_parse"
+                ),
+            },
+            target_kind="routing",
         ),
         operation_execution_row(
             "llm_query_replanner",
@@ -16004,17 +16361,22 @@ def write_final_short_descriptions(final, outputs_dir: Path):
         # A description is a published client artifact only after the report
         # has passed strict verification. Keep the replacement atomic so a
         # reader cannot observe a partially written customer artifact.
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=str(destination),
-            prefix=f".{safe}_short_description.",
-            suffix=".tmp",
-            delete=False,
-        ) as temp_file:
-            temp_file.write(description)
-            temp_path = Path(temp_file.name)
-        os.replace(temp_path, path)
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(destination),
+                prefix=f".{safe}_short_description.",
+                suffix=".tmp",
+                delete=False,
+            ) as temp_file:
+                temp_file.write(description)
+                temp_path = Path(temp_file.name)
+            os.replace(temp_path, path)
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
         written[candidate] = {
             "path": str(path),
             "source": "final_literature_evidence_coverage_matrix",
@@ -18756,6 +19118,45 @@ def write_audit_integrity_artifacts(final, outputs_dir: Path, json_path: Path, m
             "note": "No evidence_need_plan.json was present when audit artifacts were written.",
         },
     )
+    fallback_triggers_by_claim = {}
+    for slot in (
+        (query_budget_accounting or {}).get("query_slot_records") or []
+    ):
+        if slot.get("proposal_source") != (
+            "deterministic_fallback_after_llm_failure"
+        ):
+            continue
+        trigger_ids = list(
+            (slot.get("proposal_lineage") or {}).get(
+                "triggering_failed_llm_call_ids"
+            )
+            or slot.get("triggering_failed_llm_call_ids") or []
+        )
+        if trigger_ids:
+            fallback_triggers_by_claim.setdefault(
+                slot.get("claim_id") or slot.get("leaf_claim_id"), set()
+            ).update(trigger_ids)
+    for item in (
+        (evidence_need_plan.get("llm_query_replanner") or {}).get(
+            "items"
+        ) or []
+    ):
+        if item.get("replanner_type") != (
+            "deterministic_fallback_after_llm_failure"
+        ):
+            continue
+        trigger_ids = sorted(
+            fallback_triggers_by_claim.get(item.get("claim_id")) or []
+        )
+        if trigger_ids:
+            item["triggering_failed_llm_call_ids"] = trigger_ids
+        else:
+            item.update({
+                "replanner_type": "deterministic_query_refinement",
+                "proposal_source": "deterministic_refinement",
+                "deterministic_fallback_proposals_generated": 0,
+                "fallback_reason": None,
+            })
     for sample in evidence_need_plan.get("samples") or []:
         for request in sample.get("requests") or []:
             iteration = int(request.get("query_iteration") or 1)
@@ -29413,7 +29814,13 @@ def generate_report(
             row.get("positive_external_validation_achieved") is True
             for row in scoped_projection.get("candidate_assessments") or []
         )
-        final["client_publishable"] = scoped_execution_complete
+        final["scientifically_eligible_for_client_report"] = (
+            scoped_execution_complete
+        )
+        final["publication_eligible_pending_strict_verification"] = (
+            scoped_execution_complete
+        )
+        final["client_publishable"] = False
         final.update({
             "selected_scope_execution_complete": scoped_execution_complete,
             "selected_scope_assessment_complete": scoped_scientific_complete,
@@ -29462,7 +29869,12 @@ def generate_report(
             ),
             "client_report_valid": scoped_execution_complete,
             "whole_delfi_assessment_complete": False,
-            "client_publishable": scoped_execution_complete,
+            "scientifically_eligible_for_client_report": (
+                scoped_execution_complete
+            ),
+            "publication_eligible_pending_strict_verification": (
+                scoped_execution_complete
+            ),
             "evidence_validation_invariants_satisfied": (
                 scoped_execution_complete and not scoped_pending
             ),
@@ -29588,6 +30000,23 @@ def generate_report(
             "reason_count": 0,
             "reasons": [],
             "customer_action_required": False,
+        }
+        developer_projection = dict(
+            final.get("developer_only_whole_delfi_projection") or {}
+        )
+        developer_projection.update({
+            "scope": "whole_delfi_not_audited",
+            "authoritative_for_selected_scope": False,
+            "claim_level_score_validation": final.pop(
+                "claim_level_score_validation", None
+            ),
+            "candidate_score_consistency": final.pop(
+                "candidate_score_consistency", None
+            ),
+        })
+        final["developer_only_whole_delfi_projection"] = {
+            key: value for key, value in developer_projection.items()
+            if value is not None
         }
     else:
         final["user_test_summary"] = build_user_test_summary(final)

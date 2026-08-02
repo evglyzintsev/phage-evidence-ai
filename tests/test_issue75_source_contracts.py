@@ -165,7 +165,9 @@ class Issue75SourceContractTests(unittest.TestCase):
         self.assertEqual(metadata["action_type"], "keyword_literature_search")
         self.assertTrue(metadata["action_result_trace"])
         self.assertEqual(metadata["action_result_trace"][0]["executor"], "literature_query_backend")
-        self.assertEqual(metadata["proposal_source"], "deterministic")
+        self.assertEqual(
+            metadata["proposal_source"], "deterministic_refinement"
+        )
 
     def test_final_plan_reconciles_executed_manifest_slots_without_evidence_effect(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -183,7 +183,9 @@ class Issue79QueryScopePublicationTests(unittest.TestCase):
             "backend_requests": [],
         })
         self.assertTrue(slot["canonical_schema_valid"])
-        self.assertEqual(slot["proposal_source"], "deterministic")
+        self.assertEqual(
+            slot["proposal_source"], "deterministic_refinement"
+        )
         self.assertTrue(slot["action_result_trace"])
         skipped = run_evidence_pipeline.canonicalize_planner_query_slot({
             **slot,
