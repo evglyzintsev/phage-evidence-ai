@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import compare_scores
+import adaptive_evidence_allocator
 import claim_spec
 import evidence_audit
 import fetch_papers
@@ -3097,6 +3098,9 @@ def call_llm_query_replanner(args, request, sample, outcome, deterministic_queri
 
 def refinement_action_plan(reason: str, position: int) -> tuple[str, list[dict]]:
     """Declare only actions dispatched by the literature-query executor."""
+    if reason == "adaptive_extension_citation_and_related_record_expansion":
+        action = "backward_citation_chain" if position % 2 else "forward_citation_chain"
+        return action, [{"action_type": action}]
     if reason == "score_claim_low_yield_switch_to_exact_title_fulltext_citation_and_alias_strategy":
         action = (
             "exact_identifier_or_title_lookup"
@@ -3261,6 +3265,23 @@ def refined_queries_for_request(request, sample, score_payload, outcome, iterati
         reason = "context_only_add_direct_assay_terms"
         queries = [f'"{exact_term}" {domain_terms} direct efficacy assay']
 
+    funded_strategy = dict(
+        (getattr(args, "_adaptive_strategy_by_claim", {}) or {}).get(
+            request.get("claim_id")
+        ) or {}
+    ) if args is not None else {}
+    if funded_strategy.get("strategy") == "citation_and_related_record_expansion":
+        seed_ids = [
+            str(item) for item in funded_strategy.get("seed_record_ids") or []
+            if str(item).isdigit()
+        ]
+        if seed_ids:
+            reason = "adaptive_extension_citation_and_related_record_expansion"
+            queries = [
+                f"pubmed:{seed_id}:citations-and-related"
+                for seed_id in seed_ids[:max_queries]
+            ]
+
     prior_query_texts = [
         query.get("europe_pmc_query") or query.get("query") if isinstance(query, dict) else query
         for query in request.get("suggested_queries") or []
@@ -3373,6 +3394,14 @@ def refined_queries_for_request(request, sample, score_payload, outcome, iterati
                     else None
                 ),
                 "deterministic_strategy": reason,
+                "strategy_class": funded_strategy.get("strategy") or "deterministic_refinement",
+                "extension_decision_id": funded_strategy.get("extension_decision_id"),
+                "expansion_seed_record_ids": list(funded_strategy.get("seed_record_ids") or []),
+                "identity_filter_mode": (
+                    "already_scoped"
+                    if reason == "adaptive_extension_citation_and_related_record_expansion"
+                    else None
+                ),
                 "deterministic_strategy_version": (
                     query_utils.DETERMINISTIC_QUERY_STRATEGY_VERSION
                     if proposal_source.startswith("deterministic_") else None
@@ -3431,6 +3460,14 @@ def refined_queries_for_request(request, sample, score_payload, outcome, iterati
                     else None
                 ),
                 "deterministic_strategy": reason,
+                "strategy_class": funded_strategy.get("strategy") or "deterministic_refinement",
+                "extension_decision_id": funded_strategy.get("extension_decision_id"),
+                "expansion_seed_record_ids": list(funded_strategy.get("seed_record_ids") or []),
+                "identity_filter_mode": (
+                    "already_scoped"
+                    if reason == "adaptive_extension_citation_and_related_record_expansion"
+                    else None
+                ),
                 "deterministic_strategy_version": (
                     query_utils.DETERMINISTIC_QUERY_STRATEGY_VERSION
                     if not llm_result or not llm_result.get("parsed_success")
@@ -3796,6 +3833,19 @@ def build_iteration_fetch_traces(targeted_fetch_phase, iteration, max_iterations
             new_unique_records = sum(int(log.get("new_unique_records") or 0) for log in query_logs)
             new_identity_survivors = sum(int(log.get("new_identity_survivors") or 0) for log in query_logs)
             new_directness_survivors = sum(int(log.get("new_directness_survivors") or 0) for log in query_logs)
+            new_fulltext_records = {
+                fetch_record_key(record)
+                for record in matching_records
+                if (
+                    record.get("full_text_downloaded") is True
+                    or any(
+                        attempt.get("access_result") == "obtained"
+                        for attempt in record.get("canonical_fulltext_route_attempts") or []
+                    )
+                )
+                and record.get("paper_registry_status") != "hit"
+            }
+            new_fulltexts_obtained = len(new_fulltext_records)
             if duplicate_records:
                 rejection_counts["duplicate"] = duplicate_records
             if records_found and not matching_records:
@@ -3839,6 +3889,7 @@ def build_iteration_fetch_traces(targeted_fetch_phase, iteration, max_iterations
                 "new_unique_records": new_unique_records,
                 "new_identity_survivors": new_identity_survivors,
                 "new_directness_survivors": new_directness_survivors,
+                "new_fulltexts_obtained": new_fulltexts_obtained,
                 "duplicate_records": duplicate_records,
                 "duplicate_rate": duplicate_records / records_found if records_found else 0.0,
                 "novelty_stop": any(log.get("novelty_stop") for log in query_logs),
@@ -3910,11 +3961,13 @@ def build_iteration_fetch_traces(targeted_fetch_phase, iteration, max_iterations
                 "new_unique_records": 0,
                 "new_identity_survivors": 0,
                 "new_directness_survivors": 0,
+                "new_fulltexts_obtained": 0,
                 "duplicate_records": 0,
                 "source_failures": [],
                 "persistent_source_failure": False,
                 "novel_strategy_executed": False,
                 "query_history": [],
+                "exact_identity_seed_record_ids": [],
             })
             outcome["query_history"].append(query_text)
             for field in (
@@ -3924,9 +3977,21 @@ def build_iteration_fetch_traces(targeted_fetch_phase, iteration, max_iterations
                 outcome[field] += int(traces[-1].get(field) or 0)
             for reason, count in rejection_counts.items():
                 outcome["rejection_reason_counts"][reason] = outcome["rejection_reason_counts"].get(reason, 0) + count
-            for field in ("new_unique_records", "new_identity_survivors", "new_directness_survivors", "duplicate_records"):
+            for field in (
+                "new_unique_records", "new_identity_survivors",
+                "new_directness_survivors", "new_fulltexts_obtained",
+                "duplicate_records",
+            ):
                 outcome[field] += int(traces[-1].get(field) or 0)
             outcome["source_failures"].extend(traces[-1].get("source_failures") or [])
+            outcome["exact_identity_seed_record_ids"] = list(dict.fromkeys(
+                list(outcome.get("exact_identity_seed_record_ids") or [])
+                + [
+                    str(record.get("pmid") or record.get("doi") or record.get("pmcid"))
+                    for record in identity
+                    if record.get("pmid") or record.get("doi") or record.get("pmcid")
+                ]
+            ))
             outcome["persistent_source_failure"] = bool(
                 outcome.get("persistent_source_failure") or traces[-1].get("persistent_source_failure")
             )
@@ -4053,6 +4118,9 @@ def rederive_iteration_outcomes_after_audit(
         outcome["post_audit_scientific_status"] = status or "unresolved"
         outcome["post_audit_rederived"] = True
         outcome["evidence_link_count"] = 1 if resolving else 0
+        outcome["new_claim_addressing_passages"] = len(accepted_proof_rows)
+        outcome["new_accepted_judgments"] = len(accepted_proof_rows)
+        outcome["new_directional_information"] = int(bool(accepted_proof_rows))
         outcome["more_fetching_can_help"] = not resolving
         outcome["post_audit_proof_routes"] = [
             {
@@ -4195,6 +4263,168 @@ def outcome_needs_replan(outcome):
         and int(outcome.get("evidence_link_count") or 0) == 0
         and outcome.get("more_fetching_can_help") is not False
     )
+
+
+def adaptive_claim_is_material(args, claim_id):
+    """Return whether the allocator may spend selected-parent capacity."""
+    if getattr(args, "genomic_safety_only", False):
+        return any(token in str(claim_id or "").upper() for token in (
+            "AMR_VIRULENCE", "LYSOGENY_MARKERS", "LIFECYCLE_BEHAVIOUR",
+            "LIFECYCLE_BEHAVIOR", "TRANSDUCTION_SAFETY",
+        ))
+    return request_is_score_critical({"claim_id": claim_id}) or any(
+        token in str(claim_id or "").upper()
+        for token in ("RANKING", "SCORE", "SAFETY", "LIFECYCLE", "AMR", "LYSOGENY")
+    )
+
+
+def record_adaptive_round(
+    args,
+    iterative_state,
+    traces,
+    outcomes,
+    iteration,
+):
+    """Persist one post-audit gain row per material leaf and no more."""
+    ledger = iterative_state["adaptive_evidence_allocation"]
+    initial = adaptive_evidence_allocator.initial_soft_allocation(args)
+    latest = {}
+    for claim_id, outcome in (outcomes or {}).items():
+        claim = adaptive_evidence_allocator.ensure_claim(
+            ledger,
+            claim_id,
+            initial,
+            material=adaptive_claim_is_material(args, claim_id),
+        )
+        claim_traces = [
+            row for row in traces or []
+            if (row.get("claim_id") or row.get("leaf_claim_id")) == claim_id
+        ]
+        for trace in claim_traces:
+            if not trace.get("executed"):
+                continue
+            name = adaptive_evidence_allocator.strategy_name_from_trace(trace)
+            signature = adaptive_evidence_allocator.strategy_signature(name)
+            if signature not in claim["executed_strategy_signatures"]:
+                claim["executed_strategy_signatures"].append(signature)
+        gain = adaptive_evidence_allocator.evidence_gain_from_round(
+            claim_id,
+            iteration,
+            traces=claim_traces,
+            outcome=outcome,
+        )
+        if not getattr(args, "genomic_safety_only", False):
+            # Preserve the established finite eight-step ladder outside the
+            # selected genomic-safety scope.  This task does not change the
+            # ranking/host/therapy controllers.
+            gain["meaningful_gain"] = True
+        strategy = (
+            adaptive_evidence_allocator.strategy_name_from_trace(claim_traces[0])
+            if claim_traces else None
+        )
+        latest[claim_id] = adaptive_evidence_allocator.record_evidence_gain(
+            ledger, claim_id, gain, strategy=strategy,
+        )
+    iterative_state["latest_evidence_gain_by_claim"] = latest
+    return latest
+
+
+def allocate_adaptive_extensions(
+    args,
+    iterative_state,
+    outcomes,
+    iteration,
+    pipeline_started,
+):
+    """Make canonical per-leaf extension decisions in a fair stable order."""
+    ledger = iterative_state["adaptive_evidence_allocation"]
+    unresolved = []
+    for claim_id, outcome in (outcomes or {}).items():
+        unresolved.append({
+            "candidate_id": canonical_candidate_id({"claim_id": claim_id}),
+            "claim_id": claim_id,
+            "material": adaptive_claim_is_material(args, claim_id),
+            "resolved": not outcome_needs_replan(outcome),
+        })
+    schedule = adaptive_evidence_allocator.fair_unresolved_schedule(unresolved)
+    ledger["fair_schedule"].append({"round": iteration, "claims": schedule})
+    backend_used = sum(
+        int(row.get("backend_requests_executed") or 0)
+        for row in iterative_state.get("claim_traces") or []
+    )
+    llm_used = int(getattr(args, "_llm_query_replanner_used_total", 0) or 0)
+    repeated_failures = sum(
+        int((outcome or {}).get("persistent_source_failure") is True)
+        for outcome in (outcomes or {}).values()
+    )
+    usage = {
+        "runtime_seconds": int(max(0.0, time.perf_counter() - pipeline_started)),
+        "backend_requests": backend_used,
+        "live_llm_calls": llm_used,
+        "repeated_technical_failures": repeated_failures,
+    }
+    decisions = []
+    for scheduled in schedule:
+        claim_id = scheduled["claim_id"]
+        outcome = (outcomes or {}).get(claim_id) or {}
+        decision = adaptive_evidence_allocator.decide_extension(
+            ledger,
+            claim_id,
+            outcome,
+            usage=usage,
+            material=True,
+            resolved=not outcome_needs_replan(outcome),
+            technical_blocker=(
+                "backend_unavailable"
+                if outcome.get("persistent_source_failure")
+                and repeated_failures >= int(ledger["hard_guards"]["repeated_technical_failures"])
+                else None
+            ),
+            proposed_strategy=(
+                {
+                    "strategy": f"legacy_bounded_strategy_iteration_{iteration + 1}",
+                    "strategy_signature": adaptive_evidence_allocator.strategy_signature(
+                        f"legacy_bounded_strategy_iteration_{iteration + 1}"
+                    ),
+                    "scientific_applicability": "preserved_non_genomic_controller_ladder",
+                }
+                if not getattr(args, "genomic_safety_only", False)
+                else None
+            ),
+            evidence_gain=(iterative_state.get("latest_evidence_gain_by_claim") or {}).get(claim_id),
+        )
+        decisions.append(decision)
+    granted = [row for row in decisions if row.get("granted")]
+    iterative_state["adaptive_extension_decisions"] = list(
+        ledger.get("extension_decisions") or []
+    )
+    if granted:
+        iterative_state["adaptive_extension_granted"] = True
+        iterative_state["adaptive_extension_reasons"] = [
+            f"{row['claim_id']}:"
+            + (
+                "zero_records_mandatory_refined_retry:"
+                if int(((outcomes or {}).get(row["claim_id"]) or {}).get("records_found") or 0) == 0
+                else ""
+            )
+            + f"{row['extension_reason']}:{row['strategy_being_funded']['strategy']}"
+            for row in granted
+        ]
+        funded = dict(getattr(args, "_adaptive_strategy_by_claim", {}) or {})
+        for row in granted:
+            funded[row["claim_id"]] = {
+                **(row.get("strategy_being_funded") or {}),
+                "extension_decision_id": row.get("extension_decision_id"),
+                "seed_record_ids": list(
+                    ((outcomes or {}).get(row["claim_id"]) or {}).get(
+                        "exact_identity_seed_record_ids"
+                    ) or []
+                ),
+            }
+        args._adaptive_strategy_by_claim = funded
+    else:
+        iterative_state["adaptive_extension_denied"].extend(decisions)
+    return granted, decisions
 
 
 LLM_TRIAGE_DECISIONS = {
@@ -10353,6 +10583,7 @@ def run_pipeline(args):
         "stop_reason": None,
         "claim_traces": [],
         "evidence_processing_priority": [],
+        "adaptive_evidence_allocation": adaptive_evidence_allocator.new_ledger(args),
     }
     reusable_post_fetch_full_audits = {}
     prior_iteration_outcomes = {}
@@ -10572,6 +10803,10 @@ def run_pipeline(args):
         iterative_state["iterations_run"] = iteration
         if targeted_fetch_phase.get("skipped"):
             retry_outcomes = current_iteration_outcomes or prior_iteration_outcomes
+            record_adaptive_round(
+                args, iterative_state, iteration_traces,
+                retry_outcomes, iteration,
+            )
             retryable_claims = [
                 claim_id for claim_id, outcome in retry_outcomes.items()
                 if int(outcome.get("records_after_directness_filter") or 0) == 0
@@ -10581,28 +10816,25 @@ def run_pipeline(args):
                 and iteration < max_iterations
                 and bool(getattr(args, "iterative", False))
             ):
-                extension_reasons = adaptive_extension_reasons(retry_outcomes)
-                if iteration < base_max_iterations or extension_reasons:
-                    if extension_reasons and iteration >= base_max_iterations:
-                        iterative_state["adaptive_extension_granted"] = True
-                        iterative_state["adaptive_extension_reasons"] = extension_reasons
+                if iteration < base_max_iterations:
+                    iterative_state["stop_reason"] = None
+                    iterative_state["retryable_claims_after_iteration"] = retryable_claims
+                    continue
+                granted, decisions = allocate_adaptive_extensions(
+                    args, iterative_state, retry_outcomes, iteration, started,
+                )
+                if granted:
                     iterative_state["stop_reason"] = None
                     iterative_state["retryable_claims_after_iteration"] = retryable_claims
                     continue
                 iterative_state["no_novel_strategy"] = True
-                iterative_state["adaptive_extension_denied"].append({
-                    "iteration": iteration,
-                    "reason": "no_materially_novel_strategy_after_replanner_execution",
-                    "claims": retryable_claims,
-                })
+                refusal_reasons = {row.get("extension_reason") for row in decisions}
                 iterative_state["stop_reason"] = (
-                    "zero_records_after_retry"
-                    if retry_outcomes and all(int(outcome.get("records_found") or 0) == 0 for outcome in retry_outcomes.values())
-                    else
-                    "no_direct_candidates_after_retry"
-                    if retry_outcomes and all(int(outcome.get("records_after_directness_filter") or 0) == 0 for outcome in retry_outcomes.values())
-                    else
-                    "no_materially_novel_strategy_after_replanner_execution"
+                    "global_hard_guard_reached"
+                    if "global_hard_guard_reached" in refusal_reasons else
+                    "technical_capability_blocker"
+                    if "technical_capability_blocker" in refusal_reasons else
+                    "automated_routes_exhausted_after_stagnation"
                 )
             elif iteration > 1 and retry_outcomes:
                 iterative_state["stop_reason"] = "literature_cannot_resolve_claim"
@@ -10672,6 +10904,10 @@ def run_pipeline(args):
             "iteration": iteration,
             "claims": post_audit_rederivation,
         })
+        record_adaptive_round(
+            args, iterative_state, iteration_traces,
+            current_iteration_outcomes, iteration,
+        )
 
         processing_gate = evidence_processing_backlog(outputs_dir, targeted_fetch_phase)
         processing_gate["iteration"] = iteration
@@ -10714,28 +10950,26 @@ def run_pipeline(args):
                 and bool(getattr(args, "iterative", False))
                 and retryable_claims
             ):
-                extension_reasons = adaptive_extension_reasons(current_iteration_outcomes)
-                if iteration < base_max_iterations or extension_reasons:
-                    if extension_reasons and iteration >= base_max_iterations:
-                        iterative_state["adaptive_extension_granted"] = True
-                        iterative_state["adaptive_extension_reasons"] = extension_reasons
+                if iteration < base_max_iterations:
+                    iterative_state["stop_reason"] = None
+                    iterative_state["retryable_claims_after_iteration"] = retryable_claims
+                    continue
+                granted, decisions = allocate_adaptive_extensions(
+                    args, iterative_state, current_iteration_outcomes,
+                    iteration, started,
+                )
+                if granted:
                     iterative_state["stop_reason"] = None
                     iterative_state["retryable_claims_after_iteration"] = retryable_claims
                     continue
                 iterative_state["no_novel_strategy"] = True
-                iterative_state["adaptive_extension_denied"].append({
-                    "iteration": iteration,
-                    "reason": "no_materially_novel_strategy_after_replanner_execution",
-                    "claims": retryable_claims,
-                })
+                refusal_reasons = {row.get("extension_reason") for row in decisions}
                 iterative_state["stop_reason"] = (
-                    "zero_records_after_retry"
-                    if current_iteration_outcomes and all(int(outcome.get("records_found") or 0) == 0 for outcome in current_iteration_outcomes.values())
-                    else
-                    "no_direct_candidates_after_retry"
-                    if current_iteration_outcomes and all(int(outcome.get("records_after_directness_filter") or 0) == 0 for outcome in current_iteration_outcomes.values())
-                    else
-                    "no_materially_novel_strategy_after_replanner_execution"
+                    "global_hard_guard_reached"
+                    if "global_hard_guard_reached" in refusal_reasons else
+                    "technical_capability_blocker"
+                    if "technical_capability_blocker" in refusal_reasons else
+                    "automated_routes_exhausted_after_stagnation"
                 )
                 break
             if iteration > 1 and current_iteration_outcomes:
@@ -10753,42 +10987,62 @@ def run_pipeline(args):
                 iterative_state["stop_reason"] = "direct_evidence_found"
             break
         if iteration >= base_max_iterations and iteration < max_iterations:
-            extension_reasons = adaptive_extension_reasons(current_iteration_outcomes)
-            if extension_reasons:
-                iterative_state["adaptive_extension_granted"] = True
-                iterative_state["adaptive_extension_reasons"] = extension_reasons
+            granted, decisions = allocate_adaptive_extensions(
+                args, iterative_state, current_iteration_outcomes,
+                iteration, started,
+            )
+            if granted:
                 iterative_state["stop_reason"] = None
                 continue
-            iterative_state["stop_reason"] = "no_materially_novel_strategy_after_replanner_execution"
+            refusal_reasons = {row.get("extension_reason") for row in decisions}
+            iterative_state["stop_reason"] = (
+                "global_hard_guard_reached"
+                if "global_hard_guard_reached" in refusal_reasons else
+                "technical_capability_blocker"
+                if "technical_capability_blocker" in refusal_reasons else
+                "automated_routes_exhausted_after_stagnation"
+            )
             iterative_state["no_novel_strategy"] = True
-            iterative_state["adaptive_extension_denied"].append({
-                "iteration": iteration,
-                "reason": "no_materially_novel_strategy_after_replanner_execution",
-            })
             break
         if iteration == max_iterations:
             if iterative_state.get("hard_global_budget_exhausted"):
-                iterative_state["stop_reason"] = "hard_global_API_budget_reached"
+                iterative_state["stop_reason"] = "global_hard_guard_reached"
             elif current_iteration_outcomes and all(
                 int(outcome.get("records_found") or 0) == 0
                 for outcome in current_iteration_outcomes.values()
             ):
-                iterative_state["stop_reason"] = "zero_records_after_retry"
+                iterative_state["stop_reason"] = "automated_routes_exhausted_after_stagnation"
             elif current_iteration_outcomes and all(
                 int(outcome.get("records_after_directness_filter") or 0) == 0
                 for outcome in current_iteration_outcomes.values()
             ):
-                iterative_state["stop_reason"] = "no_direct_candidates_after_retry"
+                iterative_state["stop_reason"] = "evidence_found_but_not_claim_resolving"
             else:
                 # Reaching the adaptive safety ceiling is not itself a
                 # scientific terminal state.  Preserve the claim-level
                 # uncertainty and require a materially new strategy before
                 # calling the literature route exhausted.
                 iterative_state["no_novel_strategy"] = True
-                iterative_state["stop_reason"] = "no_materially_novel_strategy_after_replanner_execution"
+                iterative_state["stop_reason"] = "automated_routes_exhausted_after_stagnation"
 
     if not iterative_state["stop_reason"]:
         iterative_state["stop_reason"] = "completed_single_pass"
+    allocation_path = outputs_dir / "adaptive_evidence_allocation.json"
+    gain_path = outputs_dir / "evidence_gain_by_round.json"
+    allocation_path.write_text(
+        json.dumps(iterative_state["adaptive_evidence_allocation"], indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    gain_path.write_text(
+        json.dumps({
+            "schema_version": adaptive_evidence_allocator.SCHEMA_VERSION,
+            "decision_owner": adaptive_evidence_allocator.DECISION_OWNER,
+            "rounds": iterative_state["adaptive_evidence_allocation"].get("evidence_gain_rounds") or [],
+        }, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    iterative_state["adaptive_evidence_allocation_path"] = str(allocation_path)
+    iterative_state["evidence_gain_by_round_path"] = str(gain_path)
     summary["phases"]["iterative"] = iterative_state
 
     # Reconcile the final plan with the fetch manifest before audits/reporting.
@@ -11158,6 +11412,8 @@ def resolved_research_resource_policy(args):
             "logical_queries_per_iteration": int(getattr(args, "max_queries_per_claim", 2) or 0),
             "records": int(getattr(args, "max_records_per_claim", 5) or 0),
             "fulltexts": int(getattr(args, "max_fulltext_per_claim", getattr(args, "max_fulltexts_per_claim", 4)) or 0),
+            "backend_calls": int(getattr(args, "max_queries_per_claim", 2) or 0) * 2,
+            "elapsed_seconds": adaptive_evidence_allocator.initial_soft_allocation(args)["elapsed_seconds"],
         },
         "llm_candidate_limits": {
             "global": int(getattr(args, "llm_judge_max_candidates", 4) or 0),
@@ -11230,9 +11486,18 @@ def apply_pipeline_mode(args):
     if getattr(args, "max_backend_requests_total", None) is not None:
         args.max_backend_queries_total = int(args.max_backend_requests_total)
     if getattr(args, "max_iterations_per_leaf", None) is not None:
-        args.max_targeted_iterations = max(1, int(args.max_iterations_per_leaf))
-        args.max_fetch_iterations_per_claim = max(1, int(args.max_iterations_per_leaf))
-        args.adaptive_max_targeted_iterations = max(1, int(args.max_iterations_per_leaf))
+        # This explicit value is the initial soft allocation.  It must not
+        # erase the distinct adaptive ceiling configured by the precision
+        # profile, which previously made extensions mechanically unreachable.
+        soft_iterations = max(1, int(args.max_iterations_per_leaf))
+        args.max_targeted_iterations = soft_iterations
+        args.base_max_targeted_iterations = soft_iterations
+        args.max_fetch_iterations_per_claim = soft_iterations
+        args.adaptive_max_targeted_iterations = max(
+            int(getattr(args, "adaptive_max_targeted_iterations", 8) or 8),
+            soft_iterations + 3,
+            9,
+        )
         args.adaptive_extension_enabled = True
         args.iterative = True
         args.enable_iterative_fetch = True

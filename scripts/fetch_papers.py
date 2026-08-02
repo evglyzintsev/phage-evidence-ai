@@ -66,6 +66,7 @@ PMC_BIOC_API = "https://www.ncbi.nlm.nih.gov/research/bionlp/RESTful/pmcoa.cgi/B
 NCBI_ESEARCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
 NCBI_EFETCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
 NCBI_ESUMMARY = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi"
+NCBI_ELINK = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/elink.fcgi"
 
 USER_AGENT = "phage-evidence-ai/1.0-html"
 NCBI_MIN_REQUEST_INTERVAL_SECONDS = 0.34
@@ -647,6 +648,13 @@ def load_query_plan(query_plan: Path, max_queries_per_claim: int = 5, priorities
                     if isinstance(query, dict) else {}
                 ),
                 "identity_filter_mode": identity_filter_mode,
+                "extension_decision_id": (
+                    query.get("extension_decision_id") if isinstance(query, dict) else None
+                ),
+                "expansion_seed_record_ids": (
+                    list(query.get("expansion_seed_record_ids") or [])
+                    if isinstance(query, dict) else []
+                ),
                 "normalized_query_hash": (
                     query.get("normalized_query_hash") if isinstance(query, dict) else None
                 ),
@@ -1052,6 +1060,49 @@ def pubmed_search_and_fetch(query: str, retmax: int = 8):
     records = fetch_pubmed_records(pmids)
     save_literature_cache("PubMed", query, retmax, records)
     return records
+
+
+def expand_pubmed_citations_and_related(seed_pmids, retmax: int = 8):
+    """Execute bounded PubMed citation/related expansion with seed lineage."""
+    seeds = list(dict.fromkeys(str(item) for item in seed_pmids or [] if str(item).isdigit()))
+    if not seeds:
+        return [], {"status": "terminal_not_applicable", "reason": "no_pubmed_seed_ids"}
+    params = {
+        "dbfrom": "pubmed",
+        "db": "pubmed",
+        "id": ",".join(seeds[:4]),
+        "retmode": "xml",
+        "linkname": "pubmed_pubmed_refs,pubmed_pubmed_citedin,pubmed_pubmed",
+    }
+    response = ncbi_get(NCBI_ELINK, params=params, timeout=40)
+    root = ET.fromstring(response.content)
+    linked = []
+    relation_by_pmid = {}
+    for link_set in root.findall(".//LinkSetDb"):
+        relation = link_set.findtext("LinkName") or "pubmed_related"
+        for node in link_set.findall("./Link/Id"):
+            pmid = str(node.text or "").strip()
+            if pmid and pmid not in seeds and pmid not in relation_by_pmid:
+                relation_by_pmid[pmid] = relation
+                linked.append(pmid)
+            if len(linked) >= max(1, int(retmax or 8)):
+                break
+        if len(linked) >= max(1, int(retmax or 8)):
+            break
+    records = fetch_pubmed_records(linked)
+    for record in records:
+        record.update({
+            "expansion_seed_pmids": seeds,
+            "expansion_relation": relation_by_pmid.get(str(record.get("pmid"))),
+            "expansion_target_claim_preserved": True,
+            "context_seed_is_not_resolving_evidence": True,
+        })
+    return records, {
+        "status": "successful_with_results" if records else "successful_zero_result",
+        "seed_pmids": seeds,
+        "linked_pmids": linked,
+        "relation_types": sorted(set(relation_by_pmid.values())),
+    }
 
 
 
@@ -2677,7 +2728,7 @@ def write_missing_csv(path: Path, records, include_relevance=True):
 # Download logic
 # ============================================================
 
-def try_download_for_record(record: dict, raw_europe_pmc_record: dict | None, record_index: int):
+def _try_download_for_record(record: dict, raw_europe_pmc_record: dict | None, record_index: int):
     """
     Try to obtain legal/open full text automatically.
 
@@ -2952,6 +3003,87 @@ def try_download_for_record(record: dict, raw_europe_pmc_record: dict | None, re
     # If we reached here, full text is still missing and manual PDF may be needed.
     record["fulltext_terminal_fate"] = "terminal_fulltext_unavailable"
     return record
+
+
+def _fulltext_failure_category(attempt):
+    fate = str(attempt.get("terminal_technical_fate") or "").lower()
+    message = str(attempt.get("message") or "").lower()
+    if attempt.get("ok"):
+        return None
+    if "not_applicable" in fate or "no_pmcid" in fate:
+        return "route_not_applicable"
+    if any(term in message for term in ("403", "401", "paywall", "access denied", "forbidden")):
+        return "access_restricted"
+    if "timeout" in message:
+        return "timeout"
+    if "unsupported" in message or "content type" in message:
+        return "unsupported_content_format"
+    if "parse" in message or "extract" in message:
+        return "metadata_or_content_parsing_failure"
+    if "cache_hit_terminal_failure" in fate:
+        return "cached_terminal_failure"
+    return "source_unavailable"
+
+
+def finalize_fulltext_attempt_contract(record):
+    """Create one typed, deduplicated route ledger for every full-text try."""
+    raw_attempts = []
+    for collection, default_type in (
+        (record.get("fulltext_attempts") or [], "structured_text"),
+        (record.get("download_attempts") or [], "pdf"),
+        (record.get("html_fulltext_attempts") or [], "html"),
+    ):
+        for item in collection:
+            attempt = dict(item)
+            attempt.setdefault("route_type", default_type)
+            raw_attempts.append(attempt)
+    canonical = []
+    seen = set()
+    for attempt in raw_attempts:
+        source = str(attempt.get("source") or attempt.get("route_type") or "unknown")
+        stable_id = str(
+            attempt.get("url")
+            or attempt.get("stable_source_identifier")
+            or f"{source}:{record.get('pmcid') or record.get('doi') or record.get('pmid') or 'unidentified'}"
+        )
+        route_key = (source.lower(), stable_id.lower())
+        if route_key in seen:
+            continue
+        seen.add(route_key)
+        canonical.append({
+            "attempt_id": "fulltext-attempt-" + hashlib.sha256(
+                f"{record.get('pmid') or record.get('doi') or record.get('title')}|{source}|{stable_id}".encode("utf-8")
+            ).hexdigest()[:20],
+            "source": source,
+            "stable_source_identifier": stable_id,
+            "url": attempt.get("url"),
+            "access_result": (
+                "obtained" if attempt.get("ok") else
+                "not_applicable" if "not_applicable" in str(attempt.get("terminal_technical_fate") or "") else
+                "failed"
+            ),
+            "content_type": attempt.get("route_type") or "structured_text",
+            "failure_category": _fulltext_failure_category(attempt),
+            "cache_hit": bool(attempt.get("cache_hit") or "cache_hit" in str(attempt.get("terminal_technical_fate") or "")),
+            "terminal_technical_fate": attempt.get("terminal_technical_fate"),
+        })
+    for index, attempt in enumerate(canonical):
+        attempt["another_supported_route_remains"] = bool(
+            not attempt.get("access_result") == "obtained"
+            and any(
+                later.get("stable_source_identifier") != attempt.get("stable_source_identifier")
+                for later in canonical[index + 1:]
+            )
+        )
+    record["canonical_fulltext_route_attempts"] = canonical
+    record["duplicate_fulltext_route_attempts"] = len(raw_attempts) - len(canonical)
+    return record
+
+
+def try_download_for_record(record: dict, raw_europe_pmc_record: dict | None, record_index: int):
+    return finalize_fulltext_attempt_contract(
+        _try_download_for_record(record, raw_europe_pmc_record, record_index)
+    )
 
 
 def process_pending_fulltext_actions(metadata_path: Path):
@@ -3533,6 +3665,90 @@ def fetch_for_score(
                     "target_leaf_claim_ids": query_obj.get("target_leaf_claim_ids") or [query_obj.get("leaf_claim_id")],
                     **lineage_fields,
                 })
+            continue
+
+        if query_obj.get("action_type") in {
+            "backward_citation_chain", "forward_citation_chain"
+        }:
+            citation_started = time.time()
+            seed_pmids = [
+                str(item) for item in query_obj.get("expansion_seed_record_ids") or []
+                if str(item).isdigit()
+            ]
+            citation_error = None
+            citation_trace = {}
+            citation_records = []
+            try:
+                citation_records, citation_trace = expand_pubmed_citations_and_related(
+                    seed_pmids,
+                    retmax=max_results_per_query,
+                )
+            except Exception as exc:
+                citation_error = str(exc)
+                citation_trace = {
+                    "status": "technical_failure",
+                    "reason": citation_error,
+                    "seed_pmids": seed_pmids,
+                }
+            for record in citation_records:
+                record.update({
+                    "query_label": label,
+                    "query": pubmed_query,
+                    "evidence_request_id": query_obj.get("evidence_request_id"),
+                    "triggered_by_claim_id": query_obj.get("triggered_by_claim_id"),
+                    "leaf_claim_id": query_obj.get("leaf_claim_id"),
+                    "triggered_by_claim_type": query_obj.get("triggered_by_claim_type"),
+                    "evidence_need": query_obj.get("evidence_need"),
+                    "query_iteration": query_obj.get("query_iteration"),
+                    "slot_id": query_obj.get("slot_id"),
+                    "logical_query_id": query_obj.get("logical_query_id"),
+                    "candidate_id": query_obj.get("candidate_id"),
+                    "primary_leaf_claim_id": query_obj.get("primary_leaf_claim_id") or query_obj.get("leaf_claim_id"),
+                    "target_leaf_claim_ids": query_obj.get("target_leaf_claim_ids") or [query_obj.get("leaf_claim_id")],
+                    "required_domain": query_obj.get("required_domain") or query_obj.get("evidence_domain"),
+                    "strategy_class": "citation_and_related_record_expansion",
+                    "extension_decision_id": query_obj.get("extension_decision_id"),
+                    **lineage_fields,
+                })
+            record_index, citation_novelty = process_query_records(
+                citation_records,
+                None,
+                sample, score_json, record_index, seen_keys, accepted_records,
+                rejected_records, missing_full_text, screening_counters,
+                metadata_registry,
+            )
+            fetch_log.append({
+                "database": "PubMed ELink",
+                "source": "PubMed ELink",
+                "query_label": label,
+                "query": pubmed_query,
+                "status": "search_failed" if citation_error else citation_trace.get("status"),
+                "executed": bool(seed_pmids),
+                "planned": True,
+                "attempt_count": 1 if seed_pmids else 0,
+                "result_count": len(citation_records),
+                "elapsed_seconds": round(time.time() - citation_started, 3),
+                "error": citation_error,
+                "evidence_request_id": query_obj.get("evidence_request_id"),
+                "triggered_by_claim_id": query_obj.get("triggered_by_claim_id"),
+                "leaf_claim_id": query_obj.get("leaf_claim_id"),
+                "triggered_by_claim_type": query_obj.get("triggered_by_claim_type"),
+                "query_iteration": query_obj.get("query_iteration"),
+                "slot_id": query_obj.get("slot_id"),
+                "logical_query_id": query_obj.get("logical_query_id"),
+                "logical_query_text": query_obj.get("logical_query_text"),
+                "candidate_id": query_obj.get("candidate_id"),
+                "primary_leaf_claim_id": query_obj.get("primary_leaf_claim_id") or query_obj.get("leaf_claim_id"),
+                "required_domain": query_obj.get("required_domain") or query_obj.get("evidence_domain"),
+                "strategy_class": "citation_and_related_record_expansion",
+                "action_type": query_obj.get("action_type"),
+                "action_executor": "citation_chain_backend",
+                "expansion_lineage": citation_trace,
+                "extension_decision_id": query_obj.get("extension_decision_id"),
+                "target_leaf_claim_ids": query_obj.get("target_leaf_claim_ids") or [query_obj.get("leaf_claim_id")],
+                **lineage_fields,
+                **citation_novelty,
+            })
             continue
 
         print(f"\nSearching Europe PMC [{label}]: {epmc_query}")

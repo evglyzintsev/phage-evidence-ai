@@ -84,6 +84,8 @@ CANONICAL_RUN_STATE_FIELDS = (
     "ranked_phages",
     "soft_tie_groups",
     "external_validation",
+    "adaptive_evidence_allocation",
+    "evidence_gain_by_round",
 )
 SOURCE_QUALITY_TIERS = {
     "primary_exact_paper_with_pmid_or_doi",
@@ -19071,6 +19073,19 @@ def write_audit_integrity_artifacts(final, outputs_dir: Path, json_path: Path, m
     claim_execution_states = final.get("claim_execution_states") or build_claim_execution_states(final)
     query_budget_accounting = final.get("query_budget_accounting") or build_query_budget_accounting(final)
     operation_execution_ledger = final.get("operation_execution_ledger") or build_operation_execution_ledger(final)
+    adaptive_allocation = final.get("adaptive_evidence_allocation") or {
+        "schema_version": "2026-08-02.adaptive-evidence-allocation-v1",
+        "decision_owner": "AdaptiveEvidenceAllocationOwner",
+        "claims": {},
+        "extension_decisions": [],
+        "evidence_gain_rounds": [],
+        "not_executed_reason": "adaptive_controller_not_present_in_source_run",
+    }
+    evidence_gain_by_round = final.get("evidence_gain_by_round") or {
+        "schema_version": adaptive_allocation.get("schema_version"),
+        "decision_owner": adaptive_allocation.get("decision_owner"),
+        "rounds": adaptive_allocation.get("evidence_gain_rounds") or [],
+    }
 
     write_jsonl(artifacts_dir / "search_log.jsonl", search_rows)
     write_jsonl(artifacts_dir / "raw_records.jsonl", raw_rows)
@@ -19099,6 +19114,14 @@ def write_audit_integrity_artifacts(final, outputs_dir: Path, json_path: Path, m
     )
     (artifacts_dir / "operation_execution_ledger.json").write_text(
         json.dumps(operation_execution_ledger, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (artifacts_dir / "adaptive_evidence_allocation.json").write_text(
+        json.dumps(adaptive_allocation, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (artifacts_dir / "evidence_gain_by_round.json").write_text(
+        json.dumps(evidence_gain_by_round, indent=2, ensure_ascii=False),
         encoding="utf-8",
     )
     ranking_claim_graph = build_ranking_claim_graph_artifact(final)
@@ -19447,6 +19470,8 @@ def write_audit_integrity_artifacts(final, outputs_dir: Path, json_path: Path, m
             "claim_execution_states": str(artifacts_dir / "claim_execution_states.json"),
             "query_budget_accounting": str(artifacts_dir / "query_budget_accounting.json"),
             "operation_execution_ledger": str(artifacts_dir / "operation_execution_ledger.json"),
+            "adaptive_evidence_allocation": str(artifacts_dir / "adaptive_evidence_allocation.json"),
+            "evidence_gain_by_round": str(artifacts_dir / "evidence_gain_by_round.json"),
             "ranking_claim_graph": str(artifacts_dir / "ranking_claim_graph.json"),
             "pairwise_relation_audit": str(artifacts_dir / "pairwise_relation_audit.json"),
             "score_provenance_audit": str(artifacts_dir / "score_provenance_audit.json"),
@@ -28364,6 +28389,31 @@ def write_concise_scientific_evidence(f, final):
     f.write("\n")
 
 
+def genomic_safety_validation_consequence(row):
+    """Return the decisive client consequence, separate from trace detail."""
+    if row.get("positive_external_validation_achieved") is True:
+        return "Externally validated: every material genomic-safety component met the required independent-evidence target."
+    unresolved = list(row.get("unresolved_claim_ids") or [])
+    if unresolved:
+        resolved_count = max(
+            0,
+            int(row.get("material_claims_addressed") or 0),
+        )
+        return (
+            "Not externally validated: independent evidence resolved "
+            f"{resolved_count} material component(s), but "
+            + ", ".join(unresolved)
+            + " could not be independently established after completed automated escalation. "
+            "The genomic-safety parent cannot be positively endorsed."
+        )
+    if row.get("score_invalidation_achieved") is True:
+        return "Not externally validated: decisive independent evidence invalidated at least one material component."
+    return (
+        "Not externally validated: the completed external assessment did not establish "
+        "every material genomic-safety component at the target confidence."
+    )
+
+
 def write_genomic_safety_parent_audit(f, final):
     """Project only schema-declared genomic-safety children into Markdown."""
     f.write("## Genomic-Safety Audit\n\n")
@@ -28408,7 +28458,10 @@ def write_genomic_safety_parent_audit(f, final):
             child_states.get(child_id) == "resolved_support"
             for child_id in child_ids
         ):
-            conclusion = "partially matches independent evidence"
+            conclusion = (
+                "partially matches independent evidence, but is not externally "
+                "validated because only part of the required parent is supported"
+            )
         else:
             conclusion = "is not yet established by independent evidence"
         f.write(f"### {candidate_id}\n\n")
@@ -28633,14 +28686,11 @@ def write_genomic_safety_scope_report(f, final):
         if unresolved:
             f.write("## Automated Evidence-Limitation Conclusions\n\n")
             for row in unresolved:
-                claims = ", ".join(row.get("unresolved_claim_ids") or [])
                 f.write(
-                    f"- **{md_cell(row.get('candidate_id'))}:** Available "
-                    "automated literature and database routes did not yield "
-                    "sufficiently direct external evidence to resolve "
-                    f"{md_cell(claims)}. Configured searches, record "
-                    "adjudication, and applicable follow-up routes completed; "
-                    "no customer action is required.\n"
+                    f"- **{md_cell(row.get('candidate_id'))}:** "
+                    f"{md_cell(genomic_safety_validation_consequence(row))} "
+                    "Configured searches, record adjudication, and applicable "
+                    "follow-up routes completed; no customer action is required.\n"
                 )
             f.write("\n")
     f.write("## Ranking\n\n")
@@ -29468,6 +29518,12 @@ def generate_report(
     timing_report = load_json_if_exists(outputs_dir / "pipeline_timing_report.json", {})
     pipeline_run = load_json_if_exists(outputs_dir / "evidence_pipeline_run.json", {})
     pipeline_context = load_json_if_exists(outputs_dir / "pipeline_execution_context.json", {})
+    adaptive_evidence_allocation = load_json_if_exists(
+        outputs_dir / "adaptive_evidence_allocation.json", {}
+    )
+    evidence_gain_by_round = load_json_if_exists(
+        outputs_dir / "evidence_gain_by_round.json", {}
+    )
     evidence_improvement_run_summary = build_evidence_improvement_run_summary(
         evidence_improvement_ledger,
         ranking_relation_evidence_ledger,
@@ -29530,6 +29586,8 @@ def generate_report(
         "verifier_errors": [],
         "score_provenance": score_provenance_layer,
         "external_validation": external_validation_layer,
+        "adaptive_evidence_allocation": adaptive_evidence_allocation,
+        "evidence_gain_by_round": evidence_gain_by_round,
         "audit_complete": score_leaf_publication_gate["audit_complete"],
         "client_publishable": score_leaf_publication_gate["client_publishable"],
         "score_leaf_publication_gate": score_leaf_publication_gate,

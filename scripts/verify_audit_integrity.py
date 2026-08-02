@@ -115,6 +115,8 @@ CANONICAL_RUN_STATE_FIELDS = (
     "ranked_phages",
     "soft_tie_groups",
     "external_validation",
+    "adaptive_evidence_allocation",
+    "evidence_gain_by_round",
 )
 CANONICAL_METADATA_FIELDS = {
     "run_id",
@@ -4810,6 +4812,11 @@ def verify_iterative_fetch_trace(iterative_trace, run_summary, report, errors):
         "hard_global_runtime_budget_reached",
         "hard_global_API_budget_reached",
         "literature_cannot_resolve_claim",
+        "automated_routes_exhausted_after_stagnation",
+        "global_hard_guard_reached",
+        "technical_capability_blocker",
+        "backend_unavailable",
+        "evidence_found_but_not_claim_resolving",
     }
     post_records = (report.get("post_fulltext_candidate_trace") or {}).get("records") or []
     for phage in report.get("ranked_phages") or []:
@@ -4902,6 +4909,118 @@ def verify_iterative_fetch_trace(iterative_trace, run_summary, report, errors):
                 and not any(int(row.get("iteration_number") or 0) > int(final_iteration.get("iteration_number") or 0) for row in claim_iterations)
             ):
                 add_error(errors, f"{ledger_row.get('claim_id')}: refinement was scheduled but no changed next iteration ran")
+
+
+def verify_adaptive_evidence_allocation(
+    allocation,
+    gain_artifact,
+    iterative_trace,
+    post_fulltext_trace,
+    report,
+    errors,
+):
+    expected_schema = "2026-08-02.adaptive-evidence-allocation-v1"
+    expected_owner = "AdaptiveEvidenceAllocationOwner"
+    if allocation.get("schema_version") != expected_schema:
+        add_error(errors, "adaptive evidence allocation has an unknown schema version")
+    if allocation.get("decision_owner") != expected_owner:
+        add_error(errors, "adaptive evidence allocation lacks its canonical decision owner")
+    if gain_artifact.get("schema_version") != expected_schema:
+        add_error(errors, "evidence-gain artifact schema contradicts adaptive allocation")
+    if gain_artifact.get("decision_owner") != expected_owner:
+        add_error(errors, "evidence-gain artifact lacks canonical allocation ownership")
+    allocation_rounds = allocation.get("evidence_gain_rounds") or []
+    if without_canonical_metadata(gain_artifact.get("rounds") or []) != without_canonical_metadata(allocation_rounds):
+        add_error(errors, "evidence-gain artifact contradicts canonical allocation ledger")
+
+    claims = allocation.get("claims") or {}
+    for claim_id, claim in claims.items():
+        initial = claim.get("initial_soft_allocation") or {}
+        current = claim.get("current_soft_allocation") or {}
+        for field in (
+            "logical_queries", "backend_calls", "retrieved_records",
+            "fulltext_attempts", "query_replans", "llm_adjudications",
+            "elapsed_seconds",
+        ):
+            if field not in initial or field not in current:
+                add_error(errors, f"{claim_id}: adaptive allocation is missing {field}")
+            elif int(current.get(field) or 0) < int(initial.get(field) or 0):
+                add_error(errors, f"{claim_id}: extended allocation is below its initial allocation")
+
+    seen_ids = set()
+    granted_strategy_by_claim = set()
+    for decision in allocation.get("extension_decisions") or []:
+        decision_id = decision.get("extension_decision_id")
+        if not decision_id or decision_id in seen_ids:
+            add_error(errors, "adaptive allocation contains a duplicate or missing extension decision ID")
+        seen_ids.add(decision_id)
+        for field in (
+            "candidate_id", "claim_id", "previous_allocation", "new_allocation",
+            "extension_reason", "strategy_being_funded", "evidence_gain_signals",
+            "remaining_hard_guard_capacity", "decision_owner", "schema_version",
+        ):
+            if field not in decision or decision.get(field) is None:
+                add_error(errors, f"{decision.get('claim_id')}: extension decision missing {field}")
+        if decision.get("decision_owner") != expected_owner or decision.get("schema_version") != expected_schema:
+            add_error(errors, f"{decision.get('claim_id')}: extension decision ownership/schema mismatch")
+        strategy = decision.get("strategy_being_funded") or {}
+        signature = strategy.get("strategy_signature")
+        if decision.get("granted"):
+            key = (decision.get("claim_id"), signature)
+            if not signature or key in granted_strategy_by_claim:
+                add_error(errors, f"{decision.get('claim_id')}: repeated equivalent strategy counted as novelty")
+            granted_strategy_by_claim.add(key)
+            previous = decision.get("previous_allocation") or {}
+            new = decision.get("new_allocation") or {}
+            if not any(int(new.get(field) or 0) > int(previous.get(field) or 0) for field in previous):
+                add_error(errors, f"{decision.get('claim_id')}: granted extension did not extend a soft allocation")
+            if not decision.get("evidence_gain_signals"):
+                add_error(errors, f"{decision.get('claim_id')}: extension lacks evidence-gain provenance")
+        elif decision.get("extension_reason") == "duplicate_strategy_not_materially_novel" and decision.get("new_allocation") != decision.get("previous_allocation"):
+            add_error(errors, f"{decision.get('claim_id')}: duplicate strategy changed allocation")
+
+    controller_stop = str(
+        (iterative_trace.get("controller") or {}).get("stop_reason")
+        or iterative_trace.get("stop_reason")
+        or ""
+    )
+    legacy_soft_stops = {
+        "query_budget_exhausted", "no_direct_candidates_after_retry",
+        "zero_records_after_retry",
+    }
+    if controller_stop in legacy_soft_stops and any(
+        row.get("granted") for row in allocation.get("extension_decisions") or []
+    ):
+        add_error(errors, "claim stopped on a soft allocation after adaptive extension became applicable")
+    if controller_stop == "global_hard_guard_reached" and not any(
+        row.get("exhausted_hard_guards")
+        for row in allocation.get("extension_decisions") or []
+    ):
+        add_error(errors, "global hard-guard stop has no exhausted hard capacity")
+    if controller_stop == "automated_routes_exhausted_after_stagnation" and any(
+        claim.get("consecutive_stagnant_rounds", 0) < int(allocation.get("stagnation_round_limit") or 2)
+        and claim.get("final_stop_reason") == "automated_routes_exhausted_after_stagnation"
+        for claim in claims.values()
+    ):
+        add_error(errors, "scientific stagnation stop lacks the configured stagnant rounds")
+
+    for record in (post_fulltext_trace.get("records") or []):
+        attempts = record.get("canonical_fulltext_route_attempts") or []
+        keys = [
+            (str(row.get("source") or "").lower(), str(row.get("stable_source_identifier") or "").lower())
+            for row in attempts
+        ]
+        if len(keys) != len(set(keys)):
+            add_error(errors, f"{record.get('evidence_id')}: duplicate full-text retry used the same source route")
+        for index, attempt in enumerate(attempts):
+            for field in (
+                "source", "stable_source_identifier", "access_result",
+                "content_type", "failure_category", "another_supported_route_remains",
+            ):
+                if field not in attempt:
+                    add_error(errors, f"{record.get('evidence_id')}: full-text attempt missing {field}")
+            if attempt.get("another_supported_route_remains") and index + 1 >= len(attempts):
+                add_error(errors, f"{record.get('evidence_id')}: full-text route claims an unavailable next route")
 
 
 def verify_post_fulltext_candidate_trace(trace, report, errors):
@@ -9093,6 +9212,10 @@ def verify(report_json_path: Path, markdown_path: Path, artifacts_dir: Path, str
     claim_execution_states = read_json(artifacts_dir / "claim_execution_states.json")
     query_budget_accounting = read_json(artifacts_dir / "query_budget_accounting.json")
     operation_execution_ledger = read_json(artifacts_dir / "operation_execution_ledger.json")
+    adaptive_path = artifacts_dir / "adaptive_evidence_allocation.json"
+    gain_path = artifacts_dir / "evidence_gain_by_round.json"
+    adaptive_evidence_allocation = read_json(adaptive_path) if adaptive_path.exists() else {}
+    evidence_gain_by_round = read_json(gain_path) if gain_path.exists() else {}
     ranking_claim_graph = read_json(artifacts_dir / "ranking_claim_graph.json")
     pairwise_relation_audit = read_json(artifacts_dir / "pairwise_relation_audit.json")
     score_provenance_audit = read_json(artifacts_dir / "score_provenance_audit.json")
@@ -9176,6 +9299,15 @@ def verify(report_json_path: Path, markdown_path: Path, artifacts_dir: Path, str
     verify_llm_judge_accounting(llm_judge_accounting, summary(report), errors)
     verify_llm_judge_plan(llm_judge_plan, summary(report), errors)
     verify_iterative_fetch_trace(iterative_fetch_trace, summary(report), report, errors)
+    if adaptive_evidence_allocation or report.get("adaptive_evidence_allocation"):
+        verify_adaptive_evidence_allocation(
+            adaptive_evidence_allocation,
+            evidence_gain_by_round,
+            iterative_fetch_trace,
+            post_fulltext_candidate_trace,
+            report,
+            errors,
+        )
     verify_post_fulltext_candidate_trace(post_fulltext_candidate_trace, report, errors)
     verify_routing_integrity(report, post_fulltext_candidate_trace, candidate_identity_contract, errors)
     verify_llm_triage_trace(llm_triage_trace, report, markdown_text, errors)
