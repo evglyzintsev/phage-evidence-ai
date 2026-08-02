@@ -8178,6 +8178,7 @@ def final_report_paths(layout: OutputLayout):
         "concise_markdown": layout.reports / "ranking_validation_report.md",
         "full_markdown": layout.reports / "ranking_validation_report_full.md",
         "completion": layout.reports / "run_completion.json",
+        "terminal_summary": layout.reports / "terminal_summary.json",
         "verification": layout.verification / "audit_integrity_verification.json",
         "canonical_state": layout.traces / "audit_integrity" / "canonical_run_state.json",
         "artifact_manifest": layout.traces / "audit_integrity" / "audit_manifest.json",
@@ -8192,6 +8193,7 @@ def update_latest_projection(layout: OutputLayout, completion: dict):
         ("ranking_validation_report.md", paths["concise_markdown"]),
         ("ranking_validation_report_full.md", paths["full_markdown"]),
         ("run_completion.json", paths["completion"]),
+        ("terminal_summary.json", paths["terminal_summary"]),
     ):
         if source.exists():
             _atomic_project_file(source, layout.latest_draft / name)
@@ -8217,6 +8219,7 @@ def update_latest_projection(layout: OutputLayout, completion: dict):
             ("ranking_validation_report.md", paths["concise_markdown"]),
             ("ranking_validation_report_full.md", paths["full_markdown"]),
             ("run_completion.json", paths["completion"]),
+            ("terminal_summary.json", paths["terminal_summary"]),
         ):
             _atomic_project_file(source, layout.latest_published / name)
         _atomic_write_json(layout.latest_published / "run_pointer.json", pointer)
@@ -8259,6 +8262,7 @@ def project_run_artifacts(layout: OutputLayout, completion: dict):
         ("ranking_validation_report.md", paths["concise_markdown"]),
         ("ranking_validation_report_full.md", paths["full_markdown"]),
         ("run_completion.json", paths["completion"]),
+        ("terminal_summary.json", paths["terminal_summary"]),
     ):
         source = layout.workspace / name
         if source.exists():
@@ -8358,6 +8362,7 @@ def project_run_artifacts(layout: OutputLayout, completion: dict):
             "ranking_validation_report.md",
             "ranking_validation_report_full.md",
             "run_completion.json",
+            "terminal_summary.json",
         ):
             staged = layout.workspace / name
             if staged.exists():
@@ -8867,6 +8872,7 @@ def finalize_canonical_outputs(
         "json_report": str(output_paths["json"]),
         "concise_markdown": str(output_paths["concise_markdown"]),
         "full_markdown": str(output_paths["full_markdown"]),
+        "terminal_summary": str(output_paths["terminal_summary"]),
         "verification_sidecar": str(output_paths["verification"]),
         "run_completion": str(output_paths["completion"]),
         "canonical_run_state": str(output_paths["canonical_state"]),
@@ -8926,6 +8932,9 @@ def finalize_canonical_outputs(
     full = workspace / "ranking_validation_report_full.md"
     compare_scores.write_markdown_report(concise, report, report_detail="summary")
     compare_scores.write_markdown_report(full, report, report_detail="full")
+    completion = write_terminal_summary_artifact(
+        workspace, report, completion
+    )
     (workspace / "run_completion.json").write_text(
         json.dumps(completion, indent=2, ensure_ascii=False),
         encoding="utf-8",
@@ -8935,12 +8944,19 @@ def finalize_canonical_outputs(
         final=report,
         finalized_at_utc=finalized_at_utc,
     )
+    report = load_json_file(report_path) or report
     completion = load_json_file(workspace / "run_completion.json") or completion
+    completion = write_terminal_summary_artifact(
+        workspace, report, completion
+    )
     completion["artifact_hashes"] = {
         "report_json": sha256_file(report_path),
         "markdown": sha256_file(full),
         "concise_markdown": sha256_file(concise),
         "full_markdown": sha256_file(full),
+        "terminal_summary": sha256_file(
+            workspace / "terminal_summary.json"
+        ),
     }
     (workspace / "run_completion.json").write_text(
         json.dumps(completion, indent=2, ensure_ascii=False),
@@ -8996,6 +9012,9 @@ def finalize_canonical_outputs(
         report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
         compare_scores.write_markdown_report(concise, report, report_detail="summary")
         compare_scores.write_markdown_report(full, report, report_detail="full")
+        completion = write_terminal_summary_artifact(
+            workspace, report, completion
+        )
         (workspace / "run_completion.json").write_text(
             json.dumps(completion, indent=2, ensure_ascii=False),
             encoding="utf-8",
@@ -9005,12 +9024,19 @@ def finalize_canonical_outputs(
             final=report,
             finalized_at_utc=finalized_at_utc,
         )
+        report = load_json_file(report_path) or report
         completion = load_json_file(workspace / "run_completion.json") or completion
+        completion = write_terminal_summary_artifact(
+            workspace, report, completion
+        )
         completion["artifact_hashes"] = {
             "report_json": sha256_file(report_path),
             "markdown": sha256_file(full),
             "concise_markdown": sha256_file(concise),
             "full_markdown": sha256_file(full),
+            "terminal_summary": sha256_file(
+                workspace / "terminal_summary.json"
+            ),
         }
         (workspace / "run_completion.json").write_text(
             json.dumps(completion, indent=2, ensure_ascii=False),
@@ -9172,6 +9198,253 @@ def write_pipeline_state(outputs_dir: Path, summary: dict, timing_rows: list, st
     timing_path = outputs_dir / "pipeline_timing_report.json"
     timing_path.write_text(json.dumps(timing_report, indent=2, ensure_ascii=False), encoding="utf-8")
     return snapshot, summary_path, timing_path
+
+
+TERMINAL_SUMMARY_SCHEMA_VERSION = "2026-08-03.terminal-summary-v1"
+
+
+def build_terminal_summary(report: dict, completion: dict) -> dict:
+    """Build the sole scientific/publication object used by terminal output."""
+    report = report or {}
+    completion = completion or {}
+    primary = report.get("primary_score_parent_assessment") or {}
+    leaf_ledger = list(primary.get("canonical_material_leaf_ledger") or [])
+    assessments = list(primary.get("candidate_assessments") or [])
+    consumed_links = [
+        link for link in report.get("evidence_claim_links") or []
+        if link.get("consumed") is True
+    ]
+    consumed_link_ids = sorted({
+        str(link.get("evidence_link_id")) for link in consumed_links
+        if link.get("evidence_link_id")
+    })
+    llm_consumed_link_ids = sorted({
+        str(link.get("evidence_link_id")) for link in consumed_links
+        if link.get("evidence_link_id")
+        and "llm" in str(link.get("judgment_method") or "").lower()
+    })
+    rows_by_candidate = {}
+    for leaf in leaf_ledger:
+        candidate_id = str(leaf.get("candidate_id") or "")
+        if candidate_id:
+            rows_by_candidate.setdefault(candidate_id, []).append(leaf)
+
+    candidates = []
+    aggregate_counts = {
+        "supported": 0,
+        "weakened": 0,
+        "contradicted": 0,
+        "unresolved": 0,
+        "terminal_evidence_insufficient": 0,
+        "pending_automated_action": 0,
+        "technical_blocker": 0,
+        "total": 0,
+    }
+    state_to_count = {
+        "resolved_support": "supported",
+        "resolved_weakening": "weakened",
+        "resolved_contradiction": "contradicted",
+        "terminal_evidence_insufficient": "terminal_evidence_insufficient",
+        "pending_automated_action": "pending_automated_action",
+        "technical_blocker": "technical_blocker",
+    }
+    verdict_labels = {
+        "consistent_with_external_evidence": "consistent",
+        "potentially_inconsistent_with_external_evidence": (
+            "potentially inconsistent"
+        ),
+        "partially_consistent_with_external_evidence": (
+            "partially consistent"
+        ),
+        "conflicts_with_external_evidence": "conflicts",
+        "not_enough_external_evidence": "evidence insufficient",
+        "not_externally_verified": "not externally verified",
+    }
+    for assessment in assessments:
+        candidate_id = str(assessment.get("candidate_id") or "")
+        children = rows_by_candidate.get(candidate_id, [])
+        child_counts = {
+            "supported": 0,
+            "weakened": 0,
+            "contradicted": 0,
+            "unresolved": 0,
+            "terminal_evidence_insufficient": 0,
+            "pending_automated_action": 0,
+            "technical_blocker": 0,
+            "total": len(children),
+        }
+        for child in children:
+            state = str(child.get("state") or "")
+            count_key = state_to_count.get(state)
+            if count_key:
+                child_counts[count_key] += 1
+            if state not in {
+                "resolved_support", "resolved_weakening",
+                "resolved_contradiction",
+            }:
+                child_counts["unresolved"] += 1
+        addressed = (
+            child_counts["supported"]
+            + child_counts["weakened"]
+            + child_counts["contradicted"]
+        )
+        for key in aggregate_counts:
+            aggregate_counts[key] += int(child_counts.get(key) or 0)
+        verdict = str(
+            assessment.get("score_consistency_verdict")
+            or "not_externally_verified"
+        )
+        candidates.append({
+            "candidate_id": candidate_id,
+            "score_parent_id": assessment.get("score_parent_id"),
+            "score_parent_family": primary.get("score_parent_family"),
+            "verdict": verdict,
+            "verdict_label": verdict_labels.get(
+                verdict, verdict.replace("_", " ")
+            ),
+            "addressed_children": addressed,
+            "total_children": len(children),
+            "child_claim_ids": [
+                child.get("leaf_claim_id") for child in children
+                if child.get("leaf_claim_id")
+            ],
+            "child_counts": child_counts,
+            "evidence_link_ids": sorted({
+                str(link_id) for link_id in
+                assessment.get("evidence_link_ids") or [] if link_id
+            }),
+        })
+
+    selected_scope = {
+        "execution_complete": bool(
+            report.get("selected_scope_execution_complete")
+        ),
+        "automated_assessment_complete": bool(
+            report.get("selected_scope_assessment_complete")
+        ),
+        "positive_validation_achieved": bool(
+            report.get("selected_scope_positive_validation_achieved")
+        ),
+        "confidence_target_achieved": bool(
+            report.get("selected_scope_target_confidence_achieved")
+        ),
+    }
+    selected_scope["all_required_leaves_resolved_at_target_confidence"] = (
+        selected_scope["confidence_target_achieved"]
+        and aggregate_counts["unresolved"] == 0
+    )
+    strict_passed = bool(
+        report.get("strict_verification_passed")
+        if report.get("strict_verification_passed") is not None
+        else completion.get("strict_verification_passed")
+        if completion.get("strict_verification_passed") is not None
+        else completion.get("integrity_valid")
+    )
+    client_publishable = bool(
+        report.get("client_publishable")
+        if report.get("client_publishable") is not None
+        else completion.get("client_publishable")
+    )
+    return {
+        "schema_version": TERMINAL_SUMMARY_SCHEMA_VERSION,
+        "owner": "canonical_terminal_summary",
+        "run_id": report.get("run_id") or completion.get("run_id"),
+        "canonical_state_hash": report.get("canonical_state_hash"),
+        "canonical_state_schema_version": report.get(
+            "canonical_state_schema_version"
+        ),
+        "finalized_at_utc": report.get("finalized_at_utc"),
+        "audit_scope": report.get("audit_scope"),
+        "score_parent_family": primary.get("score_parent_family"),
+        "authoritative_inputs": [
+            "audit_scope",
+            "primary_score_parent_assessment.candidate_assessments",
+            "primary_score_parent_assessment.canonical_material_leaf_ledger",
+            "evidence_claim_links[consumed=true]",
+            "selected_scope_completion_fields",
+            "strict_verification_result",
+            "final_publication_state",
+        ],
+        "candidate_count": len(candidates),
+        "candidates": candidates,
+        "canonical_leaf_counts": aggregate_counts,
+        "canonical_consumed_evidence_links": {
+            "count": len(consumed_link_ids),
+            "evidence_link_ids": consumed_link_ids,
+        },
+        "evidence_judgments_consumed": len(consumed_link_ids),
+        "llm_judgments_consumed": len(llm_consumed_link_ids),
+        "llm_consumed_evidence_link_ids": llm_consumed_link_ids,
+        "selected_scope": selected_scope,
+        "publication": {
+            "state": report.get("publication_state"),
+            "valid_client_report_produced": bool(
+                report.get("client_report_valid")
+                if report.get("client_report_valid") is not None
+                else report.get("report_valid")
+            ),
+            "client_publishable": client_publishable,
+            "strict_verification_passed": strict_passed,
+        },
+        "whole_delfi": {
+            "assessment_complete": bool(
+                report.get("whole_delfi_assessment_complete")
+            ),
+            "status": (
+                "complete" if report.get("whole_delfi_assessment_complete")
+                else "not_assessed"
+            ),
+        },
+        "ranking_status": report.get("ranking_status") or "not_assessed",
+    }
+
+
+def write_terminal_summary_artifact(
+    outputs_dir: Path,
+    report: dict,
+    completion: dict,
+) -> dict:
+    """Persist the canonical object before rendering or verification."""
+    outputs_dir = Path(outputs_dir)
+    terminal_summary = build_terminal_summary(report, completion)
+    completion["terminal_summary"] = terminal_summary
+    completion["terminal_summary_artifact"] = (
+        "artifact://run/reports/terminal_summary.json"
+    )
+    completion.update({
+        "audit_scope": terminal_summary.get("audit_scope"),
+        "ranking_status": terminal_summary.get("ranking_status"),
+        "selected_scope_execution_complete": terminal_summary[
+            "selected_scope"
+        ]["execution_complete"],
+        "selected_scope_assessment_complete": terminal_summary[
+            "selected_scope"
+        ]["automated_assessment_complete"],
+        "selected_scope_positive_validation_achieved": terminal_summary[
+            "selected_scope"
+        ]["positive_validation_achieved"],
+        "selected_scope_target_confidence_achieved": terminal_summary[
+            "selected_scope"
+        ]["confidence_target_achieved"],
+        "client_report_valid": terminal_summary["publication"][
+            "valid_client_report_produced"
+        ],
+        "publication_state": terminal_summary["publication"]["state"],
+        "whole_delfi_assessment_complete": terminal_summary[
+            "whole_delfi"
+        ]["assessment_complete"],
+        "canonical_consumed_evidence_link_count": terminal_summary[
+            "canonical_consumed_evidence_links"
+        ]["count"],
+        "evidence_judgments_consumed": terminal_summary[
+            "evidence_judgments_consumed"
+        ],
+        "llm_judgments_consumed": terminal_summary[
+            "llm_judgments_consumed"
+        ],
+    })
+    _atomic_write_json(outputs_dir / "terminal_summary.json", terminal_summary)
+    return completion
 
 
 def build_run_completion(
@@ -9503,7 +9776,7 @@ def build_run_completion(
             int(row.get("llm_judgments_consumed") or 0) for row in candidate_score_validation
         ),
     }
-    return {
+    completion = {
         "schema_version": "2026-07-22.pipeline-completion-v4",
         "run_id": run_id,
         "integrity_valid": bool(integrity_valid),
@@ -9578,14 +9851,127 @@ def build_run_completion(
         "report": str(report_path),
         "exit_status": exit_status,
     }
+    return write_terminal_summary_artifact(outputs_dir, report, completion)
+
+
+def render_genomic_safety_terminal_summary(terminal_summary: dict) -> list[str]:
+    """Render the scoped console block without recalculating its values."""
+    yes_no = lambda value: "YES" if value else "NO"
+    verdict_display = {
+        "consistent_with_external_evidence": "CONSISTENT",
+        "potentially_inconsistent_with_external_evidence": (
+            "POTENTIALLY INCONSISTENT"
+        ),
+        "partially_consistent_with_external_evidence": (
+            "PARTIALLY CONSISTENT"
+        ),
+        "conflicts_with_external_evidence": "CONFLICTS",
+        "not_enough_external_evidence": "EVIDENCE INSUFFICIENT",
+        "not_externally_verified": "NOT EXTERNALLY VERIFIED",
+    }
+    publication = terminal_summary.get("publication") or {}
+    selected = terminal_summary.get("selected_scope") or {}
+    whole_delfi = terminal_summary.get("whole_delfi") or {}
+    consumed = terminal_summary.get(
+        "canonical_consumed_evidence_links"
+    ) or {}
+    lines = [
+        "=== GENOMIC-SAFETY COMPLETION SUMMARY ===",
+        f"Run ID: {terminal_summary.get('run_id')}",
+        f"Audit scope: {terminal_summary.get('audit_scope')}",
+        "Strict verification: "
+        + ("PASS" if publication.get("strict_verification_passed") else "FAIL"),
+    ]
+    for row in terminal_summary.get("candidates") or []:
+        counts = row.get("child_counts") or {}
+        lines.append(
+            f"{row.get('candidate_id')} {row.get('score_parent_id')}: "
+            f"{verdict_display.get(row.get('verdict'), str(row.get('verdict_label') or '').upper())}; "
+            f"addressed children={row.get('addressed_children', 0)}/"
+            f"{row.get('total_children', 0)}; "
+            f"supported={counts.get('supported', 0)}; "
+            f"weakened={counts.get('weakened', 0)}; "
+            f"contradicted={counts.get('contradicted', 0)}; "
+            f"unresolved={counts.get('unresolved', 0)}; "
+            "terminal evidence-insufficient="
+            f"{counts.get('terminal_evidence_insufficient', 0)}"
+        )
+    lines.extend([
+        "Selected-scope execution complete: "
+        + yes_no(selected.get("execution_complete")),
+        "Selected-scope automated assessment complete: "
+        + yes_no(selected.get("automated_assessment_complete")),
+        "Selected-scope positive validation achieved: "
+        + yes_no(selected.get("positive_validation_achieved")),
+        "Selected-scope confidence target achieved: "
+        + yes_no(selected.get("confidence_target_achieved")),
+        "All required leaves resolved at target confidence: "
+        + yes_no(
+            selected.get(
+                "all_required_leaves_resolved_at_target_confidence"
+            )
+        ),
+        "Valid client report produced: "
+        + yes_no(publication.get("valid_client_report_produced")),
+        "Client publishable: "
+        + yes_no(publication.get("client_publishable")),
+        "Publication state: "
+        + str(publication.get("state") or "unknown")
+        .replace("_", " ").upper(),
+        "Whole-DELFI assessment complete: "
+        + yes_no(whole_delfi.get("assessment_complete")),
+        "Ranking: "
+        + str(terminal_summary.get("ranking_status") or "not_assessed")
+        .replace("_", " ").upper(),
+        "Canonical consumed EvidenceClaimLinks: "
+        + str(consumed.get("count", 0)),
+        "Evidence judgments consumed: "
+        + str(terminal_summary.get("evidence_judgments_consumed", 0)),
+        "LLM judgments consumed: "
+        + str(terminal_summary.get("llm_judgments_consumed", 0)),
+    ])
+    return lines
 
 
 def write_run_completion(outputs_dir: Path, completion: dict):
     """Persist and print the one canonical terminal completion block."""
     outputs_dir = Path(outputs_dir)
     outputs_dir.mkdir(parents=True, exist_ok=True)
+    report = load_json_file(outputs_dir / "ranking_validation_report.json") or {}
+    completion = write_terminal_summary_artifact(
+        outputs_dir, report, completion
+    )
     completion_path = outputs_dir / "run_completion.json"
     completion_path.write_text(json.dumps(completion, indent=2, ensure_ascii=False), encoding="utf-8")
+    terminal_summary = completion["terminal_summary"]
+    if terminal_summary.get("audit_scope") == (
+        "genomic_safety_schema_parent_only"
+    ):
+        for line in render_genomic_safety_terminal_summary(terminal_summary):
+            print(line)
+        print(f"Runtime: {completion['runtime_seconds']:.3f}s")
+        print(
+            "Immutable run directory: "
+            f"{completion.get('persistent_run_directory')}"
+        )
+        print(
+            "Human-readable report: "
+            f"{completion.get('concise_markdown_report') or completion['report']}"
+        )
+        print(
+            "Detailed audit report: "
+            f"{completion.get('full_markdown_report') or 'not generated'}"
+        )
+        print(
+            "JSON report: "
+            f"{completion.get('json_report') or completion['report']}"
+        )
+        print(
+            "Terminal summary artifact: "
+            f"{completion.get('terminal_summary_artifact')}"
+        )
+        print(f"Exit status: {completion['exit_status']}")
+        return completion_path
     leaves = completion["required_score_leaves"]
     blocked = completion.get("blocked_leaves") or []
     blocked_text = "; ".join(

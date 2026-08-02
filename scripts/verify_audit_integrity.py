@@ -8693,6 +8693,223 @@ def markdown_artifact_semantics(markdown_path: Path):
         return None, text
 
 
+def verify_terminal_summary_artifact(
+    report: dict,
+    completion: dict,
+    terminal_summary: dict,
+    errors: list,
+):
+    """Reconcile the terminal owner against selected-scope canonical ledgers."""
+    if not isinstance(terminal_summary, dict) or not terminal_summary:
+        add_error(errors, "terminal summary artifact is missing or invalid")
+        return
+    if completion.get("terminal_summary") != terminal_summary:
+        add_error(errors, "run completion terminal summary does not match artifact")
+    if terminal_summary.get("owner") != "canonical_terminal_summary":
+        add_error(errors, "terminal summary has no canonical owner")
+    for field in ("run_id", "audit_scope", "ranking_status"):
+        if terminal_summary.get(field) != report.get(field):
+            add_error(errors, f"terminal summary mismatch for {field}")
+
+    publication = terminal_summary.get("publication") or {}
+    expected_client_valid = bool(
+        report.get("client_report_valid")
+        if report.get("client_report_valid") is not None
+        else report.get("report_valid")
+    )
+    publication_expectations = {
+        "state": report.get("publication_state"),
+        "valid_client_report_produced": expected_client_valid,
+        "client_publishable": bool(report.get("client_publishable")),
+        "strict_verification_passed": bool(
+            report.get("strict_verification_passed")
+        ),
+    }
+    for field, expected in publication_expectations.items():
+        if publication.get(field) != expected:
+            add_error(
+                errors, f"terminal summary publication mismatch for {field}"
+            )
+    if completion.get("client_publishable") != publication.get(
+        "client_publishable"
+    ):
+        add_error(errors, "run completion publication differs from terminal summary")
+    if completion.get("publication_state") != publication.get("state"):
+        add_error(errors, "run completion publication state differs from terminal summary")
+    if completion.get("strict_verification_passed") != publication.get(
+        "strict_verification_passed"
+    ):
+        add_error(errors, "run completion strict result differs from terminal summary")
+
+    selected = terminal_summary.get("selected_scope") or {}
+    selected_expectations = {
+        "execution_complete": bool(
+            report.get("selected_scope_execution_complete")
+        ),
+        "automated_assessment_complete": bool(
+            report.get("selected_scope_assessment_complete")
+        ),
+        "positive_validation_achieved": bool(
+            report.get("selected_scope_positive_validation_achieved")
+        ),
+        "confidence_target_achieved": bool(
+            report.get("selected_scope_target_confidence_achieved")
+        ),
+    }
+    for field, expected in selected_expectations.items():
+        if selected.get(field) != expected:
+            add_error(errors, f"terminal summary selected-scope mismatch for {field}")
+    completion_selected_fields = {
+        "selected_scope_execution_complete": "execution_complete",
+        "selected_scope_assessment_complete": "automated_assessment_complete",
+        "selected_scope_positive_validation_achieved": (
+            "positive_validation_achieved"
+        ),
+        "selected_scope_target_confidence_achieved": (
+            "confidence_target_achieved"
+        ),
+    }
+    for completion_field, summary_field in completion_selected_fields.items():
+        if completion.get(completion_field) != selected.get(summary_field):
+            add_error(
+                errors,
+                f"run completion mismatch for {completion_field}",
+            )
+
+    whole_delfi = terminal_summary.get("whole_delfi") or {}
+    expected_whole_delfi = bool(report.get("whole_delfi_assessment_complete"))
+    if whole_delfi.get("assessment_complete") != expected_whole_delfi:
+        add_error(errors, "terminal summary whole-DELFI completion mismatch")
+    if completion.get("whole_delfi_assessment_complete") != expected_whole_delfi:
+        add_error(errors, "run completion whole-DELFI completion mismatch")
+
+    consumed_links = [
+        link for link in report.get("evidence_claim_links") or []
+        if link.get("consumed") is True and link.get("evidence_link_id")
+    ]
+    expected_link_ids = sorted({
+        str(link.get("evidence_link_id")) for link in consumed_links
+    })
+    expected_llm_link_ids = sorted({
+        str(link.get("evidence_link_id")) for link in consumed_links
+        if "llm" in str(link.get("judgment_method") or "").lower()
+    })
+    consumed_summary = terminal_summary.get(
+        "canonical_consumed_evidence_links"
+    ) or {}
+    if consumed_summary.get("evidence_link_ids") != expected_link_ids:
+        add_error(errors, "terminal summary consumed evidence-link IDs mismatch")
+    if int(consumed_summary.get("count") or 0) != len(expected_link_ids):
+        add_error(errors, "terminal summary consumed evidence-link count mismatch")
+    if int(terminal_summary.get("evidence_judgments_consumed") or 0) != len(
+        expected_link_ids
+    ):
+        add_error(errors, "terminal summary reports zero or stale consumed judgments")
+    if int(terminal_summary.get("llm_judgments_consumed") or 0) != len(
+        expected_llm_link_ids
+    ):
+        add_error(errors, "terminal summary LLM judgment count mismatch")
+    if terminal_summary.get("llm_consumed_evidence_link_ids") != expected_llm_link_ids:
+        add_error(errors, "terminal summary LLM evidence-link IDs mismatch")
+    if completion.get("canonical_consumed_evidence_link_count") != len(
+        expected_link_ids
+    ):
+        add_error(errors, "run completion consumed evidence-link count mismatch")
+
+    primary = report.get("primary_score_parent_assessment") or {}
+    assessments = list(primary.get("candidate_assessments") or [])
+    leaf_ledger = list(primary.get("canonical_material_leaf_ledger") or [])
+    leaves_by_candidate = {}
+    for leaf in leaf_ledger:
+        leaves_by_candidate.setdefault(
+            str(leaf.get("candidate_id") or ""), []
+        ).append(leaf)
+    terminal_candidates = terminal_summary.get("candidates") or []
+    terminal_by_candidate = {
+        str(row.get("candidate_id") or ""): row
+        for row in terminal_candidates
+    }
+    expected_ids = [str(row.get("candidate_id") or "") for row in assessments]
+    if [str(row.get("candidate_id") or "") for row in terminal_candidates] != expected_ids:
+        add_error(errors, "terminal summary candidate scope/order mismatch")
+    terminal_insufficient = 0
+    for assessment in assessments:
+        candidate_id = str(assessment.get("candidate_id") or "")
+        terminal_row = terminal_by_candidate.get(candidate_id) or {}
+        children = leaves_by_candidate.get(candidate_id) or []
+        states = [str(child.get("state") or "") for child in children]
+        expected_counts = {
+            "supported": states.count("resolved_support"),
+            "weakened": states.count("resolved_weakening"),
+            "contradicted": states.count("resolved_contradiction"),
+            "terminal_evidence_insufficient": states.count(
+                "terminal_evidence_insufficient"
+            ),
+            "pending_automated_action": states.count(
+                "pending_automated_action"
+            ),
+            "technical_blocker": states.count("technical_blocker"),
+            "total": len(states),
+        }
+        expected_counts["unresolved"] = sum(
+            state not in {
+                "resolved_support", "resolved_weakening",
+                "resolved_contradiction",
+            }
+            for state in states
+        )
+        terminal_insufficient += expected_counts[
+            "terminal_evidence_insufficient"
+        ]
+        expected_addressed = (
+            expected_counts["supported"]
+            + expected_counts["weakened"]
+            + expected_counts["contradicted"]
+        )
+        if terminal_row.get("verdict") != assessment.get(
+            "score_consistency_verdict"
+        ):
+            add_error(errors, f"terminal summary verdict mismatch for {candidate_id}")
+        if terminal_row.get("score_parent_id") != assessment.get(
+            "score_parent_id"
+        ):
+            add_error(errors, f"terminal summary parent mismatch for {candidate_id}")
+        if int(terminal_row.get("addressed_children") or 0) != expected_addressed:
+            add_error(errors, f"terminal summary addressed count mismatch for {candidate_id}")
+        if int(terminal_row.get("total_children") or 0) != len(children):
+            add_error(errors, f"terminal summary child denominator mismatch for {candidate_id}")
+        if terminal_row.get("child_counts") != expected_counts:
+            add_error(errors, f"terminal summary child-state counts mismatch for {candidate_id}")
+        if report.get("audit_scope") == "genomic_safety_schema_parent_only" and (
+            len(children) != 3 or int(terminal_row.get("total_children") or 0) != 3
+        ):
+            add_error(
+                errors,
+                f"terminal summary uses a non-three-child denominator for {candidate_id}",
+            )
+    if terminal_summary.get("candidate_count") != len(assessments):
+        add_error(errors, "terminal summary candidate count mismatch")
+    if terminal_insufficient and selected.get("confidence_target_achieved"):
+        add_error(
+            errors,
+            "terminal summary claims target confidence with an insufficient leaf",
+        )
+    expected_all_target = bool(
+        selected.get("confidence_target_achieved")
+        and not any(
+            str(leaf.get("state") or "") not in {
+                "resolved_support", "resolved_weakening",
+                "resolved_contradiction",
+            }
+            for leaf in leaf_ledger
+        )
+    )
+    if selected.get(
+        "all_required_leaves_resolved_at_target_confidence"
+    ) != expected_all_target:
+        add_error(errors, "terminal summary target-confidence completion mismatch")
+
+
 def verify_finalization_artifacts(
     report_json_path: Path,
     concise_markdown_path: Path,
@@ -8707,6 +8924,11 @@ def verify_finalization_artifacts(
     report = read_json(Path(report_json_path))
     completion = read_json(Path(completion_path))
     sidecar = read_json(Path(sidecar_path))
+    terminal_summary_path = Path(completion_path).parent / "terminal_summary.json"
+    terminal_summary = (
+        read_json(terminal_summary_path)
+        if terminal_summary_path.exists() else {}
+    )
     concise_semantics, concise_text = markdown_artifact_semantics(concise_markdown_path)
     full_semantics, full_text = markdown_artifact_semantics(full_markdown_path)
     if concise_semantics is None:
@@ -8760,6 +8982,10 @@ def verify_finalization_artifacts(
         add_error(errors, "concise Markdown publication wording contradicts JSON")
     if concise_semantics != full_semantics:
         add_error(errors, "concise and full Markdown semantic envelopes differ")
+    if report.get("audit_scope") == "genomic_safety_schema_parent_only":
+        verify_terminal_summary_artifact(
+            report, completion, terminal_summary, errors
+        )
     layout_path = Path(report_json_path).parent.parent / "run_layout.json"
     if layout_path.exists():
         layout = read_json(layout_path)
@@ -8801,6 +9027,7 @@ def verify_finalization_artifacts(
             json.dumps(report, ensure_ascii=False),
             json.dumps(completion, ensure_ascii=False),
             json.dumps(sidecar, ensure_ascii=False),
+            json.dumps(terminal_summary, ensure_ascii=False),
             concise_text,
             full_text,
         )
@@ -8820,6 +9047,15 @@ def verify_finalization_artifacts(
             add_error(errors, f"run completion {field} artifact hash mismatch")
     if completion_hashes.get("markdown") != actual_hashes["full_markdown"]:
         add_error(errors, "run completion markdown artifact hash mismatch")
+    if report.get("audit_scope") == "genomic_safety_schema_parent_only":
+        actual_terminal_hash = (
+            sha256_file(terminal_summary_path)
+            if terminal_summary_path.exists() else None
+        )
+        if not completion_hashes.get("terminal_summary"):
+            add_error(errors, "run completion missing terminal summary artifact hash")
+        elif completion_hashes.get("terminal_summary") != actual_terminal_hash:
+            add_error(errors, "run completion terminal summary artifact hash mismatch")
 
     sidecar_hashes = {
         "report_json_sha256": actual_hashes["report_json"],
@@ -8979,6 +9215,34 @@ def main(argv=None):
 
     try:
         errors = verify(report_json_path, markdown_path, artifacts_dir, strict=args.strict)
+        report_dir = report_json_path.parent
+        completion_path = report_dir / "run_completion.json"
+        terminal_summary_path = report_dir / "terminal_summary.json"
+        full_markdown_path = report_dir / "ranking_validation_report_full.md"
+        sidecar_candidates = [
+            report_dir / "audit_integrity_verification.json",
+            report_dir.parent / "verification" / "audit_integrity_verification.json",
+        ]
+        sidecar_path = next(
+            (path for path in sidecar_candidates if path.exists()), None
+        )
+        if (
+            terminal_summary_path.exists()
+            and completion_path.exists()
+            and full_markdown_path.exists()
+            and sidecar_path is not None
+        ):
+            errors.extend(verify_finalization_artifacts(
+                report_json_path,
+                report_dir / "ranking_validation_report.md",
+                full_markdown_path,
+                completion_path,
+                sidecar_path,
+                strict=False,
+            ))
+        errors = list(dict.fromkeys(errors))
+        if errors and args.strict:
+            raise AuditIntegrityError("\n".join(errors))
     except AuditIntegrityError as exc:
         print("AUDIT INTEGRITY FAILED", file=sys.stderr)
         print_verified_paths(stream=sys.stderr)
