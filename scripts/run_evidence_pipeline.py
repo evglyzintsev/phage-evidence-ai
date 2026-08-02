@@ -4115,8 +4115,54 @@ def llm_triage_ambiguity_type(record):
     return None
 
 
+def deterministic_triage_terminal_fate(record):
+    """Close identity/domain cases before they can enter the LLM queue."""
+    screen = record.get("pre_pdf_screen") or {}
+    source_text = " ".join(
+        str(record.get(field) or "").lower()
+        for field in ("title", "abstract", "snippet", "full_text")
+    )
+    existing_fate = str(
+        record.get("automated_final_fate")
+        or record.get("fresh_record_fate")
+        or record.get("terminal_fate")
+        or ""
+    )
+    if existing_fate in {
+        "rejected_wrong_identity", "rejected_wrong_domain",
+        "accepted_context_only", "rejected_insufficient_claim_relevance",
+        "rejected_unreliable_or_low_quality",
+    }:
+        return existing_fate
+    t7_tool_component = bool(
+        str(record.get("candidate_id") or "").lower() == "t7"
+        and any(marker in source_text for marker in (
+            "expression vector", "heterologous holin",
+            "promoter derived from gene 10", "bl21 de3", "bl21(de3)",
+            "t7select",
+        ))
+    )
+    if (
+        screen.get("source_is_tool_component")
+        or screen.get("source_is_component_or_family")
+        or reference_identity.source_is_tool_or_component_text(source_text)
+        or t7_tool_component
+    ):
+        return "rejected_wrong_identity"
+    if screen.get("metadata_identity_pass") is False:
+        return "rejected_wrong_identity"
+    if screen.get("domain_pass") is False:
+        return "rejected_wrong_domain"
+    if screen.get("directness_pass") is False:
+        return "accepted_context_only"
+    return None
+
+
 def llm_triage_record_eligible(record):
-    return llm_triage_ambiguity_type(record) is not None
+    return bool(
+        deterministic_triage_terminal_fate(record) is None
+        and llm_triage_ambiguity_type(record) is not None
+    )
 
 
 def llm_triage_route_after_decision(decision):
@@ -4250,12 +4296,58 @@ def validate_llm_triage_result(data):
         and normalized["recommended_automated_action"] != "none"
     ):
         raise ValueError("terminal judgment cannot retain a recommended action")
+    normalization_reason = None
+    if decision == "accepted_resolving_evidence":
+        invalid_resolving_fields = []
+        if normalized["candidate_identity_applicability"] != "exact_candidate":
+            invalid_resolving_fields.append("candidate_identity_applicability")
+        if normalized["target_claim_applicability"] != "direct":
+            invalid_resolving_fields.append("target_claim_applicability")
+        if normalized["passage_sufficiency"] != "sufficient":
+            invalid_resolving_fields.append("passage_sufficiency")
+        if normalized["experimental_system_relevance"] != "natural_candidate":
+            invalid_resolving_fields.append("experimental_system_relevance")
+        if normalized["evidence_direction"] not in {
+            "supports", "weakens", "contradicts",
+        }:
+            invalid_resolving_fields.append("evidence_direction")
+        if normalized["confidence_strength"] == "low":
+            invalid_resolving_fields.append("confidence_strength")
+        if invalid_resolving_fields:
+            if (
+                normalized["candidate_identity_applicability"] == "not_candidate"
+                or normalized["experimental_system_relevance"] in {
+                    "method_or_reagent", "engineered_derivative",
+                }
+            ):
+                decision = "rejected_wrong_identity"
+            elif normalized["target_claim_applicability"] == "wrong_domain":
+                decision = "rejected_wrong_domain"
+            elif (
+                normalized["target_claim_applicability"] == "context_only"
+                or normalized["candidate_identity_applicability"] == "related_candidate"
+            ):
+                decision = "accepted_context_only"
+            elif normalized["passage_sufficiency"] == "requires_full_text":
+                decision = "terminal_unavailable_fulltext"
+            elif normalized["confidence_strength"] == "low":
+                decision = "rejected_unreliable_or_low_quality"
+            else:
+                decision = "rejected_insufficient_claim_relevance"
+            normalization_reason = (
+                "accepted_resolving_evidence normalized to a nonresolving "
+                "automated fate because these fields were incompatible: "
+                + ", ".join(invalid_resolving_fields)
+            )
+            normalized["recommended_automated_action"] = "none"
+            data = {**data, "another_automated_action_could_help": False}
     return {
         **normalized,
         "decision": decision,
         "final_fate": decision,
         "reason": str(data.get("reason") or "LLM triage returned no reason")[:1000],
         "another_automated_action_could_help": data["another_automated_action_could_help"],
+        "semantic_normalization_reason": normalization_reason,
     }
 
 
@@ -4331,6 +4423,13 @@ def call_llm_borderline_triage(args, record):
 
 def llm_triage_trace_item(record, result=None, skip_reason=None):
     screen = record.get("pre_pdf_screen") or {}
+    deterministic_fate = deterministic_triage_terminal_fate(record)
+    if deterministic_fate:
+        result = None
+        skip_reason = (
+            "deterministic_terminal_fate_before_llm_eligibility:"
+            f"{deterministic_fate}"
+        )
     decision = result.get("decision") if result else None
     route_after_triage = (
         llm_triage_route_after_decision(decision)
@@ -4398,6 +4497,11 @@ def llm_triage_trace_item(record, result=None, skip_reason=None):
         "attempt_ids": list(result.get("attempt_ids") or []) if result else [],
         "attempt_statuses": list(result.get("attempt_statuses") or []) if result else [],
         "expected_confidence_gain": record.get("expected_confidence_gain", screen.get("expected_confidence_gain")),
+        "llm_judgment": {
+            "scientifically_appropriate": deterministic_fate is None,
+            "executed": bool(result and (result.get("attempt_ids") or result.get("cache_hit"))),
+        },
+        "deterministic_terminal_fate": deterministic_fate,
     }
 
 
@@ -8198,6 +8302,9 @@ def write_report_verification_status(outputs_dir: Path, validated: bool, errors:
         report["integrity_valid"] = structural_valid
         report["report_validated_by_strict_verifier"] = structural_valid
         report["report_valid"] = structural_valid
+        report["strict_verification_requested"] = bool(strict)
+        report["strict_verification_executed"] = True
+        report["strict_verification_passed"] = structural_valid
         report["publication_state"] = (
             "customer_ready" if structural_valid and client_publishable else
             "structurally_valid_draft" if structural_valid else

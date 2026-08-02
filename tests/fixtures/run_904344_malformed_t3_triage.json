@@ -1,0 +1,12 @@
+{
+  "candidate_identity_applicability": "not_candidate",
+  "target_claim_applicability": "uncertain",
+  "evidence_direction": "contradicts",
+  "passage_sufficiency": "insufficient",
+  "experimental_system_relevance": "uncertain",
+  "confidence_strength": "low",
+  "reason": "The record does not establish candidate-specific lifecycle behaviour.",
+  "another_automated_action_could_help": false,
+  "recommended_automated_action": "none",
+  "final_fate": "accepted_resolving_evidence"
+}

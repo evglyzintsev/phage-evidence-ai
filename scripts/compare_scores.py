@@ -10732,6 +10732,75 @@ def apply_routing_integrity_fail_closed(final):
     return integrity
 
 
+def normalize_archived_llm_triage_item(item):
+    """Normalize mutually incompatible structured triage fields."""
+    structured = item.get("structured_adjudication") or {}
+    if item.get("llm_triage_decision") != "accepted_resolving_evidence":
+        return item
+    if not structured:
+        # Legacy traces did not serialize the structured response. Their
+        # downstream deterministic re-audit remains the only semantic owner.
+        return item
+    incompatible = []
+    if structured.get("candidate_identity_applicability") != "exact_candidate":
+        incompatible.append("candidate_identity_applicability")
+    if structured.get("target_claim_applicability") != "direct":
+        incompatible.append("target_claim_applicability")
+    if structured.get("passage_sufficiency") != "sufficient":
+        incompatible.append("passage_sufficiency")
+    if structured.get("experimental_system_relevance") != "natural_candidate":
+        incompatible.append("experimental_system_relevance")
+    if structured.get("evidence_direction") not in {
+        "supports", "weakens", "contradicts",
+    }:
+        incompatible.append("evidence_direction")
+    if structured.get("confidence_strength") == "low":
+        incompatible.append("confidence_strength")
+    if not incompatible:
+        return item
+    if (
+        structured.get("candidate_identity_applicability") == "not_candidate"
+        or structured.get("experimental_system_relevance") in {
+            "method_or_reagent", "engineered_derivative",
+        }
+    ):
+        fate = "rejected_wrong_identity"
+    elif structured.get("target_claim_applicability") == "wrong_domain":
+        fate = "rejected_wrong_domain"
+    elif (
+        structured.get("target_claim_applicability") == "context_only"
+        or structured.get("candidate_identity_applicability") == "related_candidate"
+    ):
+        fate = "accepted_context_only"
+    elif structured.get("passage_sufficiency") == "requires_full_text":
+        fate = "terminal_unavailable_fulltext"
+    elif structured.get("confidence_strength") == "low":
+        fate = "rejected_unreliable_or_low_quality"
+    else:
+        fate = "rejected_insufficient_claim_relevance"
+    structured.update({
+        "final_fate": fate,
+        "another_automated_action_could_help": False,
+        "recommended_automated_action": "none",
+    })
+    item.update({
+        "llm_triage_decision": fate,
+        "decision": fate,
+        "structured_adjudication": structured,
+        "semantic_normalization_reason": (
+            "incompatible accepted_resolving_evidence fields: "
+            + ", ".join(incompatible)
+        ),
+        "route_after_triage": (
+            "context_only" if fate == "accepted_context_only" else
+            "terminal_limitation" if fate == "terminal_unavailable_fulltext" else
+            "rejected"
+        ),
+        "requires_deterministic_reaudit": False,
+    })
+    return item
+
+
 def build_llm_triage_trace_artifact(final):
     outputs_dir = Path(final.get("outputs_dir")) if final.get("outputs_dir") else None
     pipeline_run = load_json_if_exists(outputs_dir / "evidence_pipeline_run.json", {}) if outputs_dir else {}
@@ -10754,7 +10823,7 @@ def build_llm_triage_trace_artifact(final):
             normalized_item = {**item, "iteration_number": iteration}
             normalized_item.setdefault("llm_triage_decision", normalized_item.get("decision"))
             normalized_item.setdefault("llm_triage_reason", normalized_item.get("reason"))
-            items.append(normalized_item)
+            items.append(normalize_archived_llm_triage_item(normalized_item))
 
     post_trace = final.get("post_fulltext_candidate_trace") or {}
     post_records = post_trace.get("records") or []
@@ -10770,6 +10839,45 @@ def build_llm_triage_trace_artifact(final):
             route_after_triage = "rejected"
         terminal_result = item.get("terminal_result")
         deterministic_reaudit = post_by_claim_title.get((item.get("claim_id"), normalize_source_text(item.get("title"))))
+        deterministic_terminal_fate = str(
+            (deterministic_reaudit or {}).get("terminal_fate")
+            or (deterministic_reaudit or {}).get("evidence_terminal_fate")
+            or ""
+        )
+        if deterministic_terminal_fate in {
+            "rejected_wrong_identity", "rejected_wrong_domain",
+            "accepted_context_only", "rejected_insufficient_claim_relevance",
+            "rejected_unreliable_or_low_quality",
+        }:
+            old_attempt_ids = list(item.get("attempt_ids") or [])
+            item["superseded_execution_history"] = {
+                "llm_status": item.get("llm_status"),
+                "llm_triage_decision": item.get("llm_triage_decision"),
+                "live_call_id": item.get("live_call_id"),
+                "attempt_ids": old_attempt_ids,
+                "attempt_statuses": list(item.get("attempt_statuses") or []),
+                "reason": (
+                    "historical attempt superseded by deterministic terminal "
+                    "identity/domain reconciliation"
+                ),
+            }
+            item.update({
+                "llm_triage_decision": None,
+                "structured_adjudication": None,
+                "llm_status": "superseded_by_deterministic_terminal_rejection",
+                "live_call_attempted": False,
+                "live_call_id": None,
+                "attempt_ids": [],
+                "attempt_statuses": [],
+                "route_after_triage": "deterministic_route_preserved",
+                "requires_deterministic_reaudit": False,
+                "llm_judgment": {
+                    "scientifically_appropriate": False,
+                    "executed": False,
+                },
+                "deterministic_terminal_fate": deterministic_terminal_fate,
+            })
+            route_after_triage = "deterministic_route_preserved"
         if route_after_triage == "candidate_for_reaudit":
             terminal_result = {
                 "resolving_evidence": "accepted_resolving_evidence",
@@ -10787,6 +10895,12 @@ def build_llm_triage_trace_artifact(final):
             "technical_failure",
         }:
             terminal_result = route_after_triage
+        if deterministic_terminal_fate in {
+            "rejected_wrong_identity", "rejected_wrong_domain",
+            "accepted_context_only", "rejected_insufficient_claim_relevance",
+            "rejected_unreliable_or_low_quality",
+        }:
+            terminal_result = deterministic_terminal_fate
         item["route_after_triage"] = route_after_triage
         item["terminal_result"] = terminal_result
         item["final_route"] = terminal_result or route_after_triage
@@ -10841,8 +10955,28 @@ def build_llm_triage_trace_artifact(final):
     if not runtime_stage_present:
         candidates = len(post_records)
     planned = sum(int(phase.get("llm_triage_calls_planned") or 0) for phase in phases_by_iteration.values())
-    attempted = sum(int(phase.get("llm_triage_calls_attempted") or 0) for phase in phases_by_iteration.values())
+    attempted = sum(
+        len(item.get("attempt_ids") or [])
+        + len(
+            (item.get("superseded_execution_history") or {}).get(
+                "attempt_ids"
+            ) or []
+        )
+        for item in items
+    )
+    if attempted == 0:
+        attempted = sum(
+            int(phase.get("llm_triage_calls_attempted") or 0)
+            for phase in phases_by_iteration.values()
+        )
     successful_items = [item for item in items if item.get("llm_status") == "ok"]
+    deterministic_resolutions = sum(
+        1 for item in items if item.get("superseded_execution_history")
+    )
+    superseded_attempts = sum(
+        len((item.get("superseded_execution_history") or {}).get("attempt_ids") or [])
+        for item in items
+    )
     if attempted > 0 and not successful_items:
         # A failed/timeout triage call still has a terminal routing outcome;
         # it cannot leave evidence pending or alter confidence.
@@ -10939,6 +11073,13 @@ def build_llm_triage_trace_artifact(final):
             "triage_wording": triage_wording,
             "final_judge_wording": final_judge_wording,
             "confidence_delta_allowed": False,
+            "evidence_items_planned": planned,
+            "http_attempts_including_retries": attempted,
+            "transport_parse_successes": len(successful_items),
+            "routing_decisions_accepted": len(successful_items),
+            "technical_failures": max(0, attempted - len(successful_items) - superseded_attempts),
+            "records_ultimately_resolved_deterministically": deterministic_resolutions,
+            "superseded_http_attempts": superseded_attempts,
         },
         "items": items,
     }
@@ -11142,6 +11283,18 @@ def build_llm_event_ledger(final):
         for attempt_id in screen.get("attempt_ids") or []
         if attempt_id
     }
+    triage_by_attempt_id = {}
+    superseded_triage_attempt_ids = set()
+    for triage_item in (final.get("llm_triage_trace") or {}).get("items") or []:
+        active_ids = list(triage_item.get("attempt_ids") or [])
+        history_ids = list(
+            (triage_item.get("superseded_execution_history") or {}).get(
+                "attempt_ids"
+            ) or []
+        )
+        for attempt_id in active_ids + history_ids:
+            triage_by_attempt_id[str(attempt_id)] = triage_item
+        superseded_triage_attempt_ids.update(str(value) for value in history_ids)
 
     # Query slots are the durable consumer of a replanner proposal.  Include
     # historical iteration snapshots because the terminal plan intentionally
@@ -11229,6 +11382,7 @@ def build_llm_event_ledger(final):
         })
     for attempt in actual_attempts:
         status = str(attempt.get("status") or "")
+        attempt_id = str(attempt.get("call_id") or "")
         screen = screening_by_attempt_id.get(str(attempt.get("call_id"))) or {}
         transport_succeeded = bool(
             attempt.get("transport_succeeded")
@@ -11257,6 +11411,17 @@ def build_llm_event_ledger(final):
             scientific_judgment_accepted and durable_consumer
         )
         stage = attempt.get("stage") or "final_judge"
+        triage_item = triage_by_attempt_id.get(attempt_id) or {}
+        superseded_history = bool(
+            stage == "borderline_triage"
+            and attempt_id in superseded_triage_attempt_ids
+        )
+        routing_decision_accepted = bool(
+            stage == "borderline_triage"
+            and not superseded_history
+            and triage_item.get("llm_status") == "ok"
+            and triage_item.get("llm_triage_decision")
+        )
         proposal_result = attempt.get("structured_result") or {}
         if not proposal_result and outputs_dir and attempt.get("cache_key"):
             cache_digest = str(attempt.get("cache_key")).removeprefix(
@@ -11314,7 +11479,11 @@ def build_llm_event_ledger(final):
             # Compatibility field: for the final scientific judge, success
             # means a scientifically accepted judgment with a durable claim
             # consumer. Transport and parsing have their own explicit fields.
-            "succeeded": routing_succeeded if stage == "query_replanner" else scientific_work_completed,
+            "succeeded": (
+                routing_succeeded if stage == "query_replanner" else
+                routing_decision_accepted if stage == "borderline_triage" else
+                scientific_work_completed
+            ),
             "transport_succeeded": transport_succeeded,
             "structured_output_parsed": structured_output_parsed,
             "scientific_judgment_accepted": scientific_judgment_accepted,
@@ -11328,9 +11497,22 @@ def build_llm_event_ledger(final):
                 or ("rejected_non_audited_candidate" if not in_audit_scope else None)
             ),
             "in_audit_scope": in_audit_scope,
-            "failed": bool(attempt.get("technical_failure")),
+            "failed": bool(
+                attempt.get("technical_failure") and not superseded_history
+            ),
             "timeout": bool(attempt.get("timeout")),
-            "parse_failure": bool(attempt.get("parse_failure")),
+            "parse_failure": bool(
+                attempt.get("parse_failure") and not superseded_history
+            ),
+            "historical_technical_failure": bool(
+                attempt.get("technical_failure") and superseded_history
+            ),
+            "historical_parse_failure": bool(
+                attempt.get("parse_failure") and superseded_history
+            ),
+            "superseded_execution_history": superseded_history,
+            "active_for_operation_accounting": not superseded_history,
+            "routing_decision_accepted": routing_decision_accepted,
             "cached": False,
             "run_reuse": False,
             "live": True,
@@ -11579,6 +11761,14 @@ def build_llm_event_ledger(final):
             "scientific_judgments_accepted": sum(int(bool(event.get("scientific_judgment_accepted"))) for event in events),
             "durable_consumers": sum(int(bool(event.get("durable_consumer"))) for event in events),
             "scientific_work_completed": sum(int(bool(event.get("scientific_work_completed"))) for event in events),
+            "historical_technical_failures": sum(int(bool(event.get("historical_technical_failure"))) for event in events),
+            "historical_parse_failures": sum(int(bool(event.get("historical_parse_failure"))) for event in events),
+            "routing_decisions_accepted": sum(int(bool(event.get("routing_decision_accepted"))) for event in events),
+            "records_resolved_deterministically": sum(
+                1
+                for item in (final.get("llm_triage_trace") or {}).get("items") or []
+                if item.get("superseded_execution_history")
+            ),
         },
     }
 
@@ -14708,6 +14898,7 @@ def reconcile_route_query_scope_from_plan(phages, accounting, outputs_dir=None):
     generated_ids = set(accounting.get("current_generated_slot_ids") or [])
     executed_ids = set(accounting.get("current_executed_slot_ids") or [])
     semantic_duplicate_suppressions = {}
+    terminal_slot_reasons = {}
     if outputs_dir:
         metadata_dir = Path(outputs_dir) / "targeted_fetch_metadata"
         for metadata_path in sorted(metadata_dir.glob("*_iter*.json")):
@@ -14778,6 +14969,9 @@ def reconcile_route_query_scope_from_plan(phages, accounting, outputs_dir=None):
                     if link.get("evidence_link_id")
                 })
                 for slot_id in sorted(obsolete_after_resolution):
+                    terminal_slot_reasons[slot_id] = (
+                        "obsolete_after_resolving_evidence_consumed"
+                    )
                     if slot_id in existing_terminalized:
                         continue
                     action_terminalizations.append({
@@ -14983,6 +15177,28 @@ def reconcile_route_query_scope_from_plan(phages, accounting, outputs_dir=None):
             phage["external_validation"]["score_vs_literature_verdict"] = refreshed_candidate_verdict
             phage["external_validation"]["score_parent_verdicts"] = refreshed_parent_verdicts
 
+    # The query slot is the canonical lifecycle owner for its child actions.
+    # Project terminality into the accounting trace once, before any operation
+    # ledger or report view is built.
+    for slot in accounting.get("query_slot_records") or []:
+        slot_id = slot.get("slot_id")
+        reason = terminal_slot_reasons.get(slot_id)
+        if not reason:
+            continue
+        slot["terminal"] = True
+        slot["terminal_state"] = "superseded"
+        slot["terminal_reason"] = reason
+        for trace in slot.get("action_result_trace") or []:
+            if not isinstance(trace, dict):
+                continue
+            trace.update({
+                "status": "superseded",
+                "result_status": "superseded_after_resolving_evidence",
+                "terminal": True,
+                "terminal_state": "superseded",
+                "terminal_reason": reason,
+            })
+
 
 def synchronize_final_score_projections(final, phages, pairwise_matrix=None):
     """Regenerate final score views from the post-controller leaf owner."""
@@ -15177,6 +15393,7 @@ def build_operation_execution_ledger(final):
     llm_stages = llm_usage.get("stages") or {}
     final_judge_stage = llm_stages.get("final_judge") or llm_stages.get("finalist_judge") or {}
     triage_stage = llm_stages.get("borderline_triage") or {}
+    llm_event_totals = (final.get("llm_event_ledger") or {}).get("totals") or {}
     replanner_stage = llm_stages.get("query_replanner") or {}
     replanner_events = [
         event
@@ -15341,7 +15558,10 @@ def build_operation_execution_ledger(final):
             planned=triage_planned > 0,
             executed=triage_executed > 0,
             succeeded=triage_executed > 0 and triage_succeeded > 0,
-            achieved_target=triage_succeeded > 0,
+            achieved_target=bool(
+                triage_succeeded > 0
+                or int(llm_event_totals.get("records_resolved_deterministically") or 0) > 0
+            ),
             skipped_reason=summary.get("llm_triage_skip_reason") if triage_executed == 0 else None,
             actuals={
                 "planned_calls": triage_planned,
@@ -15349,6 +15569,14 @@ def build_operation_execution_ledger(final):
                 "succeeded_calls": triage_succeeded,
                 "failed_calls": int(triage_stage.get("failed_calls") or 0),
                 "timeout_calls": int(triage_stage.get("timeout_calls") or 0),
+                "evidence_items_planned": triage_planned,
+                "http_attempts_including_retries": triage_executed,
+                "transport_successes": int(triage_stage.get("transport_succeeded") or 0),
+                "structured_output_parse_successes": int(triage_stage.get("structured_output_parsed") or 0),
+                "routing_decisions_accepted": int(llm_event_totals.get("routing_decisions_accepted") or 0),
+                "technical_failures": int(triage_stage.get("failed_calls") or 0),
+                "historical_superseded_technical_failures": int(llm_event_totals.get("historical_technical_failures") or 0),
+                "records_ultimately_resolved_deterministically": int(llm_event_totals.get("records_resolved_deterministically") or 0),
                 "decision_effect": "routing_only_no_confidence_delta",
             },
         ),
@@ -15623,10 +15851,13 @@ def build_operation_execution_ledger(final):
             result_status = str(trace.get("result_status") or "")
             terminal_reason = trace.get("terminal_reason") or trace.get("reason")
             terminal_result_statuses = {
-                "success", "completed", "successful_zero_result", "skipped",
+                "success", "completed", "successful_with_results",
+                "successful_zero_result", "skipped",
                 "capability_blocker", "timeout", "http_failure",
                 "backend_failure", "malformed_payload", "rate_limited",
                 "nonzero_exit", "blocked_backend_failure",
+                "superseded_after_resolving_evidence",
+                "cancelled_with_parent_slot", "skipped_semantic_duplicate",
             }
             scientific_actions[action_id] = {
                 "action_id": action_id,
@@ -27478,7 +27709,25 @@ def report_semantic_snapshot(final):
             "audit_complete": execution_complete,
             "external_validation_achieved": positive_validation,
             "client_publishable": bool(final.get("client_publishable")),
-            "target_confidence_achieved": scientific_complete,
+            "target_confidence_achieved": bool(
+                final.get("target_confidence_achieved")
+            ),
+            "selected_scope_execution_complete": bool(
+                final.get("selected_scope_execution_complete")
+            ),
+            "selected_scope_assessment_complete": bool(
+                final.get("selected_scope_assessment_complete")
+            ),
+            "selected_scope_positive_validation_achieved": bool(
+                final.get("selected_scope_positive_validation_achieved")
+            ),
+            "selected_scope_target_confidence_achieved": bool(
+                final.get("selected_scope_target_confidence_achieved")
+            ),
+            "client_report_valid": bool(final.get("client_report_valid")),
+            "whole_delfi_assessment_complete": bool(
+                final.get("whole_delfi_assessment_complete")
+            ),
             "unresolved_required_claim_count": int(
                 counts.get("pending_automated_action", 0)
                 + counts.get("terminal_evidence_insufficient", 0)
@@ -27842,6 +28091,21 @@ def build_genomic_safety_scope_projection(phages):
         parent = parents.get(parent_id) or {}
         child_ids = list(parent.get("direct_leaf_claim_ids") or [])
         leaf_rows = list(parent.get("canonical_material_leaf_ledger") or [])
+        target_confidence = float(
+            parent.get("classification_target") or CUSTOMER_GRADE_THRESHOLD
+        )
+        required_leaf_confidence_targets_achieved = bool(leaf_rows) and all(
+            row.get("state") in {
+                "resolved_support", "resolved_weakening",
+                "resolved_contradiction",
+            }
+            and max(
+                (float(value or 0.0) for value in
+                 (row.get("directional_confidence") or {}).values()),
+                default=0.0,
+            ) >= target_confidence
+            for row in leaf_rows
+        )
         scoped_leaf_rows.extend(leaf_rows)
         coverage = dict(parent.get("material_claim_coverage") or {})
         addressed = int(coverage.get("addressed") or sum(
@@ -27882,6 +28146,10 @@ def build_genomic_safety_scope_projection(phages):
                 parent.get("scientific_validation_complete")
             ),
             "execution_complete": bool(parent.get("execution_complete")),
+            "required_leaf_confidence_target": target_confidence,
+            "required_leaf_confidence_targets_achieved": (
+                required_leaf_confidence_targets_achieved
+            ),
             "supported_claim_ids": list(parent.get("supported_claim_ids") or []),
             "weakened_claim_ids": list(parent.get("weakened_claim_ids") or []),
             "contradicted_claim_ids": list(
@@ -27916,6 +28184,12 @@ def build_genomic_safety_scope_projection(phages):
         ),
         "all_execution_complete": bool(assessments) and all(
             row["execution_complete"] for row in assessments
+        ),
+        "all_required_leaf_confidence_targets_achieved": bool(
+            assessments
+        ) and all(
+            row["required_leaf_confidence_targets_achieved"]
+            for row in assessments
         ),
         "whole_delfi_output_validation_claimed": False,
     }
@@ -29118,6 +29392,11 @@ def generate_report(
         scoped_scientific_complete = bool(
             scoped_projection.get("all_external_assessments_complete")
         )
+        scoped_target_confidence_achieved = bool(
+            scoped_projection.get(
+                "all_required_leaf_confidence_targets_achieved"
+            )
+        )
         # A terminal evidence limitation is still a completed autonomous
         # client assessment.  It is not positive validation, but it must not
         # be demoted to a developer-only queue merely because no resolving
@@ -29125,7 +29404,9 @@ def generate_report(
         final["execution_complete"] = scoped_execution_complete
         final["audit_complete"] = scoped_execution_complete
         final["scientific_validation_complete"] = scoped_scientific_complete
-        final["target_confidence_achieved"] = scoped_scientific_complete
+        final["target_confidence_achieved"] = (
+            scoped_target_confidence_achieved
+        )
         final["external_validation_achieved"] = bool(
             scoped_projection.get("candidate_assessments")
         ) and all(
@@ -29133,6 +29414,18 @@ def generate_report(
             for row in scoped_projection.get("candidate_assessments") or []
         )
         final["client_publishable"] = scoped_execution_complete
+        final.update({
+            "selected_scope_execution_complete": scoped_execution_complete,
+            "selected_scope_assessment_complete": scoped_scientific_complete,
+            "selected_scope_positive_validation_achieved": final[
+                "external_validation_achieved"
+            ],
+            "selected_scope_target_confidence_achieved": (
+                scoped_target_confidence_achieved
+            ),
+            "client_report_valid": scoped_execution_complete,
+            "whole_delfi_assessment_complete": False,
+        })
         final["report_audience"] = (
             final.get("requested_report_audience", report_audience)
             if scoped_execution_complete else "developer"
@@ -29156,7 +29449,19 @@ def generate_report(
                     "candidate_assessments"
                 ) or []
             ),
-            "target_confidence_achieved": scoped_scientific_complete,
+            "target_confidence_achieved": (
+                scoped_target_confidence_achieved
+            ),
+            "selected_scope_execution_complete": scoped_execution_complete,
+            "selected_scope_assessment_complete": scoped_scientific_complete,
+            "selected_scope_positive_validation_achieved": final[
+                "external_validation_achieved"
+            ],
+            "selected_scope_target_confidence_achieved": (
+                scoped_target_confidence_achieved
+            ),
+            "client_report_valid": scoped_execution_complete,
+            "whole_delfi_assessment_complete": False,
             "client_publishable": scoped_execution_complete,
             "evidence_validation_invariants_satisfied": (
                 scoped_execution_complete and not scoped_pending
@@ -29198,6 +29503,15 @@ def generate_report(
         final["score_leaf_publication_gate"] = (
             score_leaf_publication_gate
         )
+        legacy_score_claims = (
+            final.get("external_validation") or {}
+        ).pop("score_claims", None)
+        if legacy_score_claims is not None:
+            final["developer_only_whole_delfi_projection"] = {
+                "scope": "whole_delfi_not_audited",
+                "authoritative_for_selected_scope": False,
+                "score_claims": legacy_score_claims,
+            }
     final["llm_triage_trace"] = build_llm_triage_trace_artifact(final)
     final["llm_triage_summary"] = final["llm_triage_trace"]["summary"]
     final["llm_event_ledger"] = build_llm_event_ledger(final)

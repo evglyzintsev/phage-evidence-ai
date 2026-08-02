@@ -1138,6 +1138,11 @@ def verify_short_descriptions(report, outputs_dir, errors):
                 descriptor_value.removeprefix("artifact://run/")
             )
             candidates.append(run_root / relative)
+            if (
+                outputs_dir.name == "execution_workspace"
+                and outputs_dir.parent.name == "evidence"
+            ):
+                candidates.append(outputs_dir / relative)
             if relative.parts[:1] == ("temporary",):
                 candidates.append(
                     run_root
@@ -2266,12 +2271,17 @@ def verify_score_leaf_publication_gate(report, errors):
         scientific_complete = bool(
             projection.get("all_external_assessments_complete")
         )
+        target_confidence_achieved = bool(
+            projection.get(
+                "all_required_leaf_confidence_targets_achieved"
+            )
+        )
         client_publishable = execution_complete and pending == 0
         expected = {
             "audit_complete": execution_complete,
             "execution_complete": execution_complete,
             "scientific_validation_complete": scientific_complete,
-            "target_confidence_achieved": scientific_complete,
+            "target_confidence_achieved": target_confidence_achieved,
             "client_publishable": client_publishable,
         }
         for field, value in expected.items():
@@ -2287,6 +2297,63 @@ def verify_score_leaf_publication_gate(report, errors):
                     f"scoped publication gate {field} does not "
                     "reconstruct from the genomic-safety parent",
                 )
+        separate_scoped_fields = {
+            "selected_scope_execution_complete": execution_complete,
+            "selected_scope_assessment_complete": scientific_complete,
+            "selected_scope_positive_validation_achieved": bool(
+                report.get("external_validation_achieved")
+            ),
+            "selected_scope_target_confidence_achieved": (
+                target_confidence_achieved
+            ),
+            "client_report_valid": client_publishable,
+            "whole_delfi_assessment_complete": False,
+        }
+        for field, expected_value in separate_scoped_fields.items():
+            if report.get(field) is not expected_value:
+                add_error(
+                    errors,
+                    f"scoped report {field} does not reconstruct from the "
+                    "selected genomic-safety parent",
+                )
+            if gate.get(field) is not expected_value:
+                add_error(
+                    errors,
+                    f"scoped publication gate {field} disagrees with report",
+                )
+        if (report.get("external_validation") or {}).get("score_claims") is not None:
+            add_error(
+                errors,
+                "selected-scope client report exposes a competing legacy "
+                "score_claims projection",
+            )
+        developer_projection = report.get(
+            "developer_only_whole_delfi_projection"
+        ) or {}
+        if developer_projection and (
+            developer_projection.get("scope") != "whole_delfi_not_audited"
+            or developer_projection.get("authoritative_for_selected_scope")
+            is not False
+        ):
+            add_error(
+                errors,
+                "developer whole-DELFI projection is not isolated from the "
+                "selected scope",
+            )
+        if target_confidence_achieved and any(
+            row.get("state") == "terminal_evidence_insufficient"
+            or max(
+                (as_float(value) for value in
+                 (row.get("directional_confidence") or {}).values()),
+                default=0.0,
+            ) < CUSTOMER_GRADE_THRESHOLD
+            for row in projection_rows
+        ):
+            add_error(
+                errors,
+                "selected-scope target confidence is true while a required "
+                "leaf is below target or terminally evidence-insufficient",
+            )
         if execution_complete and pending:
             add_error(
                 errors,
@@ -3919,12 +3986,71 @@ def verify_operation_execution_ledger(ledger_artifact, report, markdown_text, er
         add_error(errors, "operation execution ledger missing canonical scientific_actions")
     else:
         scientific_action_ids = set()
+        terminal_slots = {
+            slot_id
+            for phage in report.get("ranked_phages") or []
+            for leaf in (
+                (phage.get("external_evidence_route") or {}).get(
+                    "leaf_routes"
+                ) or {}
+            ).values()
+            for slot_id in (
+                list(leaf.get("terminal_slot_ids") or [])
+                + list(leaf.get("suppressed_slot_ids") or [])
+                + list(leaf.get("executed_slot_ids") or [])
+            )
+        }
+        accounting_slots = {
+            row.get("slot_id"): row
+            for row in (
+                report.get("query_budget_accounting") or {}
+            ).get("query_slot_records") or []
+            if row.get("slot_id")
+        }
+        selected_leaf_ids = {
+            child_id
+            for row in (
+                report.get("primary_score_parent_assessment") or {}
+            ).get("candidate_assessments") or []
+            for child_id in row.get("direct_leaf_claim_ids") or []
+        }
         for action in scientific_actions:
             action_id = action.get("action_id")
             if not action_id or action_id in scientific_action_ids:
                 add_error(errors, f"duplicate or missing scientific action ID: {action_id}")
                 continue
             scientific_action_ids.add(action_id)
+            if (
+                report.get("execution_complete") is True
+                and (
+                    not selected_leaf_ids
+                    or action.get("consumer_claim_id") in selected_leaf_ids
+                )
+                and action.get("action_type") != "evidence_judgment"
+                and (
+                    action.get("terminal") is not True
+                    or action.get("terminal_state") in {None, "", "planned"}
+                )
+            ):
+                add_error(
+                    errors,
+                    f"{action_id}: completed selected-scope run retains a "
+                    "nonterminal planned scientific action",
+                )
+            parent_slot_id = action.get("parent_slot_id")
+            if parent_slot_id in terminal_slots and action.get("terminal") is not True:
+                add_error(
+                    errors,
+                    f"{action_id}: terminal parent query slot has a "
+                    "nonterminal child action",
+                )
+            parent_slot = accounting_slots.get(parent_slot_id) or {}
+            if parent_slot.get("terminal") is True and action.get("terminal") is not True:
+                add_error(
+                    errors,
+                    f"{action_id}: action terminality disagrees with its "
+                    "canonical query slot",
+                )
             if action.get("action_type") == "evidence_judgment":
                 if not action.get("consumer_claim_id"):
                     add_error(
@@ -5104,6 +5230,10 @@ def verify_llm_triage_trace(trace, report, markdown_text, errors):
         "context_only", "rejected", "terminal_limitation",
         "technical_failure", "terminal_automated_adjudication_failure",
         "deterministic_route_preserved",
+        "rejected_wrong_identity", "rejected_wrong_domain",
+        "rejected_insufficient_claim_relevance",
+        "rejected_unreliable_or_low_quality",
+        "terminal_unavailable_fulltext",
     }
     by_claim = {}
     for item in items:
@@ -5144,6 +5274,38 @@ def verify_llm_triage_trace(trace, report, markdown_text, errors):
             and not item.get("deterministic_reaudit_evidence_id")
         ):
             add_error(errors, f"LLM triage direct candidate {item.get('evidence_id')} lacks deterministic re-audit trace")
+        structured = item.get("structured_adjudication") or {}
+        if decision == "accepted_resolving_evidence" and (
+            structured.get("candidate_identity_applicability") != "exact_candidate"
+            or structured.get("target_claim_applicability") != "direct"
+            or structured.get("passage_sufficiency") != "sufficient"
+            or structured.get("experimental_system_relevance") != "natural_candidate"
+            or structured.get("evidence_direction") not in {
+                "supports", "weakens", "contradicts",
+            }
+            or structured.get("confidence_strength") == "low"
+        ):
+            add_error(
+                errors,
+                f"LLM triage item {item.get('evidence_id')} has mutually "
+                "incompatible accepted-resolving fields",
+            )
+        deterministic_fate = item.get("deterministic_terminal_fate")
+        if deterministic_fate:
+            judgment = item.get("llm_judgment") or {}
+            if (
+                judgment.get("scientifically_appropriate") is not False
+                or judgment.get("executed") is not False
+                or item.get("live_call_attempted") is not False
+                or item.get("attempt_ids")
+                or item.get("live_call_id")
+                or item.get("route_after_triage") == "technical_failure"
+            ):
+                add_error(
+                    errors,
+                    f"LLM triage item {item.get('evidence_id')} retains an "
+                    "active LLM route after deterministic terminal rejection",
+                )
         by_claim[item.get("claim_id")] = by_claim.get(item.get("claim_id"), 0) + int(item.get("llm_status") == "ok")
 
     candidates = int(triage_summary.get("llm_triage_candidates") or 0)
@@ -5152,6 +5314,35 @@ def verify_llm_triage_trace(trace, report, markdown_text, errors):
     enabled = bool(triage_summary.get("llm_triage_enabled"))
     per_claim_limit = int(triage_summary.get("max_llm_triage_calls_per_claim") or 0)
     total_limit = int(triage_summary.get("max_llm_triage_calls_total") or 0)
+    if int(triage_summary.get("evidence_items_planned") or 0) != planned:
+        add_error(errors, "triage evidence-item plan count does not reconcile")
+    if int(triage_summary.get("http_attempts_including_retries") or 0) != attempted:
+        add_error(errors, "triage HTTP-attempt count does not reconcile")
+    reconciled_attempts = sum(
+        int(triage_summary.get(field) or 0)
+        for field in (
+            "routing_decisions_accepted", "technical_failures",
+            "superseded_http_attempts",
+        )
+    )
+    if reconciled_attempts != attempted:
+        add_error(
+            errors,
+            "triage routing, active technical failure, and superseded-attempt "
+            "counts do not reconcile to HTTP attempts",
+        )
+    event_totals = (report.get("llm_event_ledger") or {}).get("totals") or {}
+    for summary_field, event_field in (
+        ("routing_decisions_accepted", "routing_decisions_accepted"),
+        ("records_ultimately_resolved_deterministically", "records_resolved_deterministically"),
+    ):
+        if int(triage_summary.get(summary_field) or 0) != int(
+            event_totals.get(event_field) or 0
+        ):
+            add_error(
+                errors,
+                f"triage {summary_field} contradicts the canonical LLM event ledger",
+            )
     # The configured triage budget limits scientific operations. A malformed
     # response may consume a retry HTTP attempt under the same operation, so
     # raw attempts remain governed by the canonical event/global transport
