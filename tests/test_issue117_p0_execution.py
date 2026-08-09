@@ -57,20 +57,41 @@ class Issue117P0ExecutionTests(unittest.TestCase):
         evidence_audit.configure_llm_judge_candidate_limits(global_limit=4)
 
     def test_ambiguous_material_domains_reach_llm_after_deterministic_routing(self):
-        match = {
-            "source": "paper.txt",
-            "text": "T7 exact-candidate passage with an ambiguous material finding.",
-            "evidence_quality": "direct_sample",
-            "claim_support_quality": "partial_support",
-            "paper_json_route": "requires_full_text_for_score_claim",
+        domains = {
+            "amr_virulence": (
+                "T7 may carry an antibiotic resistance determinant, but its "
+                "experimental relevance is unresolved."
+            ),
+            "lifestyle_safety": (
+                "T7 exhibited a lysogenic response in the tested culture, but "
+                "the lifecycle state was not resolved."
+            ),
+            "transduction_safety": (
+                "T7 may transfer host DNA under unusual conditions, but the "
+                "experimental applicability is unresolved."
+            ),
         }
-        domains = ("amr_virulence", "lifestyle_safety", "transduction_safety")
         with mock.patch.object(evidence_audit, "apply_optional_llm_judge", side_effect=lambda item, *_a, **_k: {**item, "llm_judge_used": True}) as judge:
-            for domain in domains:
-                rows = evidence_audit.annotate_claim_support(
-                    [match], "T7", domain, use_llm_judge=True, claim_id=f"T7_{domain}",
+            for domain, passage in domains.items():
+                match = {
+                    "source": "paper.txt",
+                    "text": passage,
+                    "evidence_quality": "direct_sample",
+                    "claim_support_quality": "partial_support",
+                    "paper_json_route": "requires_full_text_for_score_claim",
+                    "scientific_ambiguity_requires_llm": True,
+                    "ambiguous_material_applicability": True,
+                    "judgment_pending": True,
+                    "claim_id": f"T7_{domain}",
+                }
+                row = evidence_audit.apply_llm_judge_if_eligible(
+                    match,
+                    "T7",
+                    domain,
+                    {},
+                    enabled=True,
                 )
-                self.assertTrue(rows[0]["llm_judge_used"])
+                self.assertTrue(row["llm_judge_used"])
         self.assertEqual(judge.call_count, 3)
 
     def test_global_candidate_limit_replaces_unprovided_categories(self):

@@ -56,6 +56,7 @@ LLM_JUDGE_MAX_CANDIDATES_BY_CLAIM_TYPE = {
 LLM_JUDGE_CACHE_ENABLED = True
 LLM_JUDGE_REFRESH_CACHE = False
 LLM_JUDGE_PROMPT_VERSION = "paper-json-route-v4"
+LLM_JUDGE_ELIGIBILITY_SCHEMA_VERSION = "2026-08-02.material-ambiguity-v1"
 LLM_JUDGE_MAX_LIVE_CALLS_TOTAL = None
 LLM_JUDGE_MAX_TIMEOUTS_PER_RUN = 3
 LLM_JUDGE_DISABLE_AFTER_TIMEOUT_RATE = 0.75
@@ -3744,6 +3745,12 @@ def build_llm_judge_prompt(item: dict, sample: str, claim_type: str, report_valu
     score_json_claim = {
         "sample": sample,
         "claim_id": item.get("claim_id"),
+        "canonical_record_id": (
+            item.get("canonical_record_id")
+            or item.get("canonical_paper_record_id")
+            or item.get("paper_registry_id")
+            or item.get("source")
+        ),
         "exact_delphi_claim": item.get("claim_text") or item.get("claim") or item.get("claim_id"),
         "claim_type": claim_type,
         "required_domain": required_evidence_domain(claim_type),
@@ -3844,6 +3851,8 @@ def new_llm_judge_counters() -> dict:
         "llm_judge_cached_errors": 0,
         "llm_judge_skipped_pipeline_claims": 0,
         "llm_judge_skipped_clear_claims": 0,
+        "llm_judge_skipped_ineligible": 0,
+        "llm_judge_scientifically_eligible": 0,
         "llm_judge_skipped_duplicate_evidence": 0,
         "llm_judge_skipped_finalist_gate": 0,
         "llm_judge_skipped_stop_early": 0,
@@ -4252,6 +4261,10 @@ def record_llm_judge_plan_event(
     claim_type: str,
     report_values: dict,
     model: str,
+    *,
+    should_judge: bool = True,
+    skip_reason: str = None,
+    eligibility: dict = None,
 ) -> str:
     """Persist the selected evidence/claim operation before any live call."""
     cache_key = llm_judge_cache_key(item, sample, claim_type, report_values, model)
@@ -4276,15 +4289,34 @@ def record_llm_judge_plan_event(
         "identity_tier": item.get("identity_scope") or item.get("evidence_quality") or "unknown",
         "evidence_domain": item.get("required_domain") or required_evidence_domain(claim_type),
         "claim_domain": claim_type,
-        "directness": "ambiguous_exact_candidate_screen",
-        "rejection_status": "accepted_ambiguity_candidate",
-        "should_judge": True,
-        "skip_reason": None,
+        "directness": (
+            "ambiguous_exact_candidate_screen"
+            if should_judge else
+            (eligibility or {}).get("directness") or "deterministically_terminal"
+        ),
+        "rejection_status": (
+            "accepted_ambiguity_candidate"
+            if should_judge else "deterministically_terminalized"
+        ),
+        "should_judge": bool(should_judge),
+        "skip_reason": skip_reason,
         "source_selection_path": (
             "evidence_audit.automated_ambiguity_adjudication"
         ),
         "cache_key": cache_key,
         "model": model,
+        "canonical_record_id": (
+            item.get("canonical_record_id")
+            or item.get("canonical_paper_record_id")
+            or item.get("paper_registry_id")
+            or item.get("source")
+        ),
+        "passage_sha256": hashlib.sha256(
+            str(evidence_text).encode("utf-8")
+        ).hexdigest(),
+        "judgment_schema_version": AUDIT_SCHEMA_VERSION,
+        "eligibility_schema_version": LLM_JUDGE_ELIGIBILITY_SCHEMA_VERSION,
+        "eligibility": dict(eligibility or {}),
         "planned_before_execution": True,
     })
     return plan_event_id
@@ -4603,6 +4635,8 @@ def llm_judge_paper_json_route(item: dict, sample: str, claim_type: str, report_
             claim_type,
             report_values,
             model,
+            should_judge=True,
+            eligibility=item.get("llm_judge_eligibility"),
         )
     cache_key = llm_judge_cache_key(item, sample, claim_type, report_values, model)
     cache_path = llm_judge_cache_path(cache_key)
@@ -5037,6 +5071,149 @@ def record_llm_judge_event(item: dict, sample: str, claim_type: str) -> None:
         "evidence_spans": list(item.get("llm_evidence_spans") or []),
         "error": item.get("llm_judge_error"),
     })
+
+
+def llm_final_judge_eligibility(
+    item: dict,
+    sample: str,
+    claim_type: str,
+    model: str = None,
+) -> dict:
+    """Classify scientific ambiguity without making a scientific judgment."""
+    text = str(
+        item.get("judgment_passage")
+        or item.get("text")
+        or item.get("excerpt")
+        or item.get("summary")
+        or ""
+    ).strip()
+    identity = str(item.get("identity_scope") or item.get("evidence_quality") or "")
+    exact_identity = bool(
+        identity in {
+            "direct_sample", "exact_candidate", "canonical_reference_entity",
+            "canonical_reference",
+        }
+        or item.get("canonical_reference_accession")
+        or item.get("identity_match") == "exact"
+    )
+    route = str(item.get("paper_json_route") or "")
+    quality = str(item.get("claim_support_quality") or "")
+    applicability = str(item.get("applicability_judgment_status") or "")
+    ambiguous = bool(
+        item.get("ambiguous_material_applicability")
+        or item.get("judgment_pending")
+        or applicability == "pending"
+        or item.get("conflicting_evidence_requires_synthesis")
+        or item.get("scientific_ambiguity_requires_llm")
+    )
+    material_routes = {
+        "supports_score_claim", "partially_supports_score_claim",
+        "supports_risk_penalty", "weakens_score_claim",
+        "contradicts_score_claim", "requires_full_text_for_score_claim",
+        "supports_manual_review_decision", "supports_negative_interpretation",
+    }
+    wrong_domain_or_context = bool(
+        route in {
+            "does_not_address_score_claim", "rejected_for_this_claim",
+            "supports_context_only", "supports_therapeutic_context_only",
+            "supports_external_context_not_score_field",
+            "external_host_context_only",
+        }
+        or quality in {
+            "non_target", "content_mismatch", "metadata_contaminated",
+            "general_context", "weak_context", "technical_context",
+            "engineering_context",
+        }
+    )
+    if route in {"does_not_address_score_claim", "rejected_for_this_claim"} and quality in {
+        "does_not_support_claim", "non_target", "content_mismatch",
+        "metadata_contaminated",
+    }:
+        eligible, reason = False, "deterministic_clear_rejection"
+    elif not exact_identity:
+        eligible, reason = False, "deterministic_wrong_or_unproven_identity"
+    elif wrong_domain_or_context:
+        eligible, reason = False, "deterministic_wrong_domain_or_context_only"
+    elif not text:
+        eligible, reason = False, "no_potentially_claim_addressing_passage"
+    elif route not in material_routes:
+        eligible, reason = False, "record_cannot_change_selected_leaf"
+    elif ambiguous:
+        eligible, reason = True, "material_scientific_ambiguity"
+    elif route == "requires_full_text_for_score_claim":
+        eligible, reason = True, "material_direction_or_strength_unresolved"
+    elif applicability in {"resolved", "does_not_apply"} and route in material_routes:
+        eligible, reason = False, "deterministically_resolved_material_passage"
+    elif quality in {"direct_support", "partial_support"} and route in material_routes:
+        eligible, reason = (
+            True,
+            "material_applicability_direction_or_strength_unresolved",
+        )
+    else:
+        eligible, reason = False, "deterministically_terminal_or_nonmaterial"
+    stable_key = hashlib.sha256(json.dumps({
+        "candidate": sample,
+        "claim": item.get("claim_id"),
+        "canonical_record": (
+            item.get("canonical_record_id")
+            or item.get("canonical_paper_record_id")
+            or item.get("paper_registry_id")
+            or item.get("source")
+        ),
+        "passage_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        "judgment_schema_version": AUDIT_SCHEMA_VERSION,
+        "eligibility_schema_version": LLM_JUDGE_ELIGIBILITY_SCHEMA_VERSION,
+        "model_revision": model or LLM_JUDGE_MODEL,
+    }, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+    return {
+        "schema_version": LLM_JUDGE_ELIGIBILITY_SCHEMA_VERSION,
+        "eligible": eligible,
+        "reason": reason,
+        "candidate_identity_exact": exact_identity,
+        "scientific_domain_correct": not wrong_domain_or_context,
+        "passage_present": bool(text),
+        "material_to_selected_leaf": route in material_routes,
+        "deterministically_resolvable": not eligible,
+        "could_change_leaf_or_parent": bool(route in material_routes),
+        "stable_judgment_eligibility_key": stable_key,
+        "directness": "material_ambiguity" if eligible else "deterministically_terminal",
+    }
+
+
+def apply_llm_judge_if_eligible(
+    item: dict,
+    sample: str,
+    claim_type: str,
+    report_values: dict,
+    *,
+    model: str = None,
+    enabled: bool = True,
+) -> dict:
+    eligibility = llm_final_judge_eligibility(
+        item, sample, claim_type, model=model,
+    )
+    item["llm_judge_eligibility"] = eligibility
+    if not enabled or eligibility["eligible"]:
+        if eligibility["eligible"]:
+            LLM_JUDGE_COUNTERS["llm_judge_scientifically_eligible"] += 1
+        return apply_optional_llm_judge(
+            item, sample, claim_type, report_values,
+            model=model, enabled=enabled,
+        )
+    LLM_JUDGE_COUNTERS["llm_judge_skipped_ineligible"] += 1
+    item["llm_judge_used"] = False
+    item["llm_judge_skipped_reason"] = eligibility["reason"]
+    item["llm_plan_event_id"] = record_llm_judge_plan_event(
+        item,
+        sample,
+        claim_type,
+        report_values,
+        model or LLM_JUDGE_MODEL,
+        should_judge=False,
+        skip_reason=eligibility["reason"],
+        eligibility=eligibility,
+    )
+    return item
 
 
 def apply_optional_llm_judge(item: dict, sample: str, claim_type: str, report_values: dict, model: str = None, enabled=None) -> dict:
@@ -6174,7 +6351,7 @@ def annotate_claim_support(
         item.setdefault("deterministic_paper_json_route", item.get("paper_json_route", "does_not_address_score_claim"))
         item.setdefault("deterministic_route_reason", item.get("route_reason", ""))
         if use_llm_judge and evidence_policy.should_skip_llm_judge(claim_type):
-            item = apply_optional_llm_judge(
+            item = apply_llm_judge_if_eligible(
                 item,
                 sample,
                 claim_type,
@@ -6184,7 +6361,7 @@ def annotate_claim_support(
             )
         elif use_llm_judge and idx < candidate_limit:
             record_llm_candidate(claim_type)
-            item = apply_optional_llm_judge(
+            item = apply_llm_judge_if_eligible(
                 item,
                 sample,
                 claim_type,
@@ -6213,6 +6390,176 @@ def annotate_claim_support(
 def select_claim_support_matches(matches, allowed_support, limit=4):
     allowed = set(allowed_support)
     return [m for m in matches or [] if m.get("claim_support_quality") in allowed][:limit]
+
+
+CONFLICT_SYNTHESIS_SCHEMA_VERSION = "2026-08-02.conflicting-evidence-synthesis-v1"
+CONFLICT_SYNTHESIS_RESPONSE_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "compatibility", "conclusion", "reason", "scope_conditions",
+        "considered_evidence_ids",
+    ],
+    "properties": {
+        "compatibility": {
+            "type": "string",
+            "enum": ["compatible", "conditionally_compatible", "conflicting", "unresolved"],
+        },
+        "conclusion": {
+            "type": "string",
+            "enum": ["supports", "weakens", "contradicts", "not_externally_validated"],
+        },
+        "reason": {"type": "string"},
+        "scope_conditions": {"type": "array", "items": {"type": "string"}},
+        "considered_evidence_ids": {"type": "array", "items": {"type": "string"}},
+    },
+}
+
+
+def evidence_direction_for_synthesis(row: dict) -> str | None:
+    verdict = row.get("llm_evidence_verdict") or row.get("evidence_verdict")
+    if verdict in {"supports_reported_claim", "weakens_reported_claim", "contradicts_reported_claim"}:
+        return verdict.split("_reported_claim")[0]
+    route = row.get("paper_json_route")
+    if route in {"supports_score_claim", "partially_supports_score_claim"}:
+        return "supports"
+    if route in {"supports_risk_penalty", "weakens_score_claim"}:
+        return "weakens"
+    if route == "contradicts_score_claim":
+        return "contradicts"
+    return None
+
+
+def accepted_conflicting_evidence(evidence: list[dict]) -> list[dict]:
+    directional = []
+    for index, row in enumerate(evidence or [], start=1):
+        direction = evidence_direction_for_synthesis(row)
+        accepted = bool(
+            row.get("strict_evidence_validated")
+            or row.get("llm_verdict_consumed")
+            or row.get("accepted_evidence")
+            or row.get("claim_support_quality") in {"direct_support", "partial_support"}
+        )
+        if not direction or not accepted:
+            continue
+        directional.append({
+            "evidence_id": (
+                row.get("evidence_id")
+                or row.get("canonical_record_id")
+                or row.get("paper_registry_id")
+                or f"evidence-{index}"
+            ),
+            "direction": direction,
+            "source": row.get("source") or row.get("citation"),
+            "source_type": row.get("source_type"),
+            "candidate_system": row.get("candidate_system"),
+            "lifecycle_phenomenon": row.get("lifecycle_phenomenon"),
+            "score_effect_scope": row.get("score_effect_scope"),
+            "evidence_strength": row.get("claim_support_quality"),
+            "passage": str(
+                row.get("judgment_passage") or row.get("text")
+                or row.get("excerpt") or ""
+            )[:1600],
+        })
+    return directional if len({row["direction"] for row in directional}) > 1 else []
+
+
+def validate_conflict_synthesis_response(data: dict) -> dict:
+    if not isinstance(data, dict):
+        raise ValueError("conflict synthesis must be an object")
+    for field in CONFLICT_SYNTHESIS_RESPONSE_SCHEMA["required"]:
+        if field not in data:
+            raise ValueError(f"conflict synthesis missing {field}")
+    if data["compatibility"] not in CONFLICT_SYNTHESIS_RESPONSE_SCHEMA["properties"]["compatibility"]["enum"]:
+        raise ValueError("invalid conflict compatibility")
+    if data["conclusion"] not in CONFLICT_SYNTHESIS_RESPONSE_SCHEMA["properties"]["conclusion"]["enum"]:
+        raise ValueError("invalid conflict conclusion")
+    if not str(data.get("reason") or "").strip():
+        raise ValueError("conflict synthesis reason is empty")
+    if not isinstance(data.get("scope_conditions"), list) or not isinstance(data.get("considered_evidence_ids"), list):
+        raise ValueError("conflict synthesis lists are malformed")
+    return dict(data)
+
+
+def synthesize_conflicting_evidence(
+    evidence: list[dict],
+    sample: str,
+    claim_id: str,
+    claim_type: str,
+    report_values: dict,
+    *,
+    enabled: bool,
+    model: str = None,
+) -> dict:
+    conflicts = accepted_conflicting_evidence(evidence)
+    if not conflicts:
+        return {
+            "schema_version": CONFLICT_SYNTHESIS_SCHEMA_VERSION,
+            "required": False,
+            "executed": False,
+            "status": "not_required_compatible_directions",
+        }
+    base = {
+        "schema_version": CONFLICT_SYNTHESIS_SCHEMA_VERSION,
+        "required": True,
+        "executed": False,
+        "status": "pending_required_llm_synthesis" if enabled else "blocked_llm_judge_disabled",
+        "candidate_id": sample,
+        "claim_id": claim_id,
+        "evidence": conflicts,
+    }
+    if not enabled:
+        return base
+    model = model or LLM_JUDGE_MODEL
+    prompt = (
+        "Synthesize only the accepted evidence for one candidate and one claim. "
+        "Consider identity/directness, primary versus secondary source, experimental system, "
+        "natural versus engineered phage, host/environmental conditions, evidence strength, "
+        "reproducibility, and whether apparently conflicting results can coexist. "
+        "Do not infer support from search absence. Return only the required JSON object.\n\n"
+        + json.dumps({
+            "candidate_id": sample,
+            "claim_id": claim_id,
+            "claim_type": claim_type,
+            "reported_claim": report_values or {},
+            "accepted_evidence": conflicts,
+        }, ensure_ascii=False, indent=2)
+    )
+    request_key = hashlib.sha256(json.dumps({
+        "schema": CONFLICT_SYNTHESIS_SCHEMA_VERSION,
+        "model": model,
+        "candidate": sample,
+        "claim": claim_id,
+        "evidence": conflicts,
+    }, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+    response = run_scoped_llm_json_call(
+        stage="conflicting_evidence_synthesis",
+        sample=sample,
+        claim_id=claim_id,
+        claim_type=claim_type,
+        model=model,
+        prompt=prompt,
+        response_schema=CONFLICT_SYNTHESIS_RESPONSE_SCHEMA,
+        validator=validate_conflict_synthesis_response,
+        request_key=request_key,
+        timeout_seconds=LLM_JUDGE_TIMEOUT_SECONDS,
+        num_predict=500,
+    )
+    if response.get("status") != "ok" or not response.get("result"):
+        return {
+            **base,
+            "status": response.get("status") or "technical_error",
+            "attempt_ids": list(response.get("attempt_ids") or []),
+        }
+    return {
+        **base,
+        "executed": True,
+        "status": "completed",
+        "result": dict(response["result"]),
+        "attempt_ids": list(response.get("attempt_ids") or []),
+        "cache_hit": bool(response.get("cache_hit")),
+        "run_reuse": bool(response.get("run_reuse")),
+    }
 
 
 def best_context_status(matches):
@@ -6296,12 +6643,12 @@ def judge_final_paper_evidence(result: dict, evidence: list[dict]) -> list[dict]
         item.setdefault("text", item.get("snippet") or item.get("summary") or "")
 
         if evidence_policy.should_skip_llm_judge(claim_type):
-            item = apply_optional_llm_judge(
+            item = apply_llm_judge_if_eligible(
                 item, sample, claim_type, report_values, model=LLM_JUDGE_MODEL, enabled=True,
             )
         elif index < candidate_limit:
             record_llm_candidate(claim_type)
-            item = apply_optional_llm_judge(
+            item = apply_llm_judge_if_eligible(
                 item, sample, claim_type, report_values, model=LLM_JUDGE_MODEL, enabled=True,
             )
         else:
@@ -6309,6 +6656,15 @@ def judge_final_paper_evidence(result: dict, evidence: list[dict]) -> list[dict]
             item["llm_judge_skipped_reason"] = "claim_type_candidate_limit_reached"
             LLM_JUDGE_COUNTERS["llm_judge_skipped_stop_early"] += 1
         judged.append(item)
+    result["conflicting_evidence_synthesis"] = synthesize_conflicting_evidence(
+        judged,
+        sample,
+        result.get("claim_id") or result.get("leaf_claim_id"),
+        claim_type,
+        report_values,
+        enabled=bool(LLM_JUDGE_ENABLED),
+        model=LLM_JUDGE_MODEL,
+    )
     return judged
 
 

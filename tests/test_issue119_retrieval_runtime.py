@@ -19,6 +19,99 @@ from tests.test_run_evidence_pipeline import RunEvidencePipelineTests  # noqa: E
 
 
 class Issue119RetrievalRuntimeTests(unittest.TestCase):
+    def test_runtime_route_ledger_reconciles_and_reads_all_iteration_snapshots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            outputs = Path(tmp)
+            fetch_dir = outputs / "targeted_fetch_metadata"
+            screen_dir = outputs / "targeted_genome_database_metadata"
+            fetch_dir.mkdir()
+            screen_dir.mkdir()
+            for iteration in (1, 2):
+                (fetch_dir / f"T7_iter{iteration}.json").write_text(json.dumps({
+                    "fetch_log": [{
+                        "database": "PubMed", "executed": True,
+                        "elapsed_seconds": 0.2, "result_count": 2,
+                        "new_identity_survivors": 1,
+                        "new_directness_survivors": 1,
+                    }],
+                    "fulltext_retrieval": {
+                        "elapsed_seconds": 0.1,
+                        "retrieval_requests": 1,
+                        "obtained": 1,
+                    },
+                }), encoding="utf-8")
+            (screen_dir / "T7_screen_genome_database.json").write_text(json.dumps({
+                "independent_sequence_screen": {
+                    "tool": "Pharokka/PHROGs", "executed": True,
+                    "result_status": "success", "runtime_seconds": 1.5,
+                    "subprocess_executed": True,
+                },
+            }), encoding="utf-8")
+            ledger = run_evidence_pipeline.build_runtime_route_ledger(
+                outputs,
+                {
+                    "run_id": "run-test", "status": "completed",
+                    "elapsed_seconds": 10.0, "phases": {},
+                    "llm_attempt_ledger": {"events": [{
+                        "stage": "final_evidence_judge",
+                        "elapsed_seconds": 2.0,
+                        "scientific_judgment_accepted": True,
+                        "durable_consumer": "link-1",
+                    }]},
+                },
+                [{"stage": "targeted_fetch", "seconds": 4.0}],
+            )
+        pubmed = ledger["routes"]["literature_backends"]["PubMed"]
+        self.assertEqual(pubmed["call_count"], 2)
+        self.assertEqual(pubmed["raw_result_yield"], 4)
+        self.assertEqual(
+            ledger["routes"]["direct_genome_screens"]
+            ["Pharokka/PHROGs"]["fresh_subprocess_executions"],
+            1,
+        )
+        self.assertTrue(ledger["reconciliation"]["within_tolerance"])
+        self.assertEqual(ledger["reconciliation"]["difference_seconds"], 0.0)
+
+    def test_backend_circuit_breaker_requires_distinct_zero_yield_and_alternate_yield(self):
+        states = {}
+        leaf = "T7_LIFECYCLE_BEHAVIOUR"
+        for index in (1, 2):
+            fetch_papers.record_backend_circuit_observation(states, {
+                "database": "Europe PMC", "leaf_claim_id": leaf,
+                "executed": True, "normalized_query_hash": f"epmc-{index}",
+                "result_count": 0, "new_identity_survivors": 0,
+                "new_directness_survivors": 0,
+            })
+            fetch_papers.record_backend_circuit_observation(states, {
+                "database": "PubMed", "leaf_claim_id": leaf,
+                "executed": True, "normalized_query_hash": f"pubmed-{index}",
+                "result_count": 1, "new_identity_survivors": 1,
+                "new_directness_survivors": 1,
+            })
+        fetch_papers.evaluate_backend_circuit_breakers(states, leaf)
+        epmc = fetch_papers.backend_circuit_state(states, leaf, "Europe PMC")
+        self.assertTrue(epmc["open"])
+        self.assertIn("fulltext_lookup", epmc["remaining_lookup_routes"])
+        self.assertFalse(fetch_papers.backend_circuit_state(states, leaf, "PubMed")["open"])
+
+    def test_backend_failure_does_not_open_zero_yield_circuit(self):
+        states = {}
+        leaf = "T7_LIFECYCLE_BEHAVIOUR"
+        for index in (1, 2):
+            fetch_papers.record_backend_circuit_observation(states, {
+                "database": "Europe PMC", "leaf_claim_id": leaf,
+                "executed": True, "normalized_query_hash": f"failed-{index}",
+                "result_count": 0, "new_directness_survivors": 0,
+                "status": "search_failed", "error": "malformed query",
+            })
+            fetch_papers.record_backend_circuit_observation(states, {
+                "database": "PubMed", "leaf_claim_id": leaf,
+                "executed": True, "normalized_query_hash": f"usable-{index}",
+                "result_count": 1, "new_directness_survivors": 1,
+            })
+        fetch_papers.evaluate_backend_circuit_breakers(states, leaf)
+        self.assertFalse(fetch_papers.backend_circuit_state(states, leaf, "Europe PMC")["open"])
+
     def record(self, title="Exact bacteriophage NovelX lifecycle", abstract=""):
         return {
             "title": title,
@@ -110,6 +203,7 @@ class Issue119RetrievalRuntimeTests(unittest.TestCase):
         self.assertEqual(metrics["workers"], 4)
         self.assertEqual(metrics["obtained"], 4)
         self.assertLess(elapsed, 0.13)
+        self.assertEqual(metrics["policy"], "abstract_first_material_ambiguity_only")
 
     def test_missing_amrfinder_does_not_block_lifestyle_or_transduction(self):
         annotation = {

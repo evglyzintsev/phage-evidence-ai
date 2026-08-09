@@ -2141,16 +2141,29 @@ def source_quality_score(item):
         scope == "canonical_reference_entity"
         and item.get("canonical_reference_accession")
         and quality in {"direct_support", "direct_sample"}
-        and item.get("fulltext_checked")
         and first_present(
             item.get("pmid"),
             item.get("doi"),
             item.get("pmcid"),
         )
+        and (
+            item.get("fulltext_checked")
+            or (
+                item.get("applicability_judgment_status") == "resolved"
+                and item.get("abstract_sufficient_for_applicability") is True
+                and not item.get("judgment_pending")
+                and not item.get("ambiguous_material_applicability")
+                and item.get("claim_relevance") == "direct"
+                and item.get("paper_json_route") == "supports_score_claim"
+                and normalize_source_text(item.get("judgment_passage"))
+            )
+        )
     ):
         # Canonical-reference literature is valid for the named biological
         # entity while remaining explicitly distinct from proof of the exact
-        # DELFI input genome.
+        # DELFI input genome.  A passage-level, unambiguous primary abstract
+        # does not require a redundant full-text request merely to preserve
+        # the same scientific direction.
         return 0.9
     if first_present(item.get("pmid"), item.get("doi"), item.get("pmcid")) and scope == "sample_specific":
         return 0.85
@@ -7098,6 +7111,17 @@ def build_runtime_profile_artifact(final):
         ), 3)
 
     def fetch_metadata_rows():
+        # Iterative acquisition snapshots are the canonical route history.
+        # Reading only ``phases.targeted_fetch`` silently discarded every
+        # earlier iteration and was the cause of the zero/underreported route
+        # metrics in long accepted runs.
+        snapshot_dir = outputs_dir / "targeted_fetch_metadata" if outputs_dir else None
+        if snapshot_dir and snapshot_dir.is_dir():
+            rows = [
+                load_json_if_exists(path, {})
+                for path in sorted(snapshot_dir.glob("*.json"))
+            ]
+            return [row for row in rows if row]
         rows = []
         for completed in targeted_fetch_phase.get("completed", []) or []:
             archive_dir = completed.get("archive_dir") or completed.get("auto_evidence_dir")
@@ -7321,8 +7345,14 @@ def build_runtime_profile_artifact(final):
         "unique_executed_variants": int(query_accounting.get("unique_executed_variants") or 0),
         "duplicate_or_skipped_variants": int(query_accounting.get("duplicate_or_skipped_variants") or 0),
         "backend_queries_executed": int(query_accounting.get("backend_requests_executed") or summary.get("backend_requests_executed") or 0),
-        "pubmed_queries_executed": sum(1 for log in fetch_logs if log.get("database") == "PubMed"),
-        "europe_pmc_queries_executed": sum(1 for log in fetch_logs if log.get("database") == "Europe PMC"),
+        "pubmed_queries_executed": sum(
+            1 for log in fetch_logs
+            if log.get("database") == "PubMed" and log.get("executed", True)
+        ),
+        "europe_pmc_queries_executed": sum(
+            1 for log in fetch_logs
+            if log.get("database") == "Europe PMC" and log.get("executed", True)
+        ),
         "repeated_or_expanded_queries": max(0, int(summary.get("logical_queries_executed") or summary.get("queries_attempted") or 0) - int(query_dedup.get("planned_query_pairs") or query_dedup.get("planned_queries") or 0)),
         "raw_records_found": records_returned,
         "unique_records_after_dedup": records_after_dedup,
@@ -8323,6 +8353,11 @@ def build_llm_judge_plan_artifact(final):
                 "llm_judge_used": None,
                 "screening_only": True,
                 "planned_before_execution": event.get("planned_before_execution") is True,
+                "canonical_record_id": event.get("canonical_record_id"),
+                "passage_sha256": event.get("passage_sha256"),
+                "judgment_schema_version": event.get("judgment_schema_version"),
+                "eligibility_schema_version": event.get("eligibility_schema_version"),
+                "eligibility": dict(event.get("eligibility") or {}),
             }
             for event in selection_plan_events
         ]
@@ -13977,6 +14012,23 @@ def build_query_budget_accounting(final):
                 record["action_type"] = canonical.get("action_type")
                 record["action_id"] = canonical.get("action_id")
                 record["action_executor"] = canonical.get("action_executor")
+                record["route_type"] = (
+                    query.get("route_type")
+                    or query.get("required_route")
+                    or query.get("route")
+                    or (
+                        "external_database_route"
+                        if record.get("action_type")
+                        in {
+                            "authoritative_database_lookup",
+                            "independent_sequence_screen",
+                            "independent_genomic_marker_screen",
+                        }
+                        or record.get("action_executor")
+                        == "authoritative_genome_database_executor"
+                        else "external_literature_route"
+                    )
+                )
                 record["action_result_trace"] = query_utils.merge_action_result_traces(
                     list(record.get("action_result_trace") or [])
                     + list(canonical.get("action_result_trace") or [])
@@ -14046,6 +14098,7 @@ def build_query_budget_accounting(final):
                     leaf_registry_key=record.get("leaf_registry_key"),
                     source_types_attempted=record.get("source_types_attempted") or [],
                     action_type=record.get("action_type"),
+                    route_type=record.get("route_type"),
                     proposal_source=record.get("proposal_source"),
                     normalized_query=record.get("query_text") or record.get("normalized_query_text"),
                     normalized_query_hash=record.get("normalized_query_hash"),
@@ -14229,8 +14282,6 @@ def build_query_budget_accounting(final):
                 slot.get("claim_type"),
             ),
             "strategy_class": slot.get("strategy_class") or "deterministic_base_search",
-            "route_type": slot.get("route_type") or slot.get("required_route") or slot.get("route") or "external_literature_route",
-            "action_type": slot.get("action_type") or "keyword_literature_search",
             "action_result_trace": list(slot.get("action_result_trace") or []),
             "proposal_source": slot.get("proposal_source") or "deterministic",
             "live_call_id": slot.get("live_call_id"),
@@ -14249,6 +14300,13 @@ def build_query_budget_accounting(final):
             "executed": slot.get("state") == "executed",
             "backend_requests": backend_requests,
             **slot_metadata,
+            # Canonical attempt metadata defaults to literature for legacy
+            # rows.  Route ownership from the registered slot must win for
+            # authoritative database actions.
+            "route_type": slot.get("route_type") or slot.get("required_route") or slot.get("route") or "external_literature_route",
+            "required_route": slot.get("required_route") or slot.get("route"),
+            "action_type": slot.get("action_type") or "keyword_literature_search",
+            "action_executor": slot.get("action_executor"),
             "records_found": 0,
             "new_unique_records": 0,
             "new_identity_survivors": 0,

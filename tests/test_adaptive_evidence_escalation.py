@@ -282,7 +282,7 @@ class AdaptiveEvidenceEscalationTests(unittest.TestCase):
         }
         with patch.object(run_evidence_pipeline, "call_llm_query_replanner", return_value=failed):
             queries, _ = run_evidence_pipeline.refined_queries_for_request(
-                request, "T7", {}, self.unresolved(), 2, 2, args=args
+                request, "T7", {}, self.unresolved(), 6, 2, args=args
             )
         self.assertEqual(queries[0]["proposal_source"], "deterministic_fallback_after_llm_failure")
         self.assertEqual(queries[0]["triggering_failed_llm_call_ids"], ["llm-failed-1"])

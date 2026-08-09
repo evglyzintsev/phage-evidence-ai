@@ -52,6 +52,11 @@ DEFAULT_STRATEGY_LADDER = (
 
 def strategy_name_from_trace(trace):
     """Map historical planner wording onto the canonical novelty registry."""
+    proposal_source = normalize_query(trace.get("proposal_source"))
+    if proposal_source in {"live llm", "cached llm"}:
+        return "llm_materially_distinct_query_proposal"
+    if proposal_source == "deterministic fallback after llm failure":
+        return "deterministic_fallback_after_llm_failure"
     text = normalize_query(" ".join(str(trace.get(field) or "") for field in (
         "query_reason", "strategy_class", "query_diff_reason", "strategy_change",
     )))
@@ -410,7 +415,13 @@ def decide_extension(
             "unresolved_material_claim_has_novel_applicable_automated_route"
             if granted else refusal
         ),
-        "strategy_being_funded": strategy,
+        "strategy_being_funded": strategy or {
+            "strategy": "no_applicable_materially_novel_strategy",
+            "strategy_signature": strategy_signature(
+                "no_applicable_materially_novel_strategy"
+            ),
+            "scientific_applicability": "no_automated_strategy_remains_applicable",
+        },
         "evidence_gain_signals": evidence_gain or {},
         "remaining_hard_guard_capacity": remaining,
         "exhausted_hard_guards": exhausted_hard_guards,

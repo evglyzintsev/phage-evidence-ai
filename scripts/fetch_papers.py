@@ -3475,6 +3475,15 @@ def retrieve_fulltexts_concurrently(records, sample, score_json, screening_count
     screening_counters["pdfs_downloaded"] += pdfs
     route_metrics = [record.get("fulltext_route_metrics") or {} for record in candidates]
     return {
+        "policy": "abstract_first_material_ambiguity_only",
+        "eligibility_contract": {
+            "exact_candidate_identity_required": True,
+            "correct_scientific_domain_required": True,
+            "plausible_abstract_claim_relevance_required": True,
+            "abstract_must_be_insufficient": True,
+            "material_leaf_change_possible_required": True,
+            "deterministically_rejected_records_excluded": True,
+        },
         "candidate_records": len(candidates),
         "workers": workers if candidates else 0,
         "obtained": obtained,
@@ -3522,6 +3531,68 @@ def annotate_record_origin(record: dict, run_id: str = None, origin: str = "curr
         "canonical_record_id": str(canonical_id),
     })
     return record
+
+
+BACKEND_CIRCUIT_BREAKER_SCHEMA_VERSION = "2026-08-02.backend-leaf-circuit-v1"
+
+
+def backend_circuit_state(states: dict, leaf_claim_id: str, backend: str) -> dict:
+    return states.setdefault((leaf_claim_id, backend), {
+        "schema_version": BACKEND_CIRCUIT_BREAKER_SCHEMA_VERSION,
+        "leaf_claim_id": leaf_claim_id,
+        "backend": backend,
+        "queries_evaluated": 0,
+        "material_query_hashes": [],
+        "raw_results": 0,
+        "exact_identity_survivors": 0,
+        "directness_survivors": 0,
+        "technical_failures": 0,
+        "open": False,
+        "reason": None,
+        "remaining_lookup_routes": [
+            "doi_lookup", "pmcid_lookup", "fulltext_lookup",
+            "citation_expansion", "known_record_lookup",
+        ],
+    })
+
+
+def record_backend_circuit_observation(states: dict, log: dict) -> None:
+    leaf = str(log.get("leaf_claim_id") or log.get("triggered_by_claim_id") or "")
+    backend = str(log.get("database") or "")
+    if not leaf or backend not in {"Europe PMC", "PubMed"} or not log.get("executed"):
+        return
+    state = backend_circuit_state(states, leaf, backend)
+    state["queries_evaluated"] += 1
+    query_hash = log.get("normalized_query_hash") or hashlib.sha256(
+        query_utils.normalize_query_text(log.get("query") or "").encode("utf-8")
+    ).hexdigest()
+    if query_hash not in state["material_query_hashes"]:
+        state["material_query_hashes"].append(query_hash)
+    state["raw_results"] += int(log.get("result_count") or 0)
+    state["exact_identity_survivors"] += int(log.get("new_identity_survivors") or 0)
+    state["directness_survivors"] += int(log.get("new_directness_survivors") or 0)
+    if log.get("error") or log.get("status") == "search_failed":
+        state["technical_failures"] += 1
+
+
+def evaluate_backend_circuit_breakers(states: dict, leaf_claim_id: str) -> None:
+    for backend, other in (("Europe PMC", "PubMed"), ("PubMed", "Europe PMC")):
+        state = backend_circuit_state(states, leaf_claim_id, backend)
+        other_state = backend_circuit_state(states, leaf_claim_id, other)
+        if state["open"]:
+            continue
+        if (
+            state["queries_evaluated"] >= 2
+            and len(state["material_query_hashes"]) >= 2
+            and state["directness_survivors"] == 0
+            and state["technical_failures"] == 0
+            and other_state["directness_survivors"] > 0
+        ):
+            state["open"] = True
+            state["reason"] = (
+                "multiple_materially_distinct_valid_queries_zero_directness_"
+                "while_alternate_backend_produced_usable_evidence"
+            )
 
 
 def fetch_for_score(
@@ -3602,6 +3673,7 @@ def fetch_for_score(
     cumulative_new_identity_survivors = 0
     cumulative_new_directness_survivors = 0
     novelty_stop_reason = None
+    backend_circuit_states = {}
 
     print(f"\nSample: {sample}")
     print(f"Total query pairs: {len(planned_query_pairs)}")
@@ -3757,20 +3829,31 @@ def fetch_for_score(
         epmc_started = time.time()
         epmc_elapsed = 0.0
         epmc_error = None
-        try:
-            epmc_results = search_europe_pmc(epmc_query, page_size=max_results_per_query)
-            epmc_elapsed = round(time.time() - epmc_started, 3)
-            print(f"  Europe PMC results found: {len(epmc_results)}")
-        except Exception as e:
-            epmc_elapsed = round(time.time() - epmc_started, 3)
-            print(f"  Europe PMC search failed: {e}")
-            epmc_error = str(e)
+        leaf_claim_id = str(query_obj.get("leaf_claim_id") or query_obj.get("triggered_by_claim_id") or "")
+        epmc_circuit = backend_circuit_state(
+            backend_circuit_states, leaf_claim_id, "Europe PMC",
+        )
+        epmc_executed = not epmc_circuit.get("open")
+        if epmc_executed:
+            try:
+                epmc_results = search_europe_pmc(epmc_query, page_size=max_results_per_query)
+                epmc_elapsed = round(time.time() - epmc_started, 3)
+                print(f"  Europe PMC results found: {len(epmc_results)}")
+            except Exception as e:
+                epmc_elapsed = round(time.time() - epmc_started, 3)
+                print(f"  Europe PMC search failed: {e}")
+                epmc_error = str(e)
+        else:
+            print(f"  Europe PMC skipped: {epmc_circuit.get('reason')}")
 
         epmc_log = {
             "database": "Europe PMC",
             "query_label": label,
             "query": epmc_query,
-            "status": "search_failed" if epmc_error else "searched",
+            "status": (
+                "skipped_circuit_breaker" if not epmc_executed else
+                "search_failed" if epmc_error else "searched"
+            ),
             "result_count": len(epmc_results),
             "elapsed_seconds": epmc_elapsed,
             "evidence_request_id": query_obj.get("evidence_request_id"),
@@ -3790,12 +3873,20 @@ def fetch_for_score(
             "target_leaf_claim_ids": query_obj.get("target_leaf_claim_ids") or [query_obj.get("leaf_claim_id")],
             **lineage_fields,
                     "error": epmc_error,
-                    "executed": True,
-                    "attempt_count": 1,
+                    "executed": epmc_executed,
+                    "attempt_count": 1 if epmc_executed else 0,
                     "planned": True,
+                    "circuit_breaker_reason": (
+                        epmc_circuit.get("reason") if not epmc_executed else None
+                    ),
+                    "backend_remains_available_for": (
+                        list(epmc_circuit.get("remaining_lookup_routes") or [])
+                        if not epmc_executed else []
+                    ),
         }
 
-        time.sleep(0.3)
+        if epmc_executed:
+            time.sleep(0.3)
 
         epmc_normalized_records = []
         epmc_raw_by_record = {}
@@ -3830,6 +3921,7 @@ def fetch_for_score(
         )
         epmc_log.update(epmc_novelty)
         fetch_log.append(epmc_log)
+        record_backend_circuit_observation(backend_circuit_states, epmc_log)
 
         print(f"Searching PubMed [{label}]: {pubmed_query}")
 
@@ -3837,20 +3929,30 @@ def fetch_for_score(
         pubmed_started = time.time()
         pubmed_elapsed = 0.0
         pubmed_error = None
-        try:
-            pubmed_records = pubmed_search_and_fetch(pubmed_query, retmax=max_results_per_query)
-            pubmed_elapsed = round(time.time() - pubmed_started, 3)
-            print(f"  PubMed records found: {len(pubmed_records)}")
-        except Exception as e:
-            pubmed_elapsed = round(time.time() - pubmed_started, 3)
-            print(f"  PubMed search failed: {e}")
-            pubmed_error = str(e)
+        pubmed_circuit = backend_circuit_state(
+            backend_circuit_states, leaf_claim_id, "PubMed",
+        )
+        pubmed_executed = not pubmed_circuit.get("open")
+        if pubmed_executed:
+            try:
+                pubmed_records = pubmed_search_and_fetch(pubmed_query, retmax=max_results_per_query)
+                pubmed_elapsed = round(time.time() - pubmed_started, 3)
+                print(f"  PubMed records found: {len(pubmed_records)}")
+            except Exception as e:
+                pubmed_elapsed = round(time.time() - pubmed_started, 3)
+                print(f"  PubMed search failed: {e}")
+                pubmed_error = str(e)
+        else:
+            print(f"  PubMed skipped: {pubmed_circuit.get('reason')}")
 
         pubmed_log = {
             "database": "PubMed",
             "query_label": label,
             "query": pubmed_query,
-            "status": "search_failed" if pubmed_error else "searched",
+            "status": (
+                "skipped_circuit_breaker" if not pubmed_executed else
+                "search_failed" if pubmed_error else "searched"
+            ),
             "result_count": len(pubmed_records),
             "elapsed_seconds": pubmed_elapsed,
             "evidence_request_id": query_obj.get("evidence_request_id"),
@@ -3870,12 +3972,20 @@ def fetch_for_score(
             "target_leaf_claim_ids": query_obj.get("target_leaf_claim_ids") or [query_obj.get("leaf_claim_id")],
             **lineage_fields,
             "error": pubmed_error,
-            "executed": True,
-            "attempt_count": 1,
+            "executed": pubmed_executed,
+            "attempt_count": 1 if pubmed_executed else 0,
             "planned": True,
+            "circuit_breaker_reason": (
+                pubmed_circuit.get("reason") if not pubmed_executed else None
+            ),
+            "backend_remains_available_for": (
+                list(pubmed_circuit.get("remaining_lookup_routes") or [])
+                if not pubmed_executed else []
+            ),
         }
 
-        time.sleep(0.34)
+        if pubmed_executed:
+            time.sleep(0.34)
 
         for record in pubmed_records:
             record["query_label"] = label
@@ -3906,6 +4016,10 @@ def fetch_for_score(
         )
         pubmed_log.update(pubmed_novelty)
         fetch_log.append(pubmed_log)
+        record_backend_circuit_observation(backend_circuit_states, pubmed_log)
+        evaluate_backend_circuit_breakers(
+            backend_circuit_states, leaf_claim_id,
+        )
 
         pair_raw = int(epmc_log.get("result_count") or 0) + int(pubmed_log.get("result_count") or 0)
         pair_duplicates = int(epmc_log.get("duplicate_record_count") or 0) + int(pubmed_log.get("duplicate_record_count") or 0)
@@ -4028,6 +4142,35 @@ def fetch_for_score(
             "enabled": True,
             "cache_dir": str(PAPERS_CACHE_DIR),
             "stats": dict(EVIDENCE_REGISTRY_STATS),
+        },
+        "backend_query_compilation_audit": {
+            "schema_version": BACKEND_CIRCUIT_BREAKER_SCHEMA_VERSION,
+            "backend_specific_queries_preserved": True,
+            "known_result_canary_policy": (
+                "at least two materially distinct valid leaf queries are "
+                "observed before a zero-yield circuit may open"
+            ),
+            "query_pairs_checked": len(query_pairs),
+            "rows": [{
+                "logical_query_id": row.get("logical_query_id"),
+                "leaf_claim_id": row.get("leaf_claim_id"),
+                "europe_pmc_query": row.get("europe_pmc_query"),
+                "pubmed_query": row.get("pubmed_query"),
+                "europe_pmc_query_valid": bool(str(row.get("europe_pmc_query") or "").strip()),
+                "pubmed_query_valid": bool(str(row.get("pubmed_query") or "").strip()),
+            } for row in query_pairs],
+        },
+        "backend_circuit_breakers": {
+            "schema_version": BACKEND_CIRCUIT_BREAKER_SCHEMA_VERSION,
+            "states": sorted(
+                backend_circuit_states.values(),
+                key=lambda row: (row.get("leaf_claim_id") or "", row.get("backend") or ""),
+            ),
+            "open_count": sum(
+                int(bool(row.get("open")))
+                for row in backend_circuit_states.values()
+            ),
+            "permanent_backend_removal": False,
         },
         "fulltext_retrieval": fulltext_retrieval_metrics,
         "pre_pdf_counters": dict(screening_counters),

@@ -91,6 +91,13 @@ EVIDENCE_ACTION_EXECUTORS = {
     "structured_evidence_adjudication": "automated_evidence_adjudicator",
 }
 
+DIRECT_SCREEN_TERMINAL_REASONS = {
+    "independent_sequence_screen_completed",
+    "independent_genomic_marker_screen_completed",
+}
+DIRECT_SCREEN_LEAF_REGISTRY_KEYS = {"amr_virulence", "lysogeny_lifestyle"}
+DIRECT_ROUTE_CANCELLATION_SCHEMA_VERSION = "2026-08-02.direct-route-cancellation-v1"
+
 
 EXECUTION_POLICY_SCHEMA_VERSION = "2026-07-18.execution-policy-v2"
 
@@ -2056,7 +2063,19 @@ def filter_request_queries_by_attempt_manifest(args, outputs_dir: Path, sample: 
             attempted_at = parse_timestamp(attempt.get("timestamp"))
             if current_run_started_at and (attempted_at is None or attempted_at < current_run_started_at):
                 continue
-            if query_utils.semantic_query_duplicate(attempt.get("normalized_query") or attempt.get("query"), query_text):
+            attempted_query = str(
+                attempt.get("normalized_query") or attempt.get("query") or ""
+            )
+            attempted_normalized = normalize_query_text(attempted_query)
+            proposed_normalized = normalize_query_text(query_text)
+            if (
+                query_utils.semantic_query_duplicate(attempted_query, query_text)
+                or proposed_normalized
+                and (
+                    attempted_normalized.startswith(proposed_normalized + " and ")
+                    or attempted_normalized.startswith("(" + proposed_normalized + ") and ")
+                )
+            ):
                 return attempt
         return None
 
@@ -3019,6 +3038,8 @@ LLM_QUERY_REPLANNER_SCHEMA = {
         "reason": {"type": "string"},
     },
 }
+LLM_QUERY_REPLANNER_SCHEMA_VERSION = "2026-08-02.query-replanner-v2"
+LLM_QUERY_REPLANNER_PROMPT_VERSION = "2026-08-02.deterministic-ladder-first-v1"
 
 
 def validate_llm_query_replanner_result(data, max_queries):
@@ -3040,7 +3061,20 @@ def call_llm_query_replanner(args, request, sample, outcome, deterministic_queri
         args, "llm_judge_model", evidence_audit.LLM_JUDGE_MODEL
     )
     prompt = llm_query_replanner_prompt(request, sample, outcome, deterministic_queries, max_queries)
-    cache_key = hashlib.sha256(json.dumps({"model": model, "prompt": prompt}, sort_keys=True).encode("utf-8")).hexdigest()
+    prior_strategy_fingerprint = hashlib.sha256(json.dumps({
+        "prior_queries": request.get("suggested_queries") or [],
+        "query_history": outcome.get("query_history") or [],
+        "strategy": request.get("strategy_class") or request.get("query_strategy"),
+    }, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
+    cache_key = hashlib.sha256(json.dumps({
+        "candidate": sample,
+        "claim": request.get("claim_id"),
+        "prior_strategy_fingerprint": prior_strategy_fingerprint,
+        "schema_version": LLM_QUERY_REPLANNER_SCHEMA_VERSION,
+        "prompt_version": LLM_QUERY_REPLANNER_PROMPT_VERSION,
+        "model_revision": model,
+        "prompt": prompt,
+    }, sort_keys=True).encode("utf-8")).hexdigest()
     cache_dir = Path(args.outputs_dir) / "llm_query_replanner_cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_path = cache_dir / f"{cache_key}.json"
@@ -3073,6 +3107,9 @@ def call_llm_query_replanner(args, request, sample, outcome, deterministic_queri
             "attempt_statuses": list(execution.get("attempt_statuses") or []),
             "status": "ok",
             "parsed_success": True,
+            "prior_strategy_fingerprint": prior_strategy_fingerprint,
+            "schema_version": LLM_QUERY_REPLANNER_SCHEMA_VERSION,
+            "prompt_version": LLM_QUERY_REPLANNER_PROMPT_VERSION,
         }
     return {
         "refined_query_variants": deterministic_queries[:max_queries],
@@ -3090,6 +3127,9 @@ def call_llm_query_replanner(args, request, sample, outcome, deterministic_queri
         "attempt_statuses": list(execution.get("attempt_statuses") or []),
         "status": execution.get("status"),
         "parsed_success": False,
+        "prior_strategy_fingerprint": prior_strategy_fingerprint,
+        "schema_version": LLM_QUERY_REPLANNER_SCHEMA_VERSION,
+        "prompt_version": LLM_QUERY_REPLANNER_PROMPT_VERSION,
         "fallback_reason": str(
             execution.get("error") or execution.get("status")
         ),
@@ -3315,9 +3355,18 @@ def refined_queries_for_request(request, sample, score_payload, outcome, iterati
     is_core_replan = bool(args and getattr(args, "_replanner_active_claim_is_core", False))
     pending_core_replans = int(getattr(args, "_replanner_core_claims_pending", 0) or 0) if args else 0
     optional_replan_blocked = bool(replanner_eligible and not is_core_replan and pending_core_replans > 0)
+    genomic_safety_claim = str(claim_id or "").endswith((
+        "_AMR_VIRULENCE",
+        "_GENOMIC_LYSOGENY_MARKERS",
+        "_LIFECYCLE_BEHAVIOUR",
+    ))
+    deterministic_ladder_exhausted = bool(
+        not genomic_safety_claim or int(iteration or 1) >= 6
+    )
     within_llm_budget = bool(
         replanner_enabled
         and replanner_eligible
+        and deterministic_ladder_exhausted
         and used_total < total_limit
         and int(used_by_claim.get(claim_id, 0)) < per_claim_limit
         and not optional_replan_blocked
@@ -3344,7 +3393,15 @@ def refined_queries_for_request(request, sample, score_payload, outcome, iterati
 
     if not optional_replan_blocked:
         for index, query in enumerate(queries, start=1):
-            if not query or normalize_query_text(query) in prior:
+            if (
+                not query
+                or normalize_query_text(query) in prior
+                or any(
+                    query_utils.semantic_query_duplicate(query, prior_query)
+                    for prior_query in prior_query_texts
+                    if prior_query
+                )
+            ):
                 continue
             prior_terms = set().union(*(query_term_set(item) for item in prior_query_texts)) if prior_query_texts else set()
             current_terms = query_term_set(query)
@@ -3416,7 +3473,7 @@ def refined_queries_for_request(request, sample, score_payload, outcome, iterati
             })
             if len(refined) >= max_queries:
                 break
-        if not refined:
+        if not refined and not genomic_safety_claim:
             fallback = f'{sample} {domain_terms} direct evidence iteration {iteration}'
             prior_terms = set().union(*(query_term_set(item) for item in prior_query_texts)) if prior_query_texts else set()
             current_terms = query_term_set(fallback)
@@ -3483,6 +3540,17 @@ def refined_queries_for_request(request, sample, score_payload, outcome, iterati
                 "terms_added": sorted(current_terms - prior_terms),
                 "terms_removed": sorted(prior_terms - current_terms),
             })
+        elif not refined and genomic_safety_claim:
+            # Cosmetic wording changes and backend/compiler formatting are not
+            # evidence strategies.  Once every bounded proposal is equivalent
+            # to an executed query, terminalize the acquisition route instead
+            # of manufacturing an iteration-number fallback query.
+            outcome["more_fetching_can_help"] = False
+            outcome["no_materially_new_strategy"] = True
+            outcome["terminal_state"] = "no_materially_new_strategy"
+            outcome["terminal_reason"] = (
+                "all_bounded_replanner_proposals_semantically_duplicate"
+            )
     deterministic_executed = bool(replanner_eligible and refined)
     live_executed = bool(llm_result and llm_result.get("live_call_attempted"))
     cached_executed = bool(llm_result and llm_result.get("cache_hit"))
@@ -3527,10 +3595,12 @@ def refined_queries_for_request(request, sample, score_payload, outcome, iterati
             None if deterministic_executed else
             "disabled" if replanner_eligible and not replanner_enabled else
             "optional_budget_reserved_for_score_critical_claims" if optional_replan_blocked else
+            "deterministic_strategy_ladder_not_exhausted" if replanner_eligible and not deterministic_ladder_exhausted else
             "budget_exhausted" if replanner_eligible and replanner_enabled and not within_llm_budget else
             reason
         ),
         "triggered_by_core_score_claim": is_core_replan,
+        "deterministic_strategy_ladder_exhausted": deterministic_ladder_exhausted,
         "enabled": replanner_enabled,
         "bounded": True,
         "max_calls_per_claim": per_claim_limit,
@@ -3772,6 +3842,9 @@ def build_iteration_fetch_traces(targeted_fetch_phase, iteration, max_iterations
                         "refinement_trigger": pair.get("refinement_trigger"),
                         "terms_added": pair.get("terms_added") or [],
                         "terms_removed": pair.get("terms_removed") or [],
+                        "proposal_source": pair.get("proposal_source"),
+                        "strategy_class": pair.get("strategy_class"),
+                        "extension_decision_id": pair.get("extension_decision_id"),
                     }
         grouped_logs = {}
         for log in logs:
@@ -3878,6 +3951,9 @@ def build_iteration_fetch_traces(targeted_fetch_phase, iteration, max_iterations
                 "refinement_trigger": pair.get("refinement_trigger"),
                 "terms_added": pair.get("terms_added") or [],
                 "terms_removed": pair.get("terms_removed") or [],
+                "proposal_source": pair.get("proposal_source"),
+                "strategy_class": pair.get("strategy_class"),
+                "extension_decision_id": pair.get("extension_decision_id"),
                 "records_found": records_found,
                 "source_failures": source_failures,
                 "source_failure_count": len(source_failures),
@@ -4380,6 +4456,17 @@ def allocate_adaptive_extensions(
                 and repeated_failures >= int(ledger["hard_guards"]["repeated_technical_failures"])
                 else None
             ),
+            capabilities={
+                "keyword_search",
+                *(
+                    ["citation_expansion", "related_records"]
+                    if outcome.get("exact_identity_seed_record_ids") else []
+                ),
+                *(
+                    ["llm_query_replan"]
+                    if getattr(args, "llm_query_replanner_enabled", False) else []
+                ),
+            },
             proposed_strategy=(
                 {
                     "strategy": f"legacy_bounded_strategy_iteration_{iteration + 1}",
@@ -5860,6 +5947,7 @@ def build_evidence_need_plan(args, score_files, iteration=1, prior_iteration_out
         max_total_query_pairs = max(0, int(max_total_backend_queries) // 2)
     query_pair_budget_remaining = max_total_query_pairs
     query_cap_events = []
+    persisted_route_cancellations = []
     previous_plan_snapshot = load_json_file(outputs_dir / "evidence_need_plan.json") if int(iteration or 1) > 1 else {}
     previous_planner_state_cache = (previous_plan_snapshot.get("planner_state_cache") or {}) if isinstance(previous_plan_snapshot, dict) else {}
     planner_state_cache = {}
@@ -6276,6 +6364,28 @@ def build_evidence_need_plan(args, score_files, iteration=1, prior_iteration_out
             })
             fetchable.append(recovered)
             planned_claim_ids.add(leaf_claim_id)
+        sample_route_cancellations = persisted_direct_route_cancellations(
+            outputs_dir,
+            sample,
+            fetchable,
+            iteration=int(iteration or 1),
+        )
+        if sample_route_cancellations:
+            cancelled_claim_ids = {
+                row.get("leaf_claim_id") for row in sample_route_cancellations
+            }
+            fetchable = [
+                request for request in fetchable
+                if (request.get("leaf_claim_id") or request.get("claim_id"))
+                not in cancelled_claim_ids
+            ]
+            persisted_route_cancellations.extend(sample_route_cancellations)
+            for request in annotated_requests:
+                if (request.get("leaf_claim_id") or request.get("claim_id")) in cancelled_claim_ids:
+                    request["stop_reason"] = (
+                        "superseded_by_completed_unambiguous_direct_screen"
+                    )
+                    request["why_not_fetched"] = request["stop_reason"]
         phase_started = time.perf_counter()
         fetchable, skipped_queries = filter_request_queries_by_attempt_manifest(
             args,
@@ -6831,6 +6941,24 @@ def build_evidence_need_plan(args, score_files, iteration=1, prior_iteration_out
             },
             "confidence_effect_allowed": False,
         },
+        "direct_route_precedence": {
+            "schema_version": DIRECT_ROUTE_CANCELLATION_SCHEMA_VERSION,
+            "canonical_owner": "run_evidence_pipeline.run_targeted_fetch_phase",
+            "cancellations": sorted(
+                {
+                    row.get("action_id"): row
+                    for row in persisted_route_cancellations
+                }.values(),
+                key=lambda row: (
+                    row.get("candidate_id") or "",
+                    row.get("leaf_claim_id") or "",
+                ),
+            ),
+            "cancellation_count": len({
+                row.get("action_id") for row in persisted_route_cancellations
+            }),
+            "concurrent_canonical_mutation_allowed": False,
+        },
     }
     # The planner has no audit, parser, or network side effects.  Keep those
     # counters explicit so a slow plan cannot be mistaken for hidden evidence work.
@@ -7065,6 +7193,182 @@ def reconcile_evidence_need_plan_with_fetch_manifest(args, plan: dict):
     return plan
 
 
+def direct_screen_has_suspicious_finding(screen: dict, leaf_registry_key: str) -> bool:
+    summary = dict((screen or {}).get("summary") or {})
+    if leaf_registry_key == "amr_virulence":
+        return bool(
+            summary.get("marker_detected")
+            or int(summary.get("amr_hit_count") or 0) > 0
+            or int(summary.get("virulence_hit_count") or 0) > 0
+        )
+    return bool(
+        summary.get("marker_detected")
+        or int(summary.get("marker_count") or 0) > 0
+    )
+
+
+def direct_route_cancellation_for_result(
+    candidate_id: str,
+    request: dict,
+    result: dict,
+    *,
+    iteration: int,
+) -> dict | None:
+    """Return an auditable cancellation only for an objective terminal screen.
+
+    Positive, ambiguous, unavailable, or failed direct screens deliberately do
+    not cancel literature: those cases can require biological interpretation.
+    """
+    leaf_claim_id = request.get("leaf_claim_id") or request.get("claim_id")
+    leaf_registry_key = str(request.get("leaf_registry_key") or "")
+    if not leaf_registry_key and str(leaf_claim_id).endswith("_AMR_VIRULENCE"):
+        leaf_registry_key = "amr_virulence"
+    elif not leaf_registry_key and str(leaf_claim_id).endswith("_GENOMIC_LYSOGENY_MARKERS"):
+        leaf_registry_key = "lysogeny_lifestyle"
+    if leaf_registry_key not in DIRECT_SCREEN_LEAF_REGISTRY_KEYS:
+        return None
+    if result.get("terminal_reason") not in DIRECT_SCREEN_TERMINAL_REASONS:
+        return None
+    artifact = dict(result.get("artifact") or {})
+    screen = dict(artifact.get("independent_sequence_screen") or {})
+    if (
+        screen.get("status") != "completed"
+        or screen.get("result_status") != "success"
+        or screen.get("returncode") not in {None, 0}
+        or not screen.get("summary")
+        or direct_screen_has_suspicious_finding(screen, leaf_registry_key)
+    ):
+        return None
+    action_id = "direct-route-cancellation-" + hashlib.sha256(
+        f"{candidate_id}|{leaf_claim_id}|{screen.get('cache_key') or screen.get('output_sha256')}".encode(
+            "utf-8"
+        )
+    ).hexdigest()[:20]
+    return {
+        "schema_version": DIRECT_ROUTE_CANCELLATION_SCHEMA_VERSION,
+        "action_id": action_id,
+        "candidate_id": candidate_id,
+        "leaf_claim_id": leaf_claim_id,
+        "leaf_registry_key": leaf_registry_key,
+        "iteration": int(iteration or 1),
+        "primary_route": (
+            "independent_amrfinderplus_screen"
+            if leaf_registry_key == "amr_virulence"
+            else "independent_pharokka_marker_screen"
+        ),
+        "direct_terminal_reason": result.get("terminal_reason"),
+        "direct_screen_status": screen.get("status"),
+        "direct_screen_result_status": screen.get("result_status"),
+        "direct_screen_cache_hit": bool(screen.get("cache_hit")),
+        "direct_screen_subprocess_executed": bool(screen.get("subprocess_executed")),
+        "direct_screen_output_sha256": screen.get("output_sha256"),
+        "direct_screen_summary": dict(screen.get("summary") or {}),
+        "superseded_routes": [
+            "pending_literature_queries",
+            "later_query_iterations",
+            "llm_query_replanning",
+            "borderline_triage",
+            "finalist_judgment",
+            "non_material_fulltext_retrieval",
+        ],
+        "terminal_state": "superseded_by_completed_unambiguous_direct_screen",
+        "scientific_reason": (
+            "completed independent direct screen reported no configured markers; "
+            "routine literature cannot improve this objective screen result"
+        ),
+        "literature_fallback_remains_eligible_for": [
+            "suspicious_feature_detected",
+            "ambiguous_screen_output",
+            "biological_interpretation_required",
+            "direct_screen_technical_blocker",
+            "independent_second_route_required_by_schema",
+        ],
+    }
+
+
+def persisted_direct_route_cancellations(
+    outputs_dir: Path,
+    candidate_id: str,
+    requests: list[dict],
+    *,
+    iteration: int,
+) -> list[dict]:
+    artifact_dir = Path(outputs_dir) / "targeted_genome_database_metadata"
+    cancellations = []
+    for request in requests or []:
+        leaf_claim_id = request.get("leaf_claim_id") or request.get("claim_id")
+        path = artifact_dir / f"{candidate_id}_{leaf_claim_id}_genome_database.json".replace("/", "_")
+        artifact = load_json_file(path)
+        if not artifact:
+            continue
+        cancellation = direct_route_cancellation_for_result(
+            candidate_id,
+            request,
+            {
+                "artifact": artifact,
+                "terminal_reason": artifact.get("terminal_reason"),
+            },
+            iteration=iteration,
+        )
+        if cancellation:
+            cancellation["direct_state_source"] = "persisted_run_artifact"
+            cancellations.append(cancellation)
+    return cancellations
+
+
+def apply_direct_route_cancellations_to_plan(plan: dict, cancellations: list[dict]) -> None:
+    cancelled = {
+        (row.get("candidate_id"), row.get("leaf_claim_id")): row
+        for row in cancellations
+    }
+    for sample_plan in plan.get("samples") or []:
+        sample = sample_plan.get("sample")
+        sample_plan["requests"] = [
+            request for request in sample_plan.get("requests") or []
+            if (sample, request.get("leaf_claim_id") or request.get("claim_id"))
+            not in cancelled
+        ]
+        sample_plan["high_priority_fetchable_request_count"] = len(
+            sample_plan.get("requests") or []
+        )
+        sample_plan["external_fetch_required"] = bool(sample_plan.get("requests"))
+    slots = (plan.get("query_deduplication") or {}).get("query_slot_records") or []
+    for slot in slots:
+        key = (
+            slot.get("candidate_id") or canonical_candidate_id(slot),
+            slot.get("leaf_claim_id") or slot.get("claim_id"),
+        )
+        cancellation = cancelled.get(key)
+        if not cancellation:
+            continue
+        if slot.get("route") == "external_database_route" or slot.get("required_route") == "external_database_route":
+            continue
+        if slot.get("state") == "executed":
+            continue
+        slot.update({
+            "state": "skipped",
+            "stop_reason": "superseded_by_completed_unambiguous_direct_screen",
+            "reason": "superseded_by_completed_unambiguous_direct_screen",
+            "terminal_state": cancellation["terminal_state"],
+            "cancellation_action_id": cancellation["action_id"],
+            "state_reason_trace": list(slot.get("state_reason_trace") or []) + [{
+                "state": "skipped",
+                "reason": "superseded_by_completed_unambiguous_direct_screen",
+                "action_id": cancellation["action_id"],
+            }],
+        })
+    plan["direct_route_precedence"] = {
+        "schema_version": DIRECT_ROUTE_CANCELLATION_SCHEMA_VERSION,
+        "canonical_owner": "run_evidence_pipeline.run_targeted_fetch_phase",
+        "cancellations": sorted(
+            cancellations,
+            key=lambda row: (row.get("candidate_id") or "", row.get("leaf_claim_id") or ""),
+        ),
+        "cancellation_count": len(cancellations),
+        "concurrent_canonical_mutation_allowed": False,
+    }
+
+
 def run_targeted_fetch_phase(args, evidence_need_plan: dict, score_file_by_path: dict, iteration=1):
     if args.skip_fetch:
         return {
@@ -7166,6 +7470,7 @@ def run_targeted_fetch_phase(args, evidence_need_plan: dict, score_file_by_path:
 
     database_completed = []
     database_failures = []
+    direct_route_cancellations = []
     database_artifact_dir = Path(args.outputs_dir) / "targeted_genome_database_metadata"
     database_reference_cache = {}
     for job in database_jobs:
@@ -7198,6 +7503,11 @@ def run_targeted_fetch_phase(args, evidence_need_plan: dict, score_file_by_path:
                 "backend_calls_avoided": int(result.get("backend_calls_avoided") or 0),
                 "attempt_id": attempt.get("canonical_record_id"),
             })
+            cancellation = direct_route_cancellation_for_result(
+                job["sample"], request, result, iteration=iteration,
+            )
+            if cancellation:
+                direct_route_cancellations.append(cancellation)
         except Exception as exc:
             database_failures.append({
                 "sample": job["sample"],
@@ -7207,6 +7517,39 @@ def run_targeted_fetch_phase(args, evidence_need_plan: dict, score_file_by_path:
             print(f"Authoritative database lookup failed for {job['sample']}: {exc}")
             if not args.continue_on_audit_error:
                 raise
+
+    if direct_route_cancellations:
+        cancelled_claims = {
+            (row.get("candidate_id"), row.get("leaf_claim_id"))
+            for row in direct_route_cancellations
+        }
+        filtered_samples = []
+        for sample_plan in samples_to_fetch:
+            retained_requests = [
+                request for request in sample_plan.get("requests") or []
+                if (
+                    sample_plan.get("sample"),
+                    request.get("leaf_claim_id") or request.get("claim_id"),
+                ) not in cancelled_claims
+            ]
+            if retained_requests:
+                query_plan = write_targeted_query_plan(
+                    Path(args.outputs_dir),
+                    sample_plan.get("sample"),
+                    retained_requests,
+                    iteration=iteration,
+                )
+                filtered_samples.append({
+                    **sample_plan,
+                    "requests": retained_requests,
+                    "targeted_query_plan": str(query_plan),
+                    "high_priority_fetchable_request_count": len(retained_requests),
+                })
+        samples_to_fetch = filtered_samples
+        apply_direct_route_cancellations_to_plan(
+            evidence_need_plan, direct_route_cancellations,
+        )
+        write_evidence_need_plan_artifact(Path(args.outputs_dir), evidence_need_plan)
 
     completed = []
     failures = []
@@ -7320,6 +7663,7 @@ def run_targeted_fetch_phase(args, evidence_need_plan: dict, score_file_by_path:
         })
         print(f"Targeted fetch failed for {job['sample']}: {exc}")
 
+    worker_wait_started = time.perf_counter()
     if worker_count == 1:
         for job in jobs:
             try:
@@ -7329,6 +7673,7 @@ def run_targeted_fetch_phase(args, evidence_need_plan: dict, score_file_by_path:
                 if not args.continue_on_audit_error:
                     raise
     else:
+        worker_results = []
         with ProcessPoolExecutor(max_workers=worker_count) as executor:
             future_to_job = {
                 executor.submit(_targeted_fetch_worker, job): job
@@ -7337,11 +7682,22 @@ def run_targeted_fetch_phase(args, evidence_need_plan: dict, score_file_by_path:
             for future in as_completed(future_to_job):
                 job = future_to_job[future]
                 try:
-                    handle_success(job, future.result())
+                    worker_results.append((job, future.result(), None))
                 except Exception as exc:
-                    handle_failure(job, exc)
-                    if not args.continue_on_audit_error:
-                        raise
+                    worker_results.append((job, None, exc))
+        # Workers own candidate-scoped acquisition only.  The parent applies
+        # all canonical manifests and ledger mutations in candidate order so
+        # completion timing cannot change artifact ordering or hashes.
+        for job, result, error in sorted(
+            worker_results, key=lambda row: row[0].get("sample", "")
+        ):
+            if error is None:
+                handle_success(job, result)
+            else:
+                handle_failure(job, error)
+                if not args.continue_on_audit_error:
+                    raise error
+    worker_wait_seconds = round(time.perf_counter() - worker_wait_started, 6)
 
     completed.sort(key=lambda item: item.get("sample", ""))
     failures.sort(key=lambda item: item.get("sample", ""))
@@ -7349,6 +7705,9 @@ def run_targeted_fetch_phase(args, evidence_need_plan: dict, score_file_by_path:
     return {
         "skipped": False,
         "workers": worker_count,
+        "parallel_wait_seconds": worker_wait_seconds if worker_count > 1 else 0.0,
+        "worker_wall_seconds": worker_wait_seconds,
+        "canonical_merge_owner": "parent_process_candidate_sorted",
         "completed_count": len(completed),
         "failed_count": len(failures),
         "completed": completed,
@@ -7363,6 +7722,8 @@ def run_targeted_fetch_phase(args, evidence_need_plan: dict, score_file_by_path:
             "backend_calls_avoided": sum(int(row.get("backend_calls_avoided") or 0) for row in database_completed),
             "backend_requests_executed": sum(int(row.get("backend_requests_executed") or 0) for row in database_completed),
         },
+        "direct_route_cancellations": direct_route_cancellations,
+        "direct_route_cancellation_count": len(direct_route_cancellations),
         "reaudit_score_files": sorted(set(reaudit_score_files)),
     }
 
@@ -9390,6 +9751,240 @@ def pipeline_timing_notes():
     }
 
 
+def build_customer_cache_policy(args) -> dict:
+    full_clean = bool(getattr(args, "full_clean_rebuild", False))
+    return {
+        "schema_version": "2026-08-03.customer-selective-cache-policy-v1",
+        "mode": "full_clean" if full_clean else "selective_reuse",
+        "full_clean_mode_preserved": True,
+        "sequence_screens": {
+            "reuse_contract": [
+                "sequence_sha256", "accession_version", "tool",
+                "tool_version", "database_version", "database_date",
+                "database_identity_sha256", "parameters",
+                "parser_schema_version", "cache_schema_version",
+            ],
+            "fresh_required": full_clean,
+        },
+        "paper_metadata_and_fulltext": {
+            "reuse": "immutable_content_with_source_and_content_hash_provenance",
+        },
+        "search_results": {
+            "freshness_policy": "fetch_attempt_retry_window_then_backend_refresh",
+            "freshness_days": int(getattr(args, "fetch_retry_after_days", DEFAULT_FETCH_RETRY_AFTER_DAYS) or DEFAULT_FETCH_RETRY_AFTER_DAYS),
+            "forced_refresh": bool(getattr(args, "refresh_literature_cache", False)),
+        },
+        "deterministic_judgments": {
+            "reuse_contract": ["evidence", "claim", "rules", "schema"],
+        },
+        "llm_judgments": {
+            "reuse_contract": [
+                "model", "prompt", "schema", "claim", "passage",
+                "identity_contract",
+            ],
+            "fresh_required": bool(getattr(args, "refresh_llm_judge_cache", False)),
+        },
+        "final_reports": {
+            "reuse_allowed": False,
+            "policy": "always_recompute_from_current_canonical_evidence_state",
+        },
+        "client_provenance": "fresh_acquisition_and_cached_revalidation_distinguished",
+    }
+
+
+RUNTIME_ROUTE_LEDGER_SCHEMA_VERSION = "2026-08-03.runtime-route-ledger-v1"
+
+
+def _load_json_object(path: Path) -> dict:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def build_runtime_route_ledger(
+    outputs_dir: Path,
+    snapshot: dict,
+    timing_rows: list,
+) -> dict:
+    """Build one truthful timing/yield owner from every completed iteration.
+
+    Route timers are inclusive diagnostic timers.  Exclusive phase timers are
+    reconciled separately so parallel candidate rows are never added to the
+    wall clock as if they ran serially.
+    """
+    wall_seconds = round(float(snapshot.get("elapsed_seconds") or 0.0), 6)
+    phases = snapshot.get("phases") or {}
+    rows_by_stage = {}
+    for row in timing_rows:
+        if row.get("skipped") or row.get("skipped_unchanged_sample"):
+            continue
+        stage = str(row.get("stage") or "unclassified")
+        rows_by_stage.setdefault(stage, []).append(row)
+
+    stage_wall = {}
+    for stage, rows in rows_by_stage.items():
+        seconds = [max(0.0, float(row.get("seconds") or 0.0)) for row in rows]
+        worker_count = int((phases.get(stage) or {}).get("workers") or 1)
+        stage_wall[stage] = round(
+            max(seconds) if worker_count > 1 and len(seconds) > 1 else sum(seconds),
+            6,
+        )
+
+    def phase_owner(stage: str) -> str:
+        if stage == "compare_scores":
+            return "reporting"
+        if stage == "audit_integrity_verification":
+            return "verification"
+        if stage == "broad_fetch" or stage.startswith("targeted_fetch"):
+            return "retrieval"
+        if "evidence_need_plan" in stage or "planning" in stage:
+            return "planning"
+        if "audit" in stage or stage.startswith("rag_"):
+            return "adjudication"
+        return "pipeline_orchestration"
+
+    exclusive_phases = {
+        key: round(sum(
+            seconds for stage, seconds in stage_wall.items()
+            if phase_owner(stage) == key
+        ), 6)
+        for key in (
+            "planning", "retrieval", "adjudication", "reporting",
+            "verification", "pipeline_orchestration",
+        )
+    }
+    measured = round(sum(exclusive_phases.values()), 6)
+    parallel_overlap = round(max(0.0, measured - wall_seconds), 6)
+    unattributed = round(max(0.0, wall_seconds - measured), 6)
+    reconciled = round(measured - parallel_overlap + unattributed, 6)
+
+    fetch_metadata = [
+        _load_json_object(path)
+        for path in sorted((outputs_dir / "targeted_fetch_metadata").glob("*.json"))
+    ]
+    fetch_metadata = [row for row in fetch_metadata if row]
+    fetch_logs = [
+        log for metadata in fetch_metadata
+        for log in metadata.get("fetch_log") or []
+        if isinstance(log, dict)
+    ]
+    backend_routes = {}
+    for backend in ("PubMed", "Europe PMC"):
+        logs = [row for row in fetch_logs if row.get("database") == backend]
+        executed = [row for row in logs if row.get("executed", True)]
+        backend_routes[backend] = {
+            "elapsed_seconds": round(sum(float(row.get("elapsed_seconds") or 0.0) for row in executed), 6),
+            "call_count": len(executed),
+            "skipped_by_circuit_breaker": len([
+                row for row in logs if row.get("status") == "skipped_circuit_breaker"
+            ]),
+            "raw_result_yield": sum(int(row.get("result_count") or 0) for row in executed),
+            "exact_identity_yield": sum(int(row.get("new_identity_survivors") or 0) for row in executed),
+            "directness_yield": sum(int(row.get("new_directness_survivors") or 0) for row in executed),
+        }
+
+    fulltext_rows = [
+        metadata.get("fulltext_retrieval") or {}
+        for metadata in fetch_metadata
+    ]
+    fulltext_route = {
+        "policy": "abstract_first_material_ambiguity_only",
+        "elapsed_seconds": round(sum(float(row.get("elapsed_seconds") or 0.0) for row in fulltext_rows), 6),
+        "call_count": sum(int(row.get("retrieval_requests") or 0) for row in fulltext_rows),
+        "scientific_yield": sum(int(row.get("obtained") or 0) for row in fulltext_rows),
+        "duplicate_requests_avoided": sum(int(row.get("duplicate_requests_avoided") or 0) for row in fulltext_rows),
+    }
+
+    screen_routes = {}
+    screen_dir = outputs_dir / "targeted_genome_database_metadata"
+    for path in sorted(screen_dir.glob("*_genome_database.json")):
+        payload = _load_json_object(path)
+        screen = payload.get("independent_sequence_screen") or {}
+        tool = str(screen.get("tool") or "unknown_direct_screen")
+        row = screen_routes.setdefault(tool, {
+            "elapsed_seconds": 0.0,
+            "call_count": 0,
+            "fresh_subprocess_executions": 0,
+            "cache_hits": 0,
+            "scientific_yield": 0,
+        })
+        if screen.get("executed"):
+            row["call_count"] += 1
+            row["elapsed_seconds"] += float(screen.get("runtime_seconds") or 0.0)
+        row["fresh_subprocess_executions"] += int(bool(screen.get("subprocess_executed")))
+        row["cache_hits"] += int(bool(screen.get("cache_hit") or screen.get("execution_mode") == "cache_reuse"))
+        row["scientific_yield"] += int(screen.get("result_status") == "success")
+    for row in screen_routes.values():
+        row["elapsed_seconds"] = round(row["elapsed_seconds"], 6)
+
+    llm_events = list(((snapshot.get("llm_attempt_ledger") or {}).get("events") or []))
+    llm_routes = {}
+    for event in llm_events:
+        stage = str(event.get("stage") or "unknown")
+        row = llm_routes.setdefault(stage, {
+            "elapsed_seconds": 0.0,
+            "call_count": 0,
+            "scientific_yield": 0,
+            "accepted_link_yield": 0,
+        })
+        row["call_count"] += 1
+        row["elapsed_seconds"] += float(event.get("elapsed_seconds") or 0.0)
+        accepted = bool(event.get("scientific_judgment_accepted"))
+        row["scientific_yield"] += int(accepted)
+        row["accepted_link_yield"] += int(accepted and bool(event.get("durable_consumer")))
+    for row in llm_routes.values():
+        row["elapsed_seconds"] = round(row["elapsed_seconds"], 6)
+
+    parallel_wait = round(sum(
+        float(phase.get("parallel_wait_seconds") or 0.0)
+        for name, phase in phases.items()
+        if name.startswith("targeted_fetch") and isinstance(phase, dict)
+    ), 6)
+    cache_lookup_count = sum(
+        int((metadata.get("literature_cache") or {}).get("lookup_count") or 0)
+        for metadata in fetch_metadata
+    )
+    cache_materializations = sum(
+        int(metadata.get("reused_records_revalidated") or 0)
+        for metadata in fetch_metadata
+    ) + sum(int(row.get("cache_hits") or 0) for row in screen_routes.values())
+
+    return {
+        "schema_version": RUNTIME_ROUTE_LEDGER_SCHEMA_VERSION,
+        "canonical_owner": "evidence_pipeline_runtime_route_ledger",
+        "run_id": snapshot.get("run_id"),
+        "status": snapshot.get("status"),
+        "wall_clock_runtime_seconds": wall_seconds,
+        "exclusive_phase_seconds": exclusive_phases,
+        "stage_wall_seconds": stage_wall,
+        "reconciliation": {
+            "measured_phase_seconds": measured,
+            "parallel_overlap_credit_seconds": parallel_overlap,
+            "unattributed_orchestration_seconds": unattributed,
+            "reconciled_seconds": reconciled,
+            "difference_seconds": round(wall_seconds - reconciled, 6),
+            "tolerance_seconds": round(max(0.05, wall_seconds * 0.01), 6),
+            "within_tolerance": abs(wall_seconds - reconciled) <= max(0.05, wall_seconds * 0.01),
+        },
+        "routes": {
+            "literature_backends": backend_routes,
+            "full_text": fulltext_route,
+            "direct_genome_screens": screen_routes,
+            "llm_by_stage": llm_routes,
+        },
+        "parallel_wait_seconds": parallel_wait,
+        "cache": {
+            "lookup_count": cache_lookup_count,
+            "materialization_count": cache_materializations,
+            "final_reports_recomputed": True,
+            "fresh_vs_cached_provenance_required": True,
+        },
+        "cache_policy": snapshot.get("cache_policy") or {},
+    }
+
+
 def write_pipeline_state(outputs_dir: Path, summary: dict, timing_rows: list, started: float, status: str):
     snapshot = dict(summary)
     snapshot["llm_attempt_ledger"] = {
@@ -9427,6 +10022,12 @@ def write_pipeline_state(outputs_dir: Path, summary: dict, timing_rows: list, st
     }
     timing_path = outputs_dir / "pipeline_timing_report.json"
     timing_path.write_text(json.dumps(timing_report, indent=2, ensure_ascii=False), encoding="utf-8")
+    route_ledger = build_runtime_route_ledger(outputs_dir, snapshot, timing_rows)
+    route_ledger_path = outputs_dir / "runtime_route_ledger.json"
+    route_ledger_path.write_text(
+        json.dumps(route_ledger, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
     return snapshot, summary_path, timing_path
 
 
@@ -10491,6 +11092,7 @@ def run_pipeline(args):
         "outputs_root": str(layout.root),
         "output_layout": layout.to_dict(),
         "cache_reuse_status": cache_reuse_status,
+        "cache_policy": build_customer_cache_policy(args),
         "screening_capabilities": args.screening_capability_snapshot,
         "screening_capability_artifact": str(screening_capability_path),
         "scientific_run_context": args.scientific_run_context,

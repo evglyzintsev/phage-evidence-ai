@@ -16,9 +16,165 @@ import fetch_papers  # noqa: E402
 import genome_database  # noqa: E402
 import query_utils  # noqa: E402
 import run_evidence_pipeline  # noqa: E402
+import verify_audit_integrity  # noqa: E402
 
 
 class Issue133ApplicabilityRuntimeTests(unittest.TestCase):
+    def test_wrong_identity_is_rejected_without_llm_call(self):
+        item = {
+            "claim_id": "T7_LIFECYCLE_BEHAVIOUR",
+            "canonical_record_id": "pmid-wrong-phage",
+            "evidence_quality": "related_context",
+            "claim_support_quality": "non_target",
+            "paper_json_route": "rejected_for_this_claim",
+            "text": "A different phage forms stable lysogens.",
+        }
+        with mock.patch.object(
+            evidence_audit, "apply_optional_llm_judge",
+            side_effect=AssertionError("wrong identity must not reach LLM"),
+        ):
+            result = evidence_audit.apply_llm_judge_if_eligible(
+                item, "T7", "lifestyle_safety", {}, enabled=True,
+            )
+        self.assertFalse(result["llm_judge_used"])
+        self.assertFalse(result["llm_judge_eligibility"]["eligible"])
+
+    def test_unambiguous_direct_passage_is_deterministic(self):
+        item = {
+            "claim_id": "Phi29_LIFECYCLE_BEHAVIOUR",
+            "canonical_record_id": "pmid-phi29-direct",
+            "evidence_quality": "direct_sample",
+            "claim_support_quality": "direct_support",
+            "paper_json_route": "supports_score_claim",
+            "applicability_judgment_status": "resolved",
+            "text": "Phage phi29 is virulent with no known lysogenic cycle.",
+        }
+        with mock.patch.object(
+            evidence_audit, "apply_optional_llm_judge",
+            side_effect=AssertionError("unambiguous passage must stay deterministic"),
+        ):
+            result = evidence_audit.apply_llm_judge_if_eligible(
+                item, "Phi29", "lifestyle_safety", {}, enabled=True,
+            )
+        self.assertEqual(
+            result["llm_judge_skipped_reason"],
+            "deterministically_resolved_material_passage",
+        )
+
+    def test_ambiguous_lifecycle_passage_reaches_llm(self):
+        item = {
+            "claim_id": "T3_LIFECYCLE_BEHAVIOUR",
+            "canonical_record_id": "pmid-t3-ambiguous",
+            "evidence_quality": "direct_sample",
+            "claim_support_quality": "partial_support",
+            "paper_json_route": "requires_full_text_for_score_claim",
+            "applicability_judgment_status": "pending",
+            "ambiguous_material_applicability": True,
+            "judgment_pending": True,
+            "text": "T3 exhibited a lysogenic response in the tested culture.",
+        }
+        with mock.patch.object(
+            evidence_audit,
+            "apply_optional_llm_judge",
+            side_effect=lambda row, *_a, **_k: {**row, "llm_judge_used": True},
+        ) as judge:
+            result = evidence_audit.apply_llm_judge_if_eligible(
+                item, "T3", "lifestyle_safety", {}, enabled=True,
+            )
+        judge.assert_called_once()
+        self.assertTrue(result["llm_judge_eligibility"]["eligible"])
+
+    def test_conflicting_accepted_evidence_requires_structured_synthesis(self):
+        evidence = [
+            {
+                "evidence_id": "supporting-study",
+                "accepted_evidence": True,
+                "paper_json_route": "supports_score_claim",
+                "claim_support_quality": "direct_support",
+                "text": "T7 is strictly lytic under standard growth conditions.",
+            },
+            {
+                "evidence_id": "weakening-study",
+                "accepted_evidence": True,
+                "paper_json_route": "weakens_score_claim",
+                "claim_support_quality": "partial_support",
+                "text": "T7 shows a carrier state under nutrient limitation.",
+            },
+        ]
+        disabled = evidence_audit.synthesize_conflicting_evidence(
+            evidence, "T7", "T7_LIFECYCLE_BEHAVIOUR", "lifestyle_safety", {},
+            enabled=False,
+        )
+        self.assertTrue(disabled["required"])
+        self.assertFalse(disabled["executed"])
+        structured = {
+            "compatibility": "conditionally_compatible",
+            "conclusion": "weakens",
+            "reason": "The outcomes coexist under different nutrient conditions.",
+            "scope_conditions": ["nutrient limitation"],
+            "considered_evidence_ids": ["supporting-study", "weakening-study"],
+        }
+        with mock.patch.object(
+            evidence_audit,
+            "run_scoped_llm_json_call",
+            return_value={"status": "ok", "result": structured},
+        ) as call:
+            result = evidence_audit.synthesize_conflicting_evidence(
+                evidence, "T7", "T7_LIFECYCLE_BEHAVIOUR", "lifestyle_safety", {},
+                enabled=True,
+            )
+        call.assert_called_once()
+        self.assertTrue(result["executed"])
+        self.assertEqual(result["result"]["conclusion"], "weakens")
+
+    def test_strict_verifier_rejects_disabled_llm_for_eligible_passage(self):
+        eligibility = {
+            "eligible": True,
+            "candidate_identity_exact": True,
+            "scientific_domain_correct": True,
+            "passage_present": True,
+            "material_to_selected_leaf": True,
+            "could_change_leaf_or_parent": True,
+            "stable_judgment_eligibility_key": "eligibility-key",
+        }
+        plan = {
+            "summary": {
+                "llm_live_calls_planned": 0,
+                "llm_live_calls_attempted": 0,
+            },
+            "plan_items": [{
+                "plan_item_id": "plan-eligible",
+                "evidence_id": "evidence-eligible",
+                "claim_id": "T3_LIFECYCLE_BEHAVIOUR",
+                "target_type": "automated_ambiguity",
+                "allowed_by_judge_finalists_only": True,
+                "identity_tier": "direct_sample",
+                "evidence_domain": "lysogeny_lifestyle",
+                "claim_domain": "lifestyle_safety",
+                "directness": "material_ambiguity",
+                "rejection_status": "accepted_ambiguity_candidate",
+                "should_judge": True,
+                "skip_reason": None,
+                "canonical_record_id": "pmid-eligible",
+                "passage_sha256": "a" * 64,
+                "judgment_schema_version": "0.9.1",
+                "eligibility_schema_version": "eligibility-v1",
+                "eligibility": eligibility,
+            }],
+            "live_call_records": [],
+        }
+        errors = []
+        verify_audit_integrity.verify_llm_judge_plan(
+            plan,
+            {
+                "llm_judge_enabled": False,
+                "llm_final_judge_live_calls_planned": 0,
+                "llm_final_judge_live_calls_attempted": 0,
+            },
+            errors,
+        )
+        self.assertTrue(any("disabled" in error for error in errors))
+
     def test_t3_transient_state_is_not_stable_lysogeny_or_marker_proof(self):
         result = evidence_audit.classify_lifecycle_applicability(
             "T3 shifts from lytic infection to a transient lysogenic infection under glucose starvation.",

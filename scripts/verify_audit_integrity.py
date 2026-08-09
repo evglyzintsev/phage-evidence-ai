@@ -3879,6 +3879,48 @@ def verify_evidence_need_plan(plan, errors, query_accounting=None):
         if executed_slot_ids and not executed_slot_ids.issubset(plan_slot_ids):
             add_error(errors, "query accounting executed a slot absent from evidence_need_plan canonical query slots")
 
+    direct_precedence = plan.get("direct_route_precedence") or {}
+    cancellations = direct_precedence.get("cancellations") or []
+    if cancellations:
+        if direct_precedence.get("canonical_owner") != "run_evidence_pipeline.run_targeted_fetch_phase":
+            add_error(errors, "direct-route cancellation has a noncanonical owner")
+        action_ids = [row.get("action_id") for row in cancellations]
+        if any(not action_id for action_id in action_ids) or len(action_ids) != len(set(action_ids)):
+            add_error(errors, "direct-route cancellation action IDs are missing or duplicated")
+        cancelled_claims = set()
+        for row in cancellations:
+            for field in (
+                "candidate_id", "leaf_claim_id", "leaf_registry_key",
+                "primary_route", "direct_terminal_reason", "terminal_state",
+                "scientific_reason", "superseded_routes",
+            ):
+                if not row.get(field):
+                    add_error(errors, f"direct-route cancellation missing {field}")
+            if row.get("leaf_registry_key") not in {"amr_virulence", "lysogeny_lifestyle"}:
+                add_error(errors, "direct-route cancellation applied outside objective genomic screens")
+            summary = row.get("direct_screen_summary") or {}
+            suspicious = bool(
+                summary.get("marker_detected")
+                or int(summary.get("marker_count") or 0) > 0
+                or int(summary.get("amr_hit_count") or 0) > 0
+                or int(summary.get("virulence_hit_count") or 0) > 0
+            )
+            if suspicious:
+                add_error(errors, f"{row.get('leaf_claim_id')}: suspicious direct screen incorrectly cancelled interpretation routes")
+            cancelled_claims.add((row.get("candidate_id"), row.get("leaf_claim_id")))
+        for query in (query_accounting or {}).get("logical_query_records") or []:
+            key = (
+                query.get("candidate_id"),
+                query.get("leaf_claim_id") or query.get("claim_id"),
+            )
+            if (
+                key in cancelled_claims
+                and query.get("executed") is True
+                and query.get("route_type") != "external_database_route"
+                and query.get("required_route") != "external_database_route"
+            ):
+                add_error(errors, f"{key[1]}: literature continued after terminal direct-screen cancellation")
+
     replanner = plan.get("llm_query_replanner")
     if not isinstance(replanner, dict):
         add_error(errors, "evidence_need_plan missing bounded llm_query_replanner trace")
@@ -3946,6 +3988,11 @@ def verify_evidence_need_plan(plan, errors, query_accounting=None):
         if item.get("triggered") and not item.get("refined_query_variants"):
             add_error(errors, f"llm_query_replanner item {item.get('claim_id')} triggered without refined variants")
         used = bool(item.get("live_call_attempted") or item.get("cache_hit"))
+        if cancellations and used and any(
+            item.get("claim_id") == row.get("leaf_claim_id")
+            for row in cancellations
+        ):
+            add_error(errors, f"{item.get('claim_id')}: query replanner ran after terminal direct-screen cancellation")
         if used:
             claim_id = item.get("claim_id")
             calls_total += 1
@@ -4668,6 +4715,24 @@ def verify_llm_judge_plan(llm_plan, run_summary, errors):
             add_error(errors, f"llm_judge_plan item {item.get('plan_item_id')} missing skip_reason")
         if item.get("should_judge") is True and item.get("allowed_by_judge_finalists_only") is not True:
             add_error(errors, f"llm_judge_plan item {item.get('plan_item_id')} judges evidence blocked by finalist policy")
+        eligibility = item.get("eligibility") or {}
+        if item.get("eligibility_schema_version"):
+            for field in (
+                "candidate_identity_exact", "scientific_domain_correct",
+                "passage_present", "material_to_selected_leaf",
+                "could_change_leaf_or_parent",
+                "stable_judgment_eligibility_key",
+            ):
+                if field not in eligibility:
+                    add_error(errors, f"llm_judge_plan item {item.get('plan_item_id')} eligibility missing {field}")
+            if not item.get("canonical_record_id") or not item.get("passage_sha256") or not item.get("judgment_schema_version"):
+                add_error(errors, f"llm_judge_plan item {item.get('plan_item_id')} lacks stable judgment dedup identity")
+            if item.get("should_judge") is True and eligibility.get("eligible") is not True:
+                add_error(errors, f"llm_judge_plan item {item.get('plan_item_id')} judged an ineligible passage")
+            if item.get("should_judge") is False and eligibility.get("eligible") is True:
+                add_error(errors, f"llm_judge_plan item {item.get('plan_item_id')} skipped an LLM-eligible ambiguous passage")
+    if should_judge_items and run_summary.get("llm_judge_enabled") is False:
+        add_error(errors, "production LLM judge is disabled while scientifically eligible evidence exists")
     if int(plan_summary.get("llm_live_calls_attempted") or 0) != attempted:
         add_error(errors, "llm_judge_plan live attempts contradict report summary")
     if int(plan_summary.get("llm_live_calls_planned") or 0) != planned:
@@ -7376,6 +7441,36 @@ def verify_runtime_profile(runtime_profile, run_summary, errors):
         add_error(errors, "LLM timeout hard stop was reached but timeout_stop_triggered is false")
 
 
+def verify_runtime_route_ledger(report_json_path: Path, errors):
+    path = Path(report_json_path).parent / "runtime_route_ledger.json"
+    if not path.exists():
+        # Archived runs and standalone fixtures predate the canonical ledger.
+        return
+    ledger = read_json(path)
+    if ledger.get("canonical_owner") != "evidence_pipeline_runtime_route_ledger":
+        add_error(errors, "runtime_route_ledger has a noncanonical timing owner")
+    reconciliation = ledger.get("reconciliation") or {}
+    wall = as_float(ledger.get("wall_clock_runtime_seconds"))
+    reconciled = as_float(reconciliation.get("reconciled_seconds"))
+    tolerance = as_float(reconciliation.get("tolerance_seconds"), max(0.05, wall * 0.01))
+    if reconciliation.get("within_tolerance") is not True:
+        add_error(errors, "runtime_route_ledger does not reconcile within its documented tolerance")
+    if abs(wall - reconciled) > tolerance:
+        add_error(errors, "runtime_route_ledger reconciled runtime contradicts wall clock")
+    routes = ledger.get("routes") or {}
+    for backend, row in (routes.get("literature_backends") or {}).items():
+        if int(row.get("call_count") or 0) > 0 and as_float(row.get("elapsed_seconds")) <= 0.0:
+            add_error(errors, f"runtime_route_ledger reports executed {backend} calls with zero runtime")
+    for tool, row in (routes.get("direct_genome_screens") or {}).items():
+        if int(row.get("fresh_subprocess_executions") or 0) > 0 and as_float(row.get("elapsed_seconds")) <= 0.0:
+            add_error(errors, f"runtime_route_ledger reports executed {tool} subprocesses with zero runtime")
+    for stage, row in (routes.get("llm_by_stage") or {}).items():
+        if int(row.get("call_count") or 0) > 0 and as_float(row.get("elapsed_seconds")) <= 0.0:
+            add_error(errors, f"runtime_route_ledger reports executed {stage} LLM calls with zero runtime")
+    if (ledger.get("cache") or {}).get("final_reports_recomputed") is not True:
+        add_error(errors, "runtime_route_ledger cache policy permits final-report reuse")
+
+
 def verify_literature_target_trace(trace, report, errors):
     if not isinstance(trace.get("claims"), list):
         add_error(errors, "literature_target_trace.json missing claims")
@@ -8310,6 +8405,24 @@ def verify_llm_evidence_consumption(report_dir: Path, errors):
         errors_count = int(counters.get("llm_judge_errors") or 0)
         timeouts = int(counters.get("llm_judge_timeouts") or 0)
         rows = consumption.get("claim_verdicts") or []
+        for claim in backend.get("claim_audits") or []:
+            directions = set()
+            for evidence in claim.get("paper_evidence_used") or []:
+                route = evidence.get("paper_json_route")
+                if route in {"supports_score_claim", "partially_supports_score_claim"}:
+                    directions.add("supports")
+                elif route in {"supports_risk_penalty", "weakens_score_claim"}:
+                    directions.add("weakens")
+                elif route == "contradicts_score_claim":
+                    directions.add("contradicts")
+            synthesis = claim.get("conflicting_evidence_synthesis") or {}
+            if len(directions) > 1:
+                if synthesis.get("required") is not True:
+                    add_error(errors, f"{path.name}: {claim.get('claim_id')} conflicting accepted evidence lacks required synthesis")
+                if synthesis.get("executed") is not True or synthesis.get("status") != "completed":
+                    add_error(errors, f"{path.name}: {claim.get('claim_id')} conflicting accepted evidence was not synthesized by the LLM")
+                if not (synthesis.get("result") or {}).get("reason"):
+                    add_error(errors, f"{path.name}: {claim.get('claim_id')} conflict synthesis lacks scientific reasoning")
         if parsed != consumed + unconsumed:
             add_error(errors, f"{path.name}: parsed Ollama responses do not partition into consumed/unconsumed verdicts")
         # A parsed screen may establish that a record is wrong-domain,
@@ -9296,6 +9409,7 @@ def verify(report_json_path: Path, markdown_path: Path, artifacts_dir: Path, str
     verify_proposed_score_audit(report.get("proposed_score_audit"), artifacts_dir, errors)
     verify_llm_evidence_consumption(report_json_path.parent, errors)
     verify_runtime_profile(runtime_profile, summary(report), errors)
+    verify_runtime_route_ledger(report_json_path, errors)
     verify_llm_judge_accounting(llm_judge_accounting, summary(report), errors)
     verify_llm_judge_plan(llm_judge_plan, summary(report), errors)
     verify_iterative_fetch_trace(iterative_fetch_trace, summary(report), report, errors)

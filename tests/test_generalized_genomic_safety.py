@@ -1151,6 +1151,124 @@ class GeneralizedGenomicSafetyTests(unittest.TestCase):
             [],
         )
 
+    def test_completed_direct_screen_cancels_same_leaf_literature_before_worker(self):
+        base = run_evidence_pipeline.annotate_request_fetchability(
+            "ScreenedPhage",
+            {
+                "claim_id": "ScreenedPhage_GENOMIC_LYSOGENY_MARKERS",
+                "leaf_claim_id": "ScreenedPhage_GENOMIC_LYSOGENY_MARKERS",
+                "candidate_id": "ScreenedPhage",
+                "claim_type": "lifestyle_safety",
+                "semantic_domain": "lysogeny_lifestyle",
+                "leaf_registry_key": "lysogeny_lifestyle",
+                "priority": "high",
+                "required_evidence_source_types": [
+                    "peer_reviewed_literature",
+                    "authoritative_genome_annotation_database",
+                ],
+                "suggested_queries": ["ScreenedPhage lysogeny"],
+            },
+        )
+        literature = run_evidence_pipeline.canonicalize_request_query_slots(
+            {**base, "required_evidence_route": "external_literature_route"},
+            1,
+            run_id="run-direct-cancel",
+        )
+        database = run_evidence_pipeline.database_request_for_execution(
+            {
+                **base,
+                "required_evidence_route": "external_database_route",
+                "executor_available": True,
+            },
+            1,
+            run_id="run-direct-cancel",
+        )
+        literature_slot = literature["suggested_queries"][0]["slot_id"]
+        database_slot = database["suggested_queries"][0]["slot_id"]
+        plan = {
+            "samples": [{
+                "sample": "ScreenedPhage",
+                "score_file": "/unused/score.json",
+                "targeted_query_plan": "/unused/plan.json",
+                "requests": [literature],
+                "database_requests": [database],
+            }],
+            "query_deduplication": {"query_slot_records": [
+                {"slot_id": literature_slot, "state": "generated", "candidate_id": "ScreenedPhage", "leaf_claim_id": base["leaf_claim_id"]},
+                {"slot_id": database_slot, "state": "generated", "candidate_id": "ScreenedPhage", "leaf_claim_id": base["leaf_claim_id"], "route": "external_database_route"},
+            ]},
+        }
+        result = {
+            "artifact_path": "/tmp/direct-screen.json",
+            "artifact": {"independent_sequence_screen": {
+                "status": "completed",
+                "result_status": "success",
+                "returncode": 0,
+                "summary": {"marker_detected": False, "marker_count": 0},
+                "cache_hit": True,
+                "subprocess_executed": False,
+                "output_sha256": "a" * 64,
+                "cache_key": "screen-cache-key",
+            }},
+            "backend_requests": [],
+            "action_result_trace": [],
+            "records_found": 1,
+            "terminal_reason": "independent_genomic_marker_screen_completed",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            args = SimpleNamespace(
+                skip_fetch=False,
+                outputs_dir=tmp,
+                current_run_id="run-direct-cancel",
+                continue_on_audit_error=False,
+            )
+            with mock.patch.object(
+                run_evidence_pipeline.genome_database,
+                "execute_database_request",
+                return_value=result,
+            ), mock.patch.object(
+                run_evidence_pipeline,
+                "_targeted_fetch_worker",
+            ) as worker:
+                phase = run_evidence_pipeline.run_targeted_fetch_phase(
+                    args, plan, {}, iteration=1,
+                )
+
+        worker.assert_not_called()
+        self.assertEqual(phase["direct_route_cancellation_count"], 1)
+        self.assertEqual(plan["samples"][0]["requests"], [])
+        slot = next(
+            row for row in plan["query_deduplication"]["query_slot_records"]
+            if row["slot_id"] == literature_slot
+        )
+        self.assertEqual(slot["state"], "skipped")
+        self.assertEqual(
+            slot["stop_reason"],
+            "superseded_by_completed_unambiguous_direct_screen",
+        )
+
+    def test_suspicious_direct_screen_preserves_literature_eligibility(self):
+        request = {
+            "candidate_id": "ScreenedPhage",
+            "claim_id": "ScreenedPhage_GENOMIC_LYSOGENY_MARKERS",
+            "leaf_claim_id": "ScreenedPhage_GENOMIC_LYSOGENY_MARKERS",
+            "leaf_registry_key": "lysogeny_lifestyle",
+        }
+        result = {
+            "terminal_reason": "independent_genomic_marker_screen_completed",
+            "artifact": {"independent_sequence_screen": {
+                "status": "completed",
+                "result_status": "success",
+                "returncode": 0,
+                "summary": {"marker_detected": True, "marker_count": 1},
+            }},
+        }
+        self.assertIsNone(
+            run_evidence_pipeline.direct_route_cancellation_for_result(
+                "ScreenedPhage", request, result, iteration=1,
+            )
+        )
+
     def test_structured_llm_adjudication_rejects_malformed_output(self):
         malformed = {
             "candidate_identity_applicability": "exact_candidate",
@@ -1473,6 +1591,41 @@ class GeneralizedGenomicSafetyTests(unittest.TestCase):
         self.assertEqual(proof["proof_strength"], "strong")
         self.assertEqual(proof["final_route"], "finalist")
         self.assertFalse(item["exact_delfi_input_identity_proven"])
+
+    def test_unambiguous_canonical_primary_abstract_is_strong_without_fulltext(self):
+        item = {
+            "claim_id": "Phi29_LIFECYCLE_BEHAVIOUR",
+            "claim_type": "lifestyle_safety",
+            "verdict": "directly_supported",
+            "paper_json_route": "supports_score_claim",
+            "claim_relevance": "direct",
+            "identity_precision": "exact_candidate",
+            "evidence_scope": "canonical_reference_entity",
+            "canonical_reference_accession": "NC_011048.1",
+            "source_type": "abstract_or_metadata_text",
+            "source_title": "Natural Phi29 lifecycle",
+            "pmid": "16193065",
+            "snippet": "Phi29 is virulent with no known lysogenic cycle.",
+            "judgment_passage": (
+                "Phi29 is virulent with no known lysogenic cycle."
+            ),
+            "evidence_domain": "lysogeny_lifestyle",
+            "claim_support_quality": "direct_support",
+            "strict_evidence_validated": True,
+            "applicability_judgment_status": "resolved",
+            "abstract_sufficient_for_applicability": True,
+            "judgment_pending": False,
+            "ambiguous_material_applicability": False,
+            "fulltext_checked": False,
+        }
+        self.assertEqual(compare_scores.source_quality_score(item), 0.9)
+        normalized = {**item, "precision_score": 0.9}
+        proof = compare_scores.proof_row_from_evidence_item(
+            "Phi29", normalized,
+        )
+        self.assertEqual(normalized["precision_score"], 0.9)
+        self.assertEqual(proof["proof_strength"], "strong")
+        self.assertEqual(proof["final_route"], "finalist")
 
 
 if __name__ == "__main__":
