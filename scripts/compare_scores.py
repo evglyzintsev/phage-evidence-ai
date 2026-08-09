@@ -17,6 +17,7 @@ import claim_spec
 import reference_identity
 import evidence_audit
 import fetch_papers
+import scientific_claim_registry
 
 
 # ============================================================
@@ -28742,6 +28743,434 @@ def sanitize_client_report_paths(final, outputs_dir):
     return sanitized
 
 
+AUDIT_CONFIDENCE_SUMMARY_VERSION = "2026-08-09.candidate-evidence-confidence-summary-v1"
+EXTERNAL_VALIDATION_RESULT_LABELS = {
+    "consistent_with_external_evidence": "Consistent with external evidence",
+    "potentially_inconsistent_with_external_evidence": (
+        "Potentially inconsistent with external evidence"
+    ),
+    "contradicted_by_external_evidence": "Contradicted by external evidence",
+    "partially_consistent_with_external_evidence": "Not fully externally validated",
+    "not_fully_externally_validated": "Not fully externally validated",
+    "unsupported_claim_capability": "Unsupported capability",
+    "technical_blocker": "Technical blocker",
+}
+SUMMARY_STATE_LABELS = {
+    "resolved_support": "supported",
+    "resolved_weakening": "weakened",
+    "resolved_contradiction": "contradicted",
+    "terminal_evidence_insufficient": "evidence-insufficient",
+    "unsupported_claim_capability": "unsupported",
+    "technical_blocker": "technical blocker",
+    "pending_automated_action": "pending",
+}
+
+
+def external_validation_result_label(value):
+    value = str(value or "not_fully_externally_validated")
+    return EXTERNAL_VALIDATION_RESULT_LABELS.get(
+        value,
+        value.replace("_", " ").strip().capitalize(),
+    )
+
+
+def canonical_publication_identity(link, evidence_record):
+    """Return a stable publication identity for one accepted literature link."""
+    for field in ("pmid", "pmcid", "doi"):
+        value = str((evidence_record or {}).get(field) or "").strip()
+        if value and value.lower() not in {"none", "null", "na", "n/a"}:
+            return f"{field}:{value.lower()}"
+    for field in (
+        "canonical_publication_id", "canonical_record_id", "evidence_id",
+    ):
+        value = str((evidence_record or {}).get(field) or "").strip()
+        if value:
+            return f"record:{value}"
+    value = str(
+        (link or {}).get("canonical_evidence_id")
+        or (link or {}).get("evidence_id")
+        or ""
+    ).strip()
+    return f"record:{value}" if value else None
+
+
+def direct_screen_capability_for_link(link, claim_type_id):
+    """Resolve a consumed screen link through registered capability metadata."""
+    source_type = str((link or {}).get("source_type") or "")
+    for capability in scientific_claim_registry.capabilities_for_claim(
+        str(claim_type_id or "")
+    ):
+        if capability.route_role != "primary":
+            continue
+        artifacts = set(capability.produced_artifact_types)
+        source_matches = any(
+            source_type == artifact
+            or source_type == artifact.removesuffix("_result")
+            for artifact in artifacts
+        )
+        explicit_completion = bool(
+            link.get("independent_sequence_screen_completed")
+            or link.get("independent_genomic_marker_screen_completed")
+        )
+        if source_matches or explicit_completion:
+            return capability
+    return None
+
+
+def link_is_registered_literature(link, claim_type_id, evidence_record):
+    if direct_screen_capability_for_link(link, claim_type_id) is not None:
+        return False
+    if "literature" in str((link or {}).get("source_type") or "").lower():
+        return True
+    provider = scientific_claim_registry.get_strategy_provider(claim_type_id)
+    if provider and provider.capability_id == "literature_search":
+        return True
+    return any(
+        str((evidence_record or {}).get(field) or "").strip().lower()
+        not in {"", "none", "null", "na", "n/a"}
+        for field in ("pmid", "pmcid", "doi")
+    )
+
+
+def material_claim_summary_display(state_counts, resolved, total, not_applicable):
+    lead = (
+        f"{resolved}/{total} assessed"
+        if resolved == total else
+        f"{resolved}/{total} resolved"
+    )
+    parts = [lead]
+    for state in (
+        "resolved_support", "resolved_weakening", "resolved_contradiction",
+        "terminal_evidence_insufficient", "unsupported_claim_capability",
+        "technical_blocker", "pending_automated_action",
+    ):
+        count = int(state_counts.get(state) or 0)
+        if count:
+            parts.append(f"{count} {SUMMARY_STATE_LABELS[state]}")
+    if not_applicable:
+        parts.append(f"{not_applicable} not applicable")
+    return " · ".join(parts)
+
+
+def evidence_direction_summary_display(direction_counts):
+    labels = {
+        "supports": "supporting",
+        "weakens": "weakening",
+        "contradicts": "contradicting",
+    }
+    parts = [
+        f"{int(direction_counts.get(direction) or 0)} {label}"
+        for direction, label in labels.items()
+        if int(direction_counts.get(direction) or 0)
+    ]
+    return " · ".join(parts) if parts else "0"
+
+
+def summary_claim_label(claim_id, declarations):
+    declaration = declarations.get(claim_id) or {}
+    value = (
+        declaration.get("display_label")
+        or declaration.get("client_terminology")
+        or "material claim"
+    )
+    return str(value).strip().capitalize()
+
+
+def main_material_limitation(row, leaf_rows, declarations, selected_links):
+    priority = (
+        "resolved_contradiction", "resolved_weakening",
+        "unsupported_claim_capability", "technical_blocker",
+        "terminal_evidence_insufficient", "pending_automated_action",
+    )
+    by_state = {
+        state: [leaf for leaf in leaf_rows if leaf.get("state") == state]
+        for state in priority
+    }
+    unsupported_ids = list(row.get("unsupported_claim_ids") or [])
+    if unsupported_ids and not by_state["unsupported_claim_capability"]:
+        by_state["unsupported_claim_capability"] = [
+            {"leaf_claim_id": claim_id} for claim_id in unsupported_ids
+        ]
+    for state in priority:
+        affected = by_state[state]
+        if not affected:
+            continue
+        claim_id = affected[0].get("leaf_claim_id")
+        label = summary_claim_label(claim_id, declarations)
+        if state == "resolved_contradiction":
+            display = f"{label} contradicts reported score"
+        elif state == "resolved_weakening":
+            display = f"{label} weakens reported score"
+        elif state == "unsupported_claim_capability":
+            count = len(affected)
+            display = (
+                "One required capability unsupported"
+                if count == 1 else f"{count} required capabilities unsupported"
+            )
+        elif state == "technical_blocker":
+            display = f"Technical blocker for {label.lower()}"
+        elif state == "terminal_evidence_insufficient":
+            display = f"{label} not independently established"
+        else:
+            display = f"{label} assessment incomplete"
+        return {
+            "code": state,
+            "display": display,
+            "claim_ids": [leaf.get("leaf_claim_id") for leaf in affected],
+        }
+    reference_limited = [
+        link for link in selected_links
+        if link.get("exact_delfi_input_identity_proven") is not True
+        and "reference" in str(link.get("evidence_identity_scope") or "").lower()
+    ]
+    if reference_limited:
+        return {
+            "code": "reference_identity_scope",
+            "display": (
+                "Reference-level evidence; exact DELFI genome identity unavailable"
+            ),
+            "claim_ids": sorted({
+                link.get("target_leaf_claim_id") for link in reference_limited
+                if link.get("target_leaf_claim_id")
+            }),
+        }
+    return {"code": "none_material", "display": "None material", "claim_ids": []}
+
+
+def build_candidate_evidence_confidence_summary(final):
+    """Build the sole machine-readable owner of the concise summary table."""
+    projection = final.get("primary_score_parent_assessment") or {}
+    assessment_rows = list(projection.get("candidate_assessments") or [])
+    leaf_ledger = list(projection.get("canonical_material_leaf_ledger") or [])
+    links = list(final.get("evidence_claim_links") or [])
+    evidence_records = final.get("canonical_evidence_record_map") or {}
+    summary_rows = []
+    for row in assessment_rows:
+        candidate_id = str(row.get("candidate_id") or "")
+        parent_id = str(row.get("score_parent_id") or "")
+        child_ids = list(row.get("direct_leaf_claim_ids") or [])
+        child_id_set = set(child_ids)
+        declarations = {
+            str(child.get("claim_id") or child.get("child_claim_id")): child
+            for child in row.get("declared_child_claims") or []
+            if child.get("claim_id") or child.get("child_claim_id")
+        }
+        candidate_leaf_rows = [
+            leaf for leaf in leaf_ledger
+            if str(leaf.get("candidate_id") or candidate_id) == candidate_id
+            and leaf.get("leaf_claim_id") in child_id_set
+        ]
+        state_counts = {
+            state: sum(leaf.get("state") == state for leaf in candidate_leaf_rows)
+            for state in CANONICAL_MATERIAL_LEAF_STATES
+        }
+        total = int(row.get("material_claims_total") or len(child_ids))
+        resolved = sum(
+            int(state_counts.get(state) or 0)
+            for state in (
+                "resolved_support", "resolved_weakening", "resolved_contradiction",
+            )
+        )
+        not_applicable = len(row.get("not_applicable_claim_ids") or [])
+        declared_link_ids = set(row.get("evidence_link_ids") or [])
+        selected_links = [
+            link for link in links
+            if str(link.get("candidate_id") or "") == candidate_id
+            and link.get("target_leaf_claim_id") in child_id_set
+            and consumed_resolving_evidence_link(link)
+            and (
+                link.get("evidence_link_id") in declared_link_ids
+                if declared_link_ids else
+                str(link.get("parent_claim_id") or "") == parent_id
+            )
+        ]
+        claim_type_by_id = {
+            claim_id: declaration.get("canonical_claim_type")
+            for claim_id, declaration in declarations.items()
+        }
+        publications = {}
+        direct_actions = {}
+        for link in selected_links:
+            evidence_id = str(
+                link.get("canonical_evidence_id")
+                or link.get("evidence_id") or ""
+            )
+            record = (
+                evidence_records.get(str(link.get("evidence_id") or ""))
+                or evidence_records.get(evidence_id)
+                or {}
+            )
+            claim_type_id = claim_type_by_id.get(link.get("target_leaf_claim_id"))
+            capability = direct_screen_capability_for_link(link, claim_type_id)
+            if capability is not None:
+                action_key = f"{capability.capability_id}:{evidence_id}"
+                direct_actions[action_key] = {
+                    "scientific_action_id": evidence_id,
+                    "capability_id": capability.capability_id,
+                    "capability_version": capability.capability_version,
+                    "tool_name": capability.execution_backend,
+                    "evidence_link_ids": sorted({
+                        *(direct_actions.get(action_key) or {}).get(
+                            "evidence_link_ids", []
+                        ),
+                        link.get("evidence_link_id"),
+                    }),
+                }
+                continue
+            if not link_is_registered_literature(link, claim_type_id, record):
+                continue
+            publication_id = canonical_publication_identity(link, record)
+            if not publication_id:
+                continue
+            publication = publications.setdefault(publication_id, {
+                "canonical_publication_identity": publication_id,
+                "directions": [],
+                "evidence_link_ids": [],
+            })
+            direction = str(link.get("evidence_link_verdict") or "")
+            if direction and direction not in publication["directions"]:
+                publication["directions"].append(direction)
+            link_id = link.get("evidence_link_id")
+            if link_id and link_id not in publication["evidence_link_ids"]:
+                publication["evidence_link_ids"].append(link_id)
+        direction_counts = {
+            direction: sum(
+                direction in publication["directions"]
+                for publication in publications.values()
+            )
+            for direction in ("supports", "weakens", "contradicts")
+        }
+        direct_rows = sorted(
+            direct_actions.values(),
+            key=lambda item: (item["tool_name"], item["scientific_action_id"]),
+        )
+        tool_names = sorted({item["tool_name"] for item in direct_rows})
+        direct_display = str(len(direct_rows))
+        if direct_rows and tool_names:
+            direct_display += " (" + ", ".join(tool_names) + ")"
+        confidence_source = None
+        confidence_value = None
+        for field in (
+            "directional_assessment_confidence", "external_validation_confidence",
+        ):
+            if row.get(field) is not None:
+                confidence_source = field
+                confidence_value = float(row[field])
+                break
+        result_code = (
+            row.get("score_consistency_verdict") or row.get("parent_verdict")
+            or "not_fully_externally_validated"
+        )
+        summary_rows.append({
+            "candidate_id": candidate_id,
+            "score_parent_id": parent_id,
+            "parent_type": row.get("parent_type") or projection.get(
+                "score_parent_family"
+            ),
+            "external_validation_result": {
+                "canonical_value": result_code,
+                "display": external_validation_result_label(result_code),
+                "source_field": "primary_score_parent_assessment.candidate_assessments",
+            },
+            "validation_confidence": {
+                "value": confidence_value,
+                "display": (
+                    str(fmt_score(confidence_value))
+                    if confidence_value is not None else
+                    "Not numerically assigned"
+                ),
+                "source_field": (
+                    "primary_score_parent_assessment.candidate_assessments."
+                    + confidence_source
+                    if confidence_source else None
+                ),
+            },
+            "material_claims": {
+                "applicable_denominator": total,
+                "resolved_count": resolved,
+                "not_applicable_count": not_applicable,
+                "state_counts": state_counts,
+                "leaf_claim_ids": child_ids,
+                "display": material_claim_summary_display(
+                    state_counts, resolved, total, not_applicable,
+                ),
+            },
+            "resolving_literature": {
+                "unique_source_count": len(publications),
+                "direction_counts": direction_counts,
+                "sources": sorted(
+                    publications.values(),
+                    key=lambda item: item["canonical_publication_identity"],
+                ),
+                "display": evidence_direction_summary_display(direction_counts),
+            },
+            "direct_screens": {
+                "count": len(direct_rows),
+                "actions": direct_rows,
+                "tool_names": tool_names,
+                "display": direct_display,
+            },
+            "consumed_evidence_links": {
+                "count": len(selected_links),
+                "evidence_link_ids": sorted(
+                    link.get("evidence_link_id") for link in selected_links
+                    if link.get("evidence_link_id")
+                ),
+            },
+            "main_limitation": main_material_limitation(
+                row, candidate_leaf_rows, declarations, selected_links,
+            ),
+        })
+    return {
+        "schema_version": AUDIT_CONFIDENCE_SUMMARY_VERSION,
+        "owner": "candidate_evidence_confidence_summary",
+        "selected_parent_family": projection.get("score_parent_family"),
+        "candidate_count": len(summary_rows),
+        "counting_policy": {
+            "material_claims": "schema_selected_parent_canonical_material_leaf_ledger",
+            "confidence": "canonical_selected_parent_external_validation_confidence_only",
+            "literature": "unique_consumed_resolving_publications_by_stable_identity",
+            "direct_screens": "unique_registered_consumed_scientific_screen_actions",
+            "evidence_links": "canonical_consumed_links_for_selected_parent",
+        },
+        "rows": summary_rows,
+    }
+
+
+def write_audit_confidence_summary(f, final):
+    """Render the concise table only from its machine-readable summary owner."""
+    summary = final.get("candidate_evidence_confidence_summary") or {}
+    rows = summary.get("rows") or []
+    f.write("## Audit confidence summary\n\n")
+    if not rows:
+        f.write("- No selected-parent candidate assessments were generated.\n\n")
+        return
+    f.write(
+        "| Phage | External-validation result | Validation confidence | "
+        "Material claims | Resolving literature | Direct screens | "
+        "Evidence links | Main limitation |\n"
+    )
+    f.write("|---|---|---:|---|---:|---:|---:|---|\n")
+    for row in rows:
+        f.write(
+            f"| {md_cell(row.get('candidate_id'))} | "
+            f"{md_cell((row.get('external_validation_result') or {}).get('display'))} | "
+            f"{md_cell((row.get('validation_confidence') or {}).get('display'))} | "
+            f"{md_cell((row.get('material_claims') or {}).get('display'))} | "
+            f"{md_cell((row.get('resolving_literature') or {}).get('display'))} | "
+            f"{md_cell((row.get('direct_screens') or {}).get('display'))} | "
+            f"{int((row.get('consumed_evidence_links') or {}).get('count') or 0)} | "
+            f"{md_cell((row.get('main_limitation') or {}).get('display'))} |\n"
+        )
+    f.write("\n")
+    f.write(
+        "Confidence reflects the audit's canonical evidence assessment, not "
+        "the number of papers alone. Literature counts include only unique "
+        "sources whose accepted evidence contributes to a material claim; "
+        "rejected, contextual, and duplicate records are excluded.\n\n"
+    )
+
+
 def write_concise_scientific_evidence(f, final):
     f.write("## Candidate Scientific Findings\n\n")
     canonical_leaf_rows = (
@@ -29177,6 +29606,7 @@ def write_genomic_safety_scope_report(f, final):
         "`GENOMIC_SAFETY_SCORE` parent and its direct children. It does not "
         "externally validate the whole DELFI output.\n\n"
     )
+    write_audit_confidence_summary(f, final)
     f.write("## Candidate Score Consistency\n\n")
     if not rows:
         f.write("- No genomic-safety parent assessments were generated.\n\n")
@@ -29284,6 +29714,7 @@ def write_markdown_report(path: Path, final: dict, report_detail: str = "standar
         f.write("# Ranking Validation Report\n\n")
 
         write_executive_ranking_verdict(f, final)
+        write_audit_confidence_summary(f, final)
         write_honesty_first_summary(f, final)
         write_user_test_summary(f, final)
         if report_detail == "summary":
@@ -29758,7 +30189,7 @@ def generate_report(
     if not audits:
         plan_only_files = sorted(outputs_dir.glob("*_plan_only_audit_backend.json"))
         final = {
-            "schema_version": "0.11.0",
+            "schema_version": "0.12.0",
             "ranking_validation_schema_version": "0.4",
             "pipeline_version": PIPELINE_VERSION,
             "ranking_policy_version": RANKING_POLICY_VERSION,
@@ -30076,7 +30507,7 @@ def generate_report(
         interpretation_warnings.extend(generated_backend_warnings)
 
     final = {
-        "schema_version": "0.11.0",
+        "schema_version": "0.12.0",
         "ranking_validation_schema_version": "0.5",
         "pipeline_version": PIPELINE_VERSION,
         "ranking_policy_version": RANKING_POLICY_VERSION,
@@ -30638,6 +31069,9 @@ def generate_report(
         "full_markdown": str(outputs_dir / "ranking_validation_report_full.md"),
         "markdown_role": "human projections of the same finalized JSON state",
     }
+    final["candidate_evidence_confidence_summary"] = (
+        build_candidate_evidence_confidence_summary(final)
+    )
 
     validate_evidence_improvement_integrity(final)
     if final.get("requested_report_audience") == "client":

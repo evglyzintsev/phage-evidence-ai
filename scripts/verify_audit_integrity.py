@@ -75,6 +75,22 @@ VERIFIER_CLAIM_CAPABILITIES = {
     },
 }
 
+AUDIT_CONFIDENCE_SUMMARY_VERSION = (
+    "2026-08-09.candidate-evidence-confidence-summary-v1"
+)
+VERIFIER_DIRECT_SCREEN_SOURCES = {
+    "independent_sequence_screen": {
+        "capability_id": "independent_amr_virulence_sequence_screen",
+        "capability_version": "1.0",
+        "tool_name": "AMRFinderPlus",
+    },
+    "independent_genomic_marker_screen": {
+        "capability_id": "independent_phage_annotation_marker_screen",
+        "capability_version": "1.0",
+        "tool_name": "Pharokka",
+    },
+}
+
 
 def normalize_query_text(query):
     text = str(query or "").lower().strip()

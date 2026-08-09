@@ -12,7 +12,6 @@ __pycache__/
 .DS_Store
 *.swp
 *.tmp
-
 # Pipeline-generated reports, caches, downloads, and benchmarks
 outputs/
 outputs_*/
@@ -21,10 +20,19 @@ cache/
 papers_cache/
 papers_auto/
 *.log
-
 # Tests and their fixtures are source code and must remain trackable.
 !tests/
 !tests/**
 tests/.DS_Store
 tests/**/__pycache__/
 tests/**/*.py[cod]
+# Local scientific runtimes/databases
+.runtime/
+# Generated pipeline outputs
+# Historical local audit workspaces
+.phi29-live-audit-input/
+.phi29-live-audit-reports-*/
+# Local archives
+scripts/Archive.zip
+*.tar.gz
+# Python/macOS generated files
