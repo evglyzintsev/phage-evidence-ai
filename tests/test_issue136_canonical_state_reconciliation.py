@@ -1,7 +1,9 @@
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -10,10 +12,197 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import compare_scores
+import query_utils
 import run_evidence_pipeline
+import verify_audit_integrity
 
 
 class CanonicalStateReconciliationTests(unittest.TestCase):
+    def test_exact_run_b9ff_contradiction_is_rejected_by_strict_verifier(self):
+        fixture = json.loads(
+            (ROOT / "tests" / "fixtures" /
+             "run_b9ff_action_state_contradiction.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        errors = []
+        verify_audit_integrity.verify_operation_execution_ledger(
+            fixture["operation_execution_ledger"],
+            fixture["report"],
+            "",
+            errors,
+        )
+        self.assertTrue(any(
+            "terminal parent query slot has a nonterminal child action" in error
+            for error in errors
+        ))
+
+    def test_parent_terminal_reasons_terminalize_every_child_truthfully(self):
+        cases = {
+            "semantic_duplicate_requires_material_strategy_difference":
+                "skipped_semantic_duplicate",
+            "candidate_wide_duplicate_query": "skipped_semantic_duplicate",
+            "cancelled_by_parent_route": "cancelled_with_parent_slot",
+            "obsolete_after_resolving_evidence_consumed":
+                "superseded_after_resolving_evidence",
+        }
+        for reason, expected in cases.items():
+            with self.subTest(reason=reason):
+                slot = {
+                    "slot_id": f"slot::{reason}",
+                    "state": "generated",
+                    "action_type": "keyword_literature_search",
+                    "action_result_trace": [{
+                        "action_id": f"action::{reason}",
+                        "action_type": "keyword_literature_search",
+                        "executor": "literature_query_backend",
+                        "result_status": "planned",
+                    }],
+                }
+                query_utils.terminalize_query_slot(slot, reason=reason)
+                self.assertEqual(slot["state"], "skipped")
+                self.assertTrue(slot["terminal"])
+                self.assertEqual(
+                    slot["action_result_trace"][0]["result_status"], expected,
+                )
+                self.assertTrue(slot["action_result_trace"][0]["terminal"])
+
+    def test_successful_zero_result_and_incomplete_planned_slots_are_unchanged(self):
+        zero_result = [{
+            "action_id": "zero-result",
+            "action_type": "keyword_literature_search",
+            "result_status": "successful_zero_result",
+            "records_found": 0,
+        }]
+        self.assertEqual(
+            query_utils.canonicalize_action_final_states(
+                zero_result,
+                query_executed=True,
+                primary_action_type="keyword_literature_search",
+            )[0]["result_status"],
+            "successful_zero_result",
+        )
+        planned = {
+            "state": "generated",
+            "terminal": False,
+            "action_result_trace": [{"result_status": "planned"}],
+        }
+        self.assertEqual(planned["action_result_trace"][0]["result_status"], "planned")
+        self.assertFalse(planned["terminal"])
+
+    def test_generated_slot_later_semantically_suppressed_is_not_resynthesized(self):
+        fixture = json.loads(
+            (ROOT / "tests" / "fixtures" /
+             "run_b9ff_action_state_contradiction.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        slot = fixture["query_slot_record"]
+        slot_id = fixture["slot_id"]
+        with tempfile.TemporaryDirectory() as tmp:
+            outputs_dir = Path(tmp)
+            (outputs_dir / "evidence_need_plan.json").write_text(
+                json.dumps({
+                    "query_deduplication": {"query_slot_records": [slot]},
+                }),
+                encoding="utf-8",
+            )
+            metadata = outputs_dir / "targeted_fetch_metadata"
+            metadata.mkdir()
+            (metadata / "T7_iter6.json").write_text(json.dumps({
+                "query_deduplication": {
+                    "semantic_duplicate_rejections": [{
+                        "slot_id": slot_id,
+                        "reason": fixture["suppression_reason"],
+                    }],
+                },
+            }), encoding="utf-8")
+            accounting = {
+                "current_run_id": "run-test",
+                "current_generated_slot_ids": [slot_id],
+                "current_executed_slot_ids": [],
+                "logical_query_records": [{
+                    **slot,
+                    "planned": True,
+                    "executed": False,
+                }],
+                "query_slot_records": [dict(slot)],
+            }
+            phages = [{
+                "phage_id": "T7",
+                "external_evidence_route": {"leaf_routes": {
+                    "T7_LIFECYCLE_BEHAVIOUR": {
+                        "planned_slot_ids": [slot_id],
+                        "executed_slot_ids": [],
+                        "evidence_claim_links": [],
+                    },
+                }},
+            }]
+            compare_scores.reconcile_route_query_scope_from_plan(
+                phages, accounting, outputs_dir=outputs_dir,
+            )
+        leaf = phages[0]["external_evidence_route"]["leaf_routes"][
+            "T7_LIFECYCLE_BEHAVIOUR"
+        ]
+        self.assertIn(slot_id, leaf["suppressed_slot_ids"])
+        self.assertIn(slot_id, leaf["terminal_slot_ids"])
+        for record in (
+            accounting["query_slot_records"] + accounting["logical_query_records"]
+        ):
+            self.assertEqual(record["state"], "skipped")
+            self.assertEqual(
+                record["action_result_trace"][0]["result_status"],
+                "skipped_semantic_duplicate",
+            )
+            self.assertTrue(record["action_result_trace"][0]["terminal"])
+
+    def test_fetch_manifest_reconciliation_updates_the_canonical_slot_owner(self):
+        fixture = json.loads(
+            (ROOT / "tests" / "fixtures" /
+             "run_b9ff_action_state_contradiction.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            outputs_dir = Path(tmp)
+            (outputs_dir / "fetch_attempt_manifest.json").write_text(
+                json.dumps({"attempts": []}), encoding="utf-8",
+            )
+            metadata = outputs_dir / "targeted_fetch_metadata"
+            metadata.mkdir()
+            (metadata / "T7_iter6.json").write_text(json.dumps({
+                "query_deduplication": {
+                    "semantic_duplicate_rejections": [{
+                        "slot_id": fixture["slot_id"],
+                        "reason": fixture["suppression_reason"],
+                    }],
+                },
+            }), encoding="utf-8")
+            plan = {
+                "run_id": "run-test",
+                "query_deduplication": {
+                    "query_slot_records": [fixture["query_slot_record"]],
+                },
+            }
+            reconciled = (
+                run_evidence_pipeline
+                .reconcile_evidence_need_plan_with_fetch_manifest(
+                    SimpleNamespace(
+                        outputs_dir=str(outputs_dir),
+                        current_run_id="run-test",
+                        current_run_started_at_utc=None,
+                        base_max_targeted_iterations=2,
+                    ),
+                    plan,
+                )
+            )
+        slot = reconciled["query_deduplication"]["query_slot_records"][0]
+        self.assertEqual(slot["state"], "skipped")
+        self.assertEqual(
+            slot["action_result_trace"][0]["result_status"],
+            "skipped_semantic_duplicate",
+        )
+
     def test_exact_archived_malformed_t3_response_is_nonresolving(self):
         fixture = json.loads(
             (ROOT / "tests" / "fixtures" /

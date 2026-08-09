@@ -15282,22 +15282,59 @@ def reconcile_route_query_scope_from_plan(phages, accounting, outputs_dir=None):
     executed_ids = set(accounting.get("current_executed_slot_ids") or [])
     semantic_duplicate_suppressions = {}
     terminal_slot_reasons = {}
+    adaptive_stops = {}
     if outputs_dir:
         metadata_dir = Path(outputs_dir) / "targeted_fetch_metadata"
         for metadata_path in sorted(metadata_dir.glob("*_iter*.json")):
             metadata = load_json_if_exists(metadata_path, {})
-            rejections = (
-                (metadata.get("query_deduplication") or {})
-                .get("semantic_duplicate_rejections") or []
+            deduplication = metadata.get("query_deduplication") or {}
+            for key in ("semantic_duplicate_rejections", "duplicate_query_rejections"):
+                for rejection in deduplication.get(key) or []:
+                    slot_id = rejection.get("slot_id")
+                    if not slot_id:
+                        continue
+                    semantic_duplicate_suppressions[slot_id] = str(
+                        rejection.get("reason")
+                        or "semantic_duplicate_requires_material_strategy_difference"
+                    )
+        adaptive = load_json_if_exists(
+            Path(outputs_dir) / "adaptive_evidence_allocation.json", {}
+        )
+        for decision in adaptive.get("extension_decisions") or []:
+            if decision.get("granted") is not False:
+                continue
+            reason = str(decision.get("extension_reason") or "")
+            strategy = str(
+                (decision.get("strategy_being_funded") or {}).get("strategy")
+                or ""
             )
-            for rejection in rejections:
-                slot_id = rejection.get("slot_id")
-                if not slot_id:
-                    continue
-                semantic_duplicate_suppressions[slot_id] = str(
-                    rejection.get("reason")
-                    or "semantic_duplicate_requires_material_strategy_difference"
-                )
+            if (
+                reason == "automated_routes_exhausted_after_stagnation"
+                and strategy == "no_applicable_materially_novel_strategy"
+            ):
+                adaptive_stops[
+                    (str(decision.get("candidate_id") or ""), str(decision.get("claim_id") or ""))
+                ] = decision
+
+    accounting_slots = {
+        str(slot.get("slot_id")): slot
+        for slot in accounting.get("query_slot_records") or []
+        if slot.get("slot_id")
+    }
+    for slot_id, slot in accounting_slots.items():
+        reason = semantic_duplicate_suppressions.get(slot_id)
+        if not reason and slot.get("state") == "skipped":
+            reason = (
+                slot.get("terminal_reason") or slot.get("stop_reason")
+                or slot.get("reason") or "explicit_skip"
+            )
+        if reason:
+            terminal_slot_reasons[slot_id] = str(reason)
+            query_utils.terminalize_query_slot(slot, reason=reason)
+    for record in accounting.get("logical_query_records") or []:
+        reason = terminal_slot_reasons.get(str(record.get("slot_id") or ""))
+        if reason:
+            query_utils.terminalize_query_slot(record, reason=reason)
 
     for phage in phages or []:
         candidate = str(phage.get("phage_id") or "")
@@ -15318,7 +15355,21 @@ def reconcile_route_query_scope_from_plan(phages, accounting, outputs_dir=None):
                 # and must not be merged into current execution accounting.
                 and slot.get("state") in {"generated", "executed"}
             ]
-            planned = {slot.get("slot_id") for slot in matching if slot.get("slot_id")}
+            terminal_owned_slots = {
+                slot_id for slot_id, slot in accounting_slots.items()
+                if slot.get("terminal") is True
+                and slot_id in semantic_duplicate_suppressions
+                and str(slot.get("candidate_id") or "") == candidate
+                and (
+                    slot.get("leaf_claim_id") == leaf_id
+                    or leaf_id in (slot.get("target_leaf_claim_ids") or [])
+                    or slot.get("primary_leaf_claim_id") == leaf_id
+                )
+            }
+            planned = (
+                {slot.get("slot_id") for slot in matching if slot.get("slot_id")}
+                | terminal_owned_slots
+            )
             generated = planned & generated_ids
             executed = planned & executed_ids
             retry_suppressed = {
@@ -15329,7 +15380,9 @@ def reconcile_route_query_scope_from_plan(phages, accounting, outputs_dir=None):
                 slot.get("slot_id") for slot in matching
                 if slot.get("slot_id") in semantic_duplicate_suppressions
             }
-            suppressed = retry_suppressed | semantic_suppressed
+            suppressed = (
+                retry_suppressed | semantic_suppressed | terminal_owned_slots
+            )
             resolving_links = [
                 link for link in leaf.get("evidence_claim_links") or []
                 if consumed_resolving_evidence_link(link)
@@ -15364,6 +15417,28 @@ def reconcile_route_query_scope_from_plan(phages, accounting, outputs_dir=None):
                         "reason": "obsolete_after_resolving_evidence_consumed",
                         "resolving_evidence_link_ids": resolving_link_ids,
                     })
+            existing_terminalized = {
+                item.get("action_id") for item in action_terminalizations
+            }
+            for slot_id in sorted(suppressed):
+                reason = (
+                    terminal_slot_reasons.get(slot_id)
+                    or semantic_duplicate_suppressions.get(slot_id)
+                    or "retry_manifest_suppressed"
+                )
+                terminal_slot_reasons[slot_id] = reason
+                if slot_id not in existing_terminalized:
+                    action_terminalizations.append({
+                        "action_id": slot_id,
+                        "action_type": "evidence_query_slot",
+                        "terminal_state": "cancelled",
+                        "reason": reason,
+                    })
+            adaptive_stop = adaptive_stops.get((candidate, str(leaf_id)))
+            outstanding = (
+                planned - executed - suppressed
+                - set(leaf.get("terminal_slot_ids") or [])
+            )
             budget_states = sorted({
                 str(slot.get("budget_state")) for slot in matching if slot.get("budget_state")
             })
@@ -15387,7 +15462,7 @@ def reconcile_route_query_scope_from_plan(phages, accounting, outputs_dir=None):
                 ),
                 "terminal_slot_ids": sorted(
                     set(leaf.get("terminal_slot_ids") or [])
-                    | obsolete_after_resolution
+                    | obsolete_after_resolution | suppressed
                 ),
                 "action_terminalizations": action_terminalizations,
             })
@@ -15405,6 +15480,46 @@ def reconcile_route_query_scope_from_plan(phages, accounting, outputs_dir=None):
                     "next_action": None,
                     "execution_blocked_reason": None,
                     "literature_source_failures": [],
+                })
+            elif adaptive_stop and not outstanding:
+                stop_reason = adaptive_stop["extension_reason"]
+                strategies_attempted = list(dict.fromkeys(
+                    str(item)
+                    for item in (
+                        ((adaptive.get("claims") or {}).get(leaf_id) or {})
+                        .get("executed_strategy_signatures") or []
+                    )
+                    if item
+                ))
+                iteration_traces = list(leaf.get("iteration_traces") or [])
+                final_trace = dict(
+                    leaf.get("final_iteration_trace")
+                    or (iteration_traces[-1] if iteration_traces else {})
+                )
+                final_trace.update({
+                    "terminal": True,
+                    "iteration_outcome": "terminal_evidence_insufficient",
+                    "terminal_reason": stop_reason,
+                    "next_action": None,
+                    "strategies_attempted": strategies_attempted,
+                    "adaptive_extension_decision_id": adaptive_stop.get(
+                        "extension_decision_id"
+                    ),
+                })
+                if iteration_traces:
+                    iteration_traces[-1] = final_trace
+                leaf.update({
+                    "leaf_audits_terminal": True,
+                    "leaf_verdicts_resolved": False,
+                    "more_fetching_can_help": False,
+                    "terminal_state": "no_materially_new_strategy",
+                    "terminal_reason": stop_reason,
+                    "next_action": None,
+                    "execution_blocked_reason": None,
+                    "execution_blocked_detail": None,
+                    "reachability_stop_reason": stop_reason,
+                    "iteration_traces": iteration_traces,
+                    "final_iteration_trace": final_trace,
                 })
         all_leaf_routes = list(leaf_routes.values())
         route.update({
@@ -15568,19 +15683,79 @@ def reconcile_route_query_scope_from_plan(phages, accounting, outputs_dir=None):
         reason = terminal_slot_reasons.get(slot_id)
         if not reason:
             continue
-        slot["terminal"] = True
-        slot["terminal_state"] = "superseded"
-        slot["terminal_reason"] = reason
-        for trace in slot.get("action_result_trace") or []:
-            if not isinstance(trace, dict):
-                continue
-            trace.update({
-                "status": "superseded",
-                "result_status": "superseded_after_resolving_evidence",
-                "terminal": True,
-                "terminal_state": "superseded",
-                "terminal_reason": reason,
-            })
+        query_utils.terminalize_query_slot(slot, reason=reason)
+
+    # Recompute every capacity/count projection from the now-final canonical
+    # slot and logical records.  Finalizing a generated slot removes granted
+    # capacity; keeping the pre-finalization counters would create a second,
+    # stale action-state model.
+    slot_records = list(accounting.get("query_slot_records") or [])
+    logical_records = list(accounting.get("logical_query_records") or [])
+    current_records = [
+        record for record in logical_records
+        if record.get("scope") == "current_run"
+    ]
+    generated_records = [
+        record for record in current_records
+        if record.get("state") in {"generated", "executed"}
+        and record.get("planned")
+    ]
+    generated_slots = [
+        slot for slot in slot_records
+        if slot.get("state") in {"generated", "executed"}
+    ]
+    ungenerated_slots = [
+        slot for slot in slot_records
+        if slot.get("state") in {"skipped", "failed"}
+    ]
+    generated_variants = {
+        record.get("normalized_query_text")
+        for record in generated_records
+        if record.get("normalized_query_text")
+    }
+    executed_variants = {
+        record.get("normalized_query_text")
+        for record in current_records
+        if record.get("executed") and record.get("normalized_query_text")
+    }
+    accounting.update({
+        "planned_query_slots": len(slot_records),
+        "generated_query_pairs": len(generated_slots),
+        "ungenerated_query_slots": len(ungenerated_slots),
+        "ungenerated_slot_records": [
+            {
+                **slot,
+                "reason": (
+                    slot.get("terminal_reason") or slot.get("stop_reason")
+                    or slot.get("reason") or "explicit_skip"
+                ),
+            }
+            for slot in ungenerated_slots
+        ],
+        "logical_queries_generated": len(generated_records),
+        "unique_query_variants": len(generated_variants),
+        "duplicate_query_variants": max(
+            0, len(generated_records) - len(generated_variants)
+        ),
+        "unique_executed_variants": len(executed_variants),
+        "duplicate_or_skipped_variants": max(
+            0, len(generated_records) - len(executed_variants)
+        ),
+        "current_generated_slot_ids": sorted({
+            slot.get("slot_id") for slot in generated_slots
+            if slot.get("slot_id")
+        }),
+    })
+    accounting["budget_ledger"] = build_canonical_budget_ledger(
+        logical_records, slot_records, max_backend_fanout=2,
+    )
+    accounting["query_budget_violation_count"] = sum(
+        row.get("within_budget") is False
+        for row in accounting["budget_ledger"]
+    )
+    accounting["budget_violation_count"] = accounting[
+        "query_budget_violation_count"
+    ]
 
 
 def synchronize_final_score_projections(final, phages, pairwise_matrix=None):
@@ -29870,6 +30045,20 @@ def generate_report(
         audited_phages,
         final["query_budget_accounting"],
         outputs_dir=outputs_dir,
+    )
+    for field in (
+        "logical_queries_generated", "planned_query_slots",
+        "generated_query_pairs", "ungenerated_query_slots",
+        "logical_queries_executed", "backend_requests_executed",
+        "query_budget_violation_count", "unique_query_variants",
+        "duplicate_query_variants", "unique_executed_variants",
+        "duplicate_or_skipped_variants",
+    ):
+        evidence_improvement_run_summary[field] = final[
+            "query_budget_accounting"
+        ].get(field)
+    evidence_improvement_run_summary["ungenerated_query_slot_records"] = (
+        final["query_budget_accounting"].get("ungenerated_slot_records") or []
     )
     apply_controller_stop_to_pending_leaf_routes(
         audited_phages,

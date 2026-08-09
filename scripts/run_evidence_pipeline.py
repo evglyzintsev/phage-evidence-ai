@@ -5700,7 +5700,14 @@ def append_database_attempt(outputs_dir: Path, sample: str, request: dict, query
 
 
 def deduplicate_query_slot_records(records):
-    """Keep one canonical slot record, preferring an executed/generated slot."""
+    """Keep one canonical slot record without resurrecting terminal slots."""
+    state_rank = {
+        "planned": 0,
+        "generated": 1,
+        "skipped": 2,
+        "failed": 2,
+        "executed": 3,
+    }
     by_slot = {}
     order = []
     for record in records or []:
@@ -5712,7 +5719,7 @@ def deduplicate_query_slot_records(records):
             order.append(slot_id)
             continue
         existing = by_slot[slot_id]
-        if existing.get("state") == "skipped" and record.get("state") in {"generated", "executed"}:
+        if state_rank.get(record.get("state"), 0) > state_rank.get(existing.get("state"), 0):
             by_slot[slot_id] = dict(record)
             continue
         for field, value in record.items():
@@ -5783,7 +5790,7 @@ def rewrite_targeted_plans_after_dedup(samples, unique_query_pairs, duplicate_re
                         "logical_query_id": rejection.get("logical_query_id"),
                         "reason": rejection.get("reason") or "candidate_wide_duplicate_query",
                     })
-                    planned_slot_records.append({
+                    skipped_slot = {
                         "slot_id": slot_id,
                         "claim_id": rejection.get("claim_id") or request.get("claim_id"),
                         "leaf_claim_id": rejection.get("leaf_claim_id") or request.get("leaf_claim_id"),
@@ -5803,7 +5810,12 @@ def rewrite_targeted_plans_after_dedup(samples, unique_query_pairs, duplicate_re
                         "reason": rejection.get("reason") or "candidate_wide_duplicate_query",
                         "propagation_reason": "candidate_wide_duplicate_query",
                         "primary_slot_id": rejection.get("primary_slot_id"),
-                    })
+                    }
+                    query_utils.terminalize_query_slot(
+                        skipped_slot,
+                        reason=skipped_slot["reason"],
+                    )
+                    planned_slot_records.append(skipped_slot)
             if kept_queries:
                 rewritten_requests.append({**request, "suggested_queries": kept_queries})
             elif reused_query_slots:
@@ -7008,13 +7020,26 @@ def reconcile_evidence_need_plan_with_fetch_manifest(args, plan: dict):
             return None
 
     started_at = parsed_timestamp(started)
+    terminal_rejections = {}
+    metadata_dir = outputs_dir / "targeted_fetch_metadata"
+    for metadata_path in sorted(metadata_dir.glob("*_iter*.json")):
+        metadata = load_json_file(metadata_path)
+        deduplication = (metadata or {}).get("query_deduplication") or {}
+        for key in ("semantic_duplicate_rejections", "duplicate_query_rejections"):
+            for rejection in deduplication.get(key) or []:
+                slot_id = rejection.get("slot_id")
+                if slot_id:
+                    terminal_rejections[str(slot_id)] = str(
+                        rejection.get("reason")
+                        or "semantic_duplicate_requires_material_strategy_difference"
+                    )
     current_attempts = []
     for attempt in manifest.get("attempts", []) or []:
         timestamp = parsed_timestamp(attempt.get("timestamp"))
         if started_at and (timestamp is None or timestamp < started_at):
             continue
         current_attempts.append(attempt)
-    if not current_attempts:
+    if not current_attempts and not terminal_rejections:
         return plan
 
     def slot_id_for(attempt):
@@ -7140,6 +7165,10 @@ def reconcile_evidence_need_plan_with_fetch_manifest(args, plan: dict):
         for row in existing_slots
         if row.get("slot_id") not in current_ids
     ]
+    for slot in retained_slots:
+        reason = terminal_rejections.get(str(slot.get("slot_id") or ""))
+        if reason:
+            query_utils.terminalize_query_slot(slot, reason=reason)
     slots = deduplicate_query_slot_records(retained_slots + current_slots)
     generated_slots = [row for row in slots if row.get("state") in {"generated", "executed"}]
     skipped_slots = [row for row in slots if row.get("state") == "skipped"]
@@ -7345,18 +7374,14 @@ def apply_direct_route_cancellations_to_plan(plan: dict, cancellations: list[dic
             continue
         if slot.get("state") == "executed":
             continue
-        slot.update({
-            "state": "skipped",
-            "stop_reason": "superseded_by_completed_unambiguous_direct_screen",
-            "reason": "superseded_by_completed_unambiguous_direct_screen",
-            "terminal_state": cancellation["terminal_state"],
-            "cancellation_action_id": cancellation["action_id"],
-            "state_reason_trace": list(slot.get("state_reason_trace") or []) + [{
-                "state": "skipped",
-                "reason": "superseded_by_completed_unambiguous_direct_screen",
-                "action_id": cancellation["action_id"],
-            }],
-        })
+        query_utils.terminalize_query_slot(
+            slot,
+            reason="superseded_by_completed_unambiguous_direct_screen",
+            action_result_status="cancelled_with_parent_slot",
+            terminal_state=cancellation["terminal_state"],
+        )
+        slot["cancellation_action_id"] = cancellation["action_id"]
+        slot["state_reason_trace"][-1]["action_id"] = cancellation["action_id"]
     plan["direct_route_precedence"] = {
         "schema_version": DIRECT_ROUTE_CANCELLATION_SCHEMA_VERSION,
         "canonical_owner": "run_evidence_pipeline.run_targeted_fetch_phase",
@@ -8968,6 +8993,8 @@ def project_run_artifacts(layout: OutputLayout, completion: dict):
             "text_extraction_cache.json",
             "ranking_quality_metrics.json",
             "confidence_calibration.json",
+            "adaptive_evidence_allocation.json",
+            "evidence_gain_by_round.json",
         ):
             staged = layout.workspace / name
             projected = layout.traces / "audit_integrity" / name

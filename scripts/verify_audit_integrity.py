@@ -43,7 +43,10 @@ CANONICAL_ACTION_FINAL_STATES = {
     "successful_with_results",
     "successful_zero_result",
     "skipped",
+    "skipped_semantic_duplicate",
+    "cancelled_with_parent_slot",
     "superseded",
+    "superseded_after_resolving_evidence",
     "technical_failure",
     "terminal_not_applicable",
 }

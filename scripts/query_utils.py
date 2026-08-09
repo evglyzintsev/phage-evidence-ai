@@ -46,7 +46,10 @@ CANONICAL_ACTION_FINAL_STATES = {
     "successful_with_results",
     "successful_zero_result",
     "skipped",
+    "skipped_semantic_duplicate",
+    "cancelled_with_parent_slot",
     "superseded",
+    "superseded_after_resolving_evidence",
     "technical_failure",
     "terminal_not_applicable",
 }
@@ -304,6 +307,107 @@ def canonicalize_action_final_states(trace, *, query_executed, primary_action_ty
         )
         result.append(item)
     return result
+
+
+def terminal_action_status_for_slot_reason(reason):
+    """Map a parent-slot stop reason to its truthful child-action outcome."""
+    normalized = str(reason or "explicit_skip").strip().lower()
+    if "duplicate" in normalized:
+        return "skipped_semantic_duplicate"
+    if "resolving_evidence" in normalized or "obsolete_after_resolution" in normalized:
+        return "superseded_after_resolving_evidence"
+    if "supersed" in normalized and "direct_screen" not in normalized:
+        return "superseded_after_resolving_evidence"
+    if any(token in normalized for token in (
+        "cancel", "direct_screen", "route_exhaust", "explicit_skip",
+        "retry_manifest_suppressed", "cap_reached",
+    )):
+        return "cancelled_with_parent_slot"
+    return "skipped"
+
+
+def terminalize_query_slot(
+    slot,
+    *,
+    reason,
+    action_result_status=None,
+    terminal_state="skipped",
+):
+    """Atomically terminalize one query slot and every child action.
+
+    The canonical query-slot record owns finality.  Projections may copy this
+    state, but must never independently reconstruct a planned child after the
+    parent has been skipped, cancelled, suppressed, or superseded.
+    """
+    if not isinstance(slot, dict):
+        return slot
+    if slot.get("state") == "executed":
+        return slot
+    reason = str(reason or "explicit_skip")
+    result_status = (
+        action_result_status or terminal_action_status_for_slot_reason(reason)
+    )
+    action_type = slot.get("action_type") or "keyword_literature_search"
+    query_text = (
+        slot.get("query_text")
+        or slot.get("logical_query_text")
+        or slot.get("normalized_query")
+        or ""
+    )
+    traces = [
+        dict(item) for item in (slot.get("action_result_trace") or [])
+        if isinstance(item, dict)
+    ]
+    if not traces:
+        traces = [{
+            "action_id": slot.get("action_id") or _canonical_action_id(
+                slot.get("slot_id"), query_text, action_type,
+            ),
+            "action_type": action_type,
+            "executor": CANONICAL_ACTION_EXECUTORS.get(action_type),
+            "query_or_identifier": query_text,
+            "result_record_ids": [],
+            "backend_request_ids": [],
+        }]
+    for trace in traces:
+        trace_action_type = trace.get("action_type") or action_type
+        trace["action_type"] = trace_action_type
+        trace["action_id"] = trace.get("action_id") or _canonical_action_id(
+            slot.get("slot_id"), query_text, trace_action_type,
+        )
+        trace["executor"] = (
+            trace.get("executor")
+            or CANONICAL_ACTION_EXECUTORS.get(trace_action_type)
+        )
+        trace.update({
+            "status": "skipped" if result_status.startswith("skipped") else "cancelled",
+            "result_status": result_status,
+            "executed": False,
+            "terminal": True,
+            "terminal_state": result_status,
+            "terminal_reason": reason,
+        })
+        trace.setdefault("result_record_ids", [])
+        trace.setdefault("backend_request_ids", [])
+    slot.update({
+        "state": "skipped",
+        "planned": False,
+        "executed": False,
+        "terminal": True,
+        "terminal_state": terminal_state,
+        "terminal_reason": reason,
+        "stop_reason": reason,
+        "reason": reason,
+        "action_result_trace": traces,
+    })
+    reason_trace = list(slot.get("state_reason_trace") or [])
+    if not any(
+        item.get("state") == "skipped" and item.get("reason") == reason
+        for item in reason_trace if isinstance(item, dict)
+    ):
+        reason_trace.append({"state": "skipped", "reason": reason})
+    slot["state_reason_trace"] = reason_trace
+    return slot
 
 
 @dataclass(frozen=True)
