@@ -6,14 +6,17 @@ literal DELFI marker field names.  Versioned adapters own those mappings.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
 import re
 from typing import Any
 
+import scientific_claim_registry
+
 
 CLAIM_SPEC_SCHEMA_VERSION = "2026-07-22.claim-spec-score-parent-v2"
+SCHEMA_TOPOLOGY_CONTRACT_VERSION = "2026-08-09.schema-topology-v1"
 
 SCORE_FAMILY_FIELDS = {
     "genomic_safety": "genomic_safety_score",
@@ -63,6 +66,19 @@ def _as_list(value: Any) -> list:
     if isinstance(value, tuple):
         return list(value)
     return [value]
+
+
+def _json_pointer_value(payload: dict, path: str, default=None):
+    if not str(path or "").startswith("/"):
+        return payload.get(str(path), default)
+    value: Any = payload
+    for part in str(path).split("/")[1:]:
+        key = part.replace("~1", "/").replace("~0", "~")
+        if isinstance(value, dict) and key in value:
+            value = value[key]
+        else:
+            return default
+    return value
 
 
 @dataclass(frozen=True)
@@ -146,7 +162,9 @@ DOMAIN_EVIDENCE_POLICY = {
 
 
 class DelfiReportedFieldsV1Adapter:
+    schema_id = "delfi.reported-fields"
     version = "DelfiReportedFieldsV1Adapter/1.0"
+    schema_version = "1.0"
     raw_field_aliases = {
         "amr": "amr",
         "virulence": "virulence",
@@ -172,10 +190,53 @@ class DelfiReportedFieldsV1Adapter:
     marker_lifestyle_fields = ("integrase", "recombinase", "transposase")
     lifecycle_behavior_fields = ("lysogeny",)
     hard_safety_domains = {"amr_virulence", "lysogeny_lifestyle", "transduction_safety"}
+    # Scientific normalization is an adapter declaration.  Downstream code
+    # must never recover these meanings by guessing from a display label.
+    canonical_claim_type_by_component = {
+        "amr_virulence": "amr_virulence",
+        "genomic_lysogeny_markers": "genomic_lysogeny_markers",
+        "lifecycle_behaviour": "lifecycle_behaviour",
+    }
+    score_parent_contracts = {
+        "genomic_safety": {
+            "parent_type": "genomic_safety",
+            "display_label": "Genomic safety",
+            "expected_delfi_direction": "higher_is_safer",
+            "confidence_target": 0.90,
+            "fail_closed_policy": "all_required_applicable_children_must_resolve",
+            "aggregation_role": "material_directional_parent",
+        },
+        # These parents remain readable historical topology.  This task does
+        # not add scientific capabilities for them.
+        "genome_quality": {
+            "parent_type": "genome_quality",
+            "display_label": "Genome quality",
+            "expected_delfi_direction": "higher_is_better",
+            "confidence_target": 0.90,
+            "fail_closed_policy": "all_required_applicable_children_must_resolve",
+            "aggregation_role": "material_directional_parent",
+        },
+        "annotation_confidence": {
+            "parent_type": "annotation_confidence",
+            "display_label": "Annotation confidence",
+            "expected_delfi_direction": "higher_is_better",
+            "confidence_target": 0.90,
+            "fail_closed_policy": "all_required_applicable_children_must_resolve",
+            "aggregation_role": "material_directional_parent",
+        },
+        "phage_quality": {
+            "parent_type": "phage_quality",
+            "display_label": "Phage quality",
+            "expected_delfi_direction": "higher_is_better",
+            "confidence_target": 0.90,
+            "fail_closed_policy": "declared_child_parent_policy",
+            "aggregation_role": "composite_score_parent",
+        },
+    }
 
     @staticmethod
     def score_parent_id(candidate: str, family: str) -> str:
-        return f"{candidate}_{SCORE_FAMILY_SUFFIXES[family]}"
+        return f"{candidate}_{SCORE_FAMILY_SUFFIXES.get(family, _slug(family))}"
 
     @staticmethod
     def hard_safety_parent_id(candidate: str) -> str:
@@ -401,6 +462,13 @@ class DelfiReportedFieldsV1Adapter:
         unmapped = list(dict.fromkeys(unmapped_components))
         missing = sorted(set(expected) - set(extracted) - set(unmapped))
         parent.update({
+            "schema_id": self.schema_id,
+            "schema_version": self.schema_version,
+            "topology_contract_version": SCHEMA_TOPOLOGY_CONTRACT_VERSION,
+            **self.score_parent_contracts[family],
+            "parent_id": parent["claim_id"],
+            "source_field": source_field,
+            "source_path": f"/{source_field}",
             "score_family": family,
             "required_leaf_claim_ids": sorted(required_leaf_ids),
             "child_score_parent_ids": sorted(set(child_score_parent_ids or [])),
@@ -412,6 +480,91 @@ class DelfiReportedFieldsV1Adapter:
             "positive_validation_blocked": bool(missing or unmapped),
         })
         return parent
+
+    def canonical_claim_type(self, spec: ClaimSpec) -> str | None:
+        return self.canonical_claim_type_by_component.get(spec.score_component_key)
+
+    def child_claim_declaration(self, spec: ClaimSpec, payload: dict) -> dict:
+        """Return the versioned schema-owned declaration for one child."""
+        _material, _nonmaterial, field_metadata = self.declared_field_roles(payload)
+        metadata = (
+            field_metadata.get(spec.score_component_key)
+            or field_metadata.get(str(spec.source_json_path))
+            or {}
+        )
+        metadata = metadata if isinstance(metadata, dict) else {}
+        role = str(metadata.get("role") or (
+            "contextual" if spec.diagnostic_only else
+            "optional" if spec.optional_context else
+            "material"
+        ))
+        canonical_type = self.canonical_claim_type(spec)
+        claim_contract = scientific_claim_registry.get_claim_type(canonical_type)
+        candidate_facts = {
+            **(
+                payload.get("candidate_facts")
+                if isinstance(payload.get("candidate_facts"), dict) else {}
+            ),
+            **{
+                key: payload.get(key) for key in (
+                    "host", "reported_host", "taxonomy_id", "taxid",
+                    "reported_accession", "accession",
+                ) if payload.get(key) is not None
+            },
+        }
+        applicability = scientific_claim_registry.applicability_decision(
+            {"applicability_rule": metadata.get("applicability_rule")},
+            candidate_facts,
+        )
+        normalization_status = (
+            "registered" if claim_contract is not None else
+            "unknown_schema_claim" if spec.semantic_domain == "unmapped_material" else
+            "known_schema_claim_missing_validated_claim_contract"
+        )
+        fail_closed = bool(
+            role in {"material", "conditional"}
+            and applicability.get("decision") != "not_applicable"
+            and spec.required_for_positive_validation
+        )
+        return {
+            "claim_id": spec.claim_id,
+            "child_claim_id": spec.claim_id,
+            "candidate_id": spec.candidate_id,
+            "parent_type": spec.score_parent_family,
+            "display_label": str(
+                metadata.get("display_label")
+                or (claim_contract.client_terminology if claim_contract else spec.score_component_key.replace("_", " "))
+            ),
+            "canonical_claim_type": canonical_type,
+            "claim_type_version": claim_contract.version if claim_contract else None,
+            "normalization_status": normalization_status,
+            "legacy_schema_compatibility_claim": (
+                normalization_status
+                == "known_schema_claim_missing_validated_claim_contract"
+            ),
+            "role": role,
+            "material": role in {"material", "conditional"},
+            "optional": role == "optional",
+            "contextual": role == "contextual",
+            "conditional": role == "conditional",
+            "applicability_rule": metadata.get("applicability_rule"),
+            "applicability_decision": applicability,
+            "expected_delfi_direction": spec.claim_direction,
+            "confidence_target": float(metadata.get("confidence_target", 0.90)),
+            "fail_closed_policy": (
+                claim_contract.fail_closed_consequence
+                if claim_contract else "unsupported_material_claim_blocks_positive_validation"
+            ),
+            "fail_closed": fail_closed,
+            "aggregation_role": (
+                "required_material_child" if role == "material" else
+                "conditional_material_child" if role == "conditional" else
+                "optional_child" if role == "optional" else "contextual_child"
+            ),
+            "source_field": spec.score_component_key,
+            "source_path": spec.source_json_path,
+            "schema_adapter_version": self.version,
+        }
 
     def extract(self, payload: dict) -> dict:
         candidate = str(payload.get("sample") or payload.get("phage_id") or "unknown_candidate")
@@ -649,8 +802,22 @@ class DelfiReportedFieldsV1Adapter:
             parent_family = self.normalize_score_family(
                 metadata.get("score_parent") or metadata.get("score_parent_family") or metadata.get("affects_score")
             )
+            if parent_family is None:
+                reported_families = [
+                    family for family, source_field in SCORE_FAMILY_FIELDS.items()
+                    if source_field in payload
+                ]
+                # Legacy schemas commonly declare one score parent and list
+                # its material raw fields separately.  Attaching an unknown
+                # field to that sole declared parent preserves it in the
+                # denominator without guessing its scientific meaning.
+                if len(reported_families) == 1:
+                    parent_family = reported_families[0]
             value = raw_payload.get(short_name, payload.get(short_name))
-            if parent_family:
+            if parent_family and metadata:
+                # Historical adapters allowed an explicitly parented generic
+                # score component. Preserve that representation without
+                # inventing a scientific claim type or capability for it.
                 leaves.append(self._make_spec(
                     candidate,
                     f"SCORE_COMPONENT_{short_name}",
@@ -664,7 +831,8 @@ class DelfiReportedFieldsV1Adapter:
                     component_key=short_name,
                     claim_scope="schema_declared_score_component",
                     identity_scope_required=str(
-                        metadata.get("identity_scope_required") or "claim_specific_external_evidence"
+                        metadata.get("identity_scope_required")
+                        or "claim_specific_external_evidence"
                     ),
                     comparison_policy=(
                         metadata.get("comparison_policy")
@@ -675,7 +843,9 @@ class DelfiReportedFieldsV1Adapter:
                     extra_synonyms=[short_name.replace("_", " ")],
                 ))
             else:
-                spec = self._unmapped_spec(candidate, field, value)
+                spec = self._unmapped_spec(
+                    candidate, field, value, parent_family=parent_family,
+                )
                 leaves.append(spec)
                 unmapped.append(spec)
 
@@ -791,13 +961,85 @@ class DelfiReportedFieldsV1Adapter:
         })
         unmapped_all = sorted({spec.score_component_key for spec in unmapped})
         expected_all = sorted(set(expected_all) | set(unmapped_all))
+        child_declarations = {
+            spec.claim_id: self.child_claim_declaration(spec, payload)
+            for spec in leaves
+        }
+        parent_declarations = []
+        for parent in score_parent_specs:
+            declared_children = [
+                child_declarations[claim_id]
+                for claim_id in parent.get("required_leaf_claim_ids") or []
+                if claim_id in child_declarations
+            ]
+            parent["child_claim_declarations"] = declared_children
+            parent["child_claim_ids"] = [
+                child["claim_id"] for child in declared_children
+            ]
+            parent["required_leaf_claim_ids"] = [
+                child["claim_id"] for child in declared_children
+                if child["material"]
+                and child["applicability_decision"].get("decision") != "not_applicable"
+            ]
+            parent["declared_material_child_count"] = sum(
+                child["material"] for child in declared_children
+            )
+            parent["applicable_material_child_count"] = len(
+                parent["required_leaf_claim_ids"]
+            )
+            parent["not_applicable_child_claim_ids"] = [
+                child["claim_id"] for child in declared_children
+                if child["applicability_decision"].get("decision")
+                == "not_applicable"
+            ]
+            parent["unsupported_material_claim_ids"] = [
+                child["claim_id"] for child in declared_children
+                if (
+                    child["material"]
+                    and child["normalization_status"] != "registered"
+                    and child.get("legacy_schema_compatibility_claim") is not True
+                )
+            ]
+            if parent["unsupported_material_claim_ids"]:
+                parent["positive_validation_blocked"] = True
+                parent["claim_set_complete"] = False
+            parent_declarations.append(parent)
+        route_contracts = {
+            claim_id: scientific_claim_registry.route_claim(
+                declaration,
+                {"candidate_id": candidate},
+            )
+            for claim_id, declaration in child_declarations.items()
+        }
         return {
             "claim_spec_schema_version": CLAIM_SPEC_SCHEMA_VERSION,
             "schema_adapter_version": self.version,
             "candidate_id": candidate,
+            "schema_topology_contract": {
+                "topology_contract_version": SCHEMA_TOPOLOGY_CONTRACT_VERSION,
+                "schema_id": self.schema_id,
+                "schema_version": self.schema_version,
+                "schema_adapter_version": self.version,
+                "candidate_id": candidate,
+                "score_parents": parent_declarations,
+            },
+            "claim_type_registry_version": scientific_claim_registry.CLAIM_REGISTRY_VERSION,
+            "capability_registry_version": scientific_claim_registry.CAPABILITY_REGISTRY_VERSION,
+            "claim_type_contracts": {
+                claim_id: (
+                    scientific_claim_registry.get_claim_type(
+                        declaration["canonical_claim_type"]
+                    ).to_dict()
+                    if scientific_claim_registry.get_claim_type(
+                        declaration["canonical_claim_type"]
+                    ) else None
+                )
+                for claim_id, declaration in child_declarations.items()
+            },
+            "claim_capability_routes": route_contracts,
             # Backward-compatible pointer only; consumers must use the full map.
             "parent_claim_spec": primary_parent,
-            "score_parent_claim_specs": score_parent_specs,
+            "score_parent_claim_specs": parent_declarations,
             "score_parent_map": {
                 parent["claim_id"]: {
                     "score_family": parent["score_family"],
@@ -832,8 +1074,323 @@ class DelfiReportedFieldsV1Adapter:
         }
 
 
+class DeclaredScoreTopologyAdapter(DelfiReportedFieldsV1Adapter):
+    """Adapter for a DELFI payload that carries an explicit topology contract."""
+
+    schema_id = "delfi.declared-score-topology"
+    version = "DeclaredScoreTopologyAdapter/1.0"
+    schema_version = "declared-1.0"
+    known_claim_shapes = {
+        "amr_virulence": {
+            "suffix": "AMR_VIRULENCE",
+            "domain": "amr_virulence",
+            "component_key": "amr_virulence",
+            "scope": "genomic_marker_screen",
+        },
+        "genomic_lysogeny_markers": {
+            "suffix": "GENOMIC_LYSOGENY_MARKERS",
+            "domain": "lysogeny_lifestyle",
+            "component_key": "genomic_lysogeny_markers",
+            "scope": "genomic_marker_screen",
+        },
+        "lifecycle_behaviour": {
+            "suffix": "LIFECYCLE_BEHAVIOUR",
+            "domain": "lysogeny_lifestyle",
+            "component_key": "lifecycle_behaviour",
+            "scope": "observed_lifecycle_behavior",
+        },
+    }
+
+    def _topology(self, payload):
+        value = payload.get("declared_score_topology") or payload.get("score_schema")
+        return value if isinstance(value, dict) else {}
+
+    def extract(self, payload: dict) -> dict:
+        topology = self._topology(payload)
+        candidate = str(payload.get("sample") or payload.get("phage_id") or "unknown_candidate")
+        self.schema_id = str(topology.get("schema_id") or self.schema_id)
+        self.schema_version = str(topology.get("schema_version") or self.schema_version)
+        parents_raw = topology.get("parents") or topology.get("score_parents") or []
+        leaves: list[ClaimSpec] = []
+        child_declarations: dict[str, dict] = {}
+        score_parents = []
+        unmapped = []
+
+        for parent_raw in parents_raw:
+            if not isinstance(parent_raw, dict):
+                continue
+            parent_type = str(
+                parent_raw.get("parent_type") or parent_raw.get("score_family") or ""
+            )
+            parent_id = str(
+                parent_raw.get("parent_id")
+                or parent_raw.get("claim_id")
+                or f"{candidate}_{_slug(parent_type)}"
+            )
+            source_path = str(
+                parent_raw.get("source_path") or parent_raw.get("source_json_path")
+                or f"/{parent_type}"
+            )
+            parent_children = []
+            for position, raw_child in enumerate(
+                parent_raw.get("children") or parent_raw.get("child_claim_declarations") or [],
+                start=1,
+            ):
+                if not isinstance(raw_child, dict):
+                    continue
+                canonical_type = raw_child.get("canonical_claim_type")
+                shape = self.known_claim_shapes.get(str(canonical_type or ""))
+                child_path = str(
+                    raw_child.get("source_path") or raw_child.get("source_json_path")
+                    or f"{source_path}/children/{position - 1}"
+                )
+                value = _json_pointer_value(
+                    payload, child_path, raw_child.get("reported_value")
+                )
+                direction = str(raw_child.get("claim_direction") or (
+                    "presence" if value is True else "absence" if value is False else "measured_component"
+                ))
+                child_id = str(
+                    raw_child.get("claim_id") or raw_child.get("child_claim_id")
+                    or f"{candidate}_{_slug(raw_child.get('component_key') or canonical_type or position)}"
+                )
+                if shape:
+                    spec = self._make_spec(
+                        candidate,
+                        shape["suffix"],
+                        child_path,
+                        value,
+                        str(raw_child.get("claim_text") or f"{candidate}: {raw_child.get('display_label') or canonical_type}."),
+                        shape["domain"],
+                        direction,
+                        str(raw_child.get("reported_score_effect") or (
+                            "lowers_reported_score" if direction == "presence" else "supports_reported_score"
+                        )),
+                        parent_type,
+                        component_key=shape["component_key"],
+                        claim_scope=shape["scope"],
+                        identity_scope_required=str(
+                            raw_child.get("required_candidate_identity_scope")
+                            or "canonical_reference_entity"
+                        ),
+                        required_for_positive_validation=(
+                            raw_child.get("role", "material") in {"material", "conditional"}
+                        ),
+                    )
+                    spec = replace(
+                        spec,
+                        claim_id=child_id,
+                        parent_claim_id=parent_id,
+                        score_parent_family=parent_type,
+                        score_component_key=str(
+                            raw_child.get("component_key") or shape["component_key"]
+                        ),
+                    )
+                else:
+                    spec = self._unmapped_spec(
+                        candidate,
+                        str(raw_child.get("component_key") or child_id),
+                        value,
+                        parent_family=None,
+                        reason="declared_schema_claim_has_no_registered_claim_type",
+                    )
+                    spec = replace(
+                        spec,
+                        claim_id=child_id,
+                        parent_claim_id=parent_id,
+                        score_parent_family=parent_type,
+                        source_json_path=child_path,
+                    )
+                    unmapped.append(spec)
+                leaves.append(spec)
+                base_declaration = self.child_claim_declaration(spec, payload)
+                role = str(raw_child.get("role") or "material")
+                applicability = scientific_claim_registry.applicability_decision(
+                    {"applicability_rule": raw_child.get("applicability_rule")},
+                    payload.get("candidate_facts") if isinstance(payload.get("candidate_facts"), dict) else {},
+                )
+                claim_contract = scientific_claim_registry.get_claim_type(canonical_type)
+                declaration = {
+                    **base_declaration,
+                    "display_label": str(raw_child.get("display_label") or base_declaration["display_label"]),
+                    "canonical_claim_type": canonical_type if claim_contract else None,
+                    "claim_type_version": claim_contract.version if claim_contract else None,
+                    "normalization_status": "registered" if claim_contract else "unknown_schema_claim",
+                    "role": role,
+                    "material": role in {"material", "conditional"},
+                    "optional": role == "optional",
+                    "contextual": role == "contextual",
+                    "conditional": role == "conditional",
+                    "applicability_rule": raw_child.get("applicability_rule"),
+                    "applicability_decision": applicability,
+                    "expected_delfi_direction": raw_child.get("expected_delfi_direction") or direction,
+                    "confidence_target": float(raw_child.get("confidence_target") or parent_raw.get("confidence_target") or 0.90),
+                    "fail_closed": bool(
+                        role in {"material", "conditional"}
+                        and applicability.get("decision") != "not_applicable"
+                    ),
+                    "aggregation_role": (
+                        "required_material_child" if role == "material" else
+                        "conditional_material_child" if role == "conditional" else
+                        "optional_child" if role == "optional" else "contextual_child"
+                    ),
+                    "source_field": (
+                        raw_child.get("source_field")
+                        or raw_child.get("component_key")
+                        or child_path.rsplit("/", 1)[-1]
+                    ),
+                    "source_path": child_path,
+                }
+                child_declarations[child_id] = declaration
+                parent_children.append(declaration)
+
+            required_ids = [
+                child["claim_id"] for child in parent_children
+                if child["material"]
+                and child["applicability_decision"].get("decision") != "not_applicable"
+            ]
+            unsupported_ids = [
+                child["claim_id"] for child in parent_children
+                if (
+                    child["material"]
+                    and child["applicability_decision"].get("decision") != "not_applicable"
+                    and child["normalization_status"] != "registered"
+                )
+            ]
+            parent = {
+                "claim_id": parent_id,
+                "parent_id": parent_id,
+                "candidate_id": candidate,
+                "schema_id": self.schema_id,
+                "schema_version": self.schema_version,
+                "schema_adapter_version": self.version,
+                "topology_contract_version": SCHEMA_TOPOLOGY_CONTRACT_VERSION,
+                "parent_type": parent_type,
+                "score_family": parent_type,
+                "score_parent_family": parent_type,
+                "display_label": str(parent_raw.get("display_label") or parent_type.replace("_", " ")),
+                "source_field": parent_raw.get("source_field"),
+                "source_path": source_path,
+                "source_json_path": source_path,
+                "reported_value": _json_pointer_value(payload, source_path),
+                "semantic_domain": f"{parent_type}_score_parent",
+                "claim_direction": "aggregate",
+                "score_materiality": "material_parent",
+                "aggregation_role": "compound_parent",
+                "expected_delfi_direction": parent_raw.get("expected_delfi_direction"),
+                "confidence_target": float(parent_raw.get("confidence_target") or 0.90),
+                "fail_closed_policy": str(parent_raw.get("fail_closed_policy") or "all_required_applicable_children_must_resolve"),
+                "required_leaf_claim_ids": required_ids,
+                "child_claim_ids": [child["claim_id"] for child in parent_children],
+                "child_claim_declarations": parent_children,
+                "child_score_parent_ids": list(parent_raw.get("child_score_parent_ids") or []),
+                "expected_material_components": [child["source_field"] for child in parent_children if child["material"]],
+                "extracted_material_components": [child["source_field"] for child in parent_children],
+                "explicitly_unmapped_material_components": unsupported_ids,
+                "missing_material_components": [],
+                "unsupported_material_claim_ids": unsupported_ids,
+                "not_applicable_child_claim_ids": [
+                    child["claim_id"] for child in parent_children
+                    if child["applicability_decision"].get("decision") == "not_applicable"
+                ],
+                "declared_material_child_count": sum(child["material"] for child in parent_children),
+                "applicable_material_child_count": len(required_ids),
+                "claim_set_complete": not unsupported_ids,
+                "positive_validation_blocked": bool(unsupported_ids),
+            }
+            score_parents.append(parent)
+
+        routes = {
+            claim_id: scientific_claim_registry.route_claim(declaration, {"candidate_id": candidate})
+            for claim_id, declaration in child_declarations.items()
+        }
+        expected = sorted({
+            str(child.get("source_field"))
+            for parent in score_parents
+            for child in parent.get("child_claim_declarations") or []
+            if child.get("material") and child.get("source_field")
+        })
+        unsupported_ids = sorted({
+            claim_id
+            for parent in score_parents
+            for claim_id in parent.get("unsupported_material_claim_ids") or []
+        })
+        primary_parent = score_parents[0] if score_parents else {}
+        return {
+            "claim_spec_schema_version": CLAIM_SPEC_SCHEMA_VERSION,
+            "schema_adapter_version": self.version,
+            "candidate_id": candidate,
+            "schema_topology_contract": {
+                "topology_contract_version": SCHEMA_TOPOLOGY_CONTRACT_VERSION,
+                "schema_id": self.schema_id,
+                "schema_version": self.schema_version,
+                "schema_adapter_version": self.version,
+                "candidate_id": candidate,
+                "score_parents": score_parents,
+            },
+            "claim_type_registry_version": scientific_claim_registry.CLAIM_REGISTRY_VERSION,
+            "capability_registry_version": scientific_claim_registry.CAPABILITY_REGISTRY_VERSION,
+            "claim_type_contracts": {
+                claim_id: (
+                    scientific_claim_registry.get_claim_type(declaration["canonical_claim_type"]).to_dict()
+                    if scientific_claim_registry.get_claim_type(declaration["canonical_claim_type"]) else None
+                )
+                for claim_id, declaration in child_declarations.items()
+            },
+            "claim_capability_routes": routes,
+            "parent_claim_spec": primary_parent,
+            "score_parent_claim_specs": score_parents,
+            "score_parent_map": {
+                parent["claim_id"]: {
+                    key: parent.get(key) for key in (
+                        "score_family", "required_leaf_claim_ids",
+                        "child_score_parent_ids", "expected_material_components",
+                        "extracted_material_components",
+                        "explicitly_unmapped_material_components",
+                        "claim_set_complete", "positive_validation_blocked",
+                    )
+                } for parent in score_parents
+            },
+            "hard_safety_parent_claim_spec": {
+                "claim_id": f"{candidate}_HARD_SAFETY",
+                "candidate_id": candidate,
+                "semantic_domain": "hard_safety_parent",
+                "aggregation_role": "hard_safety_parent",
+                "required_leaf_claim_ids": sorted({
+                    child["claim_id"] for parent in score_parents
+                    if parent.get("parent_type") == "genomic_safety"
+                    for child in parent.get("child_claim_declarations") or []
+                    if (
+                        child.get("material")
+                        and (child.get("applicability_decision") or {}).get("decision")
+                        != "not_applicable"
+                    )
+                }),
+                "child_score_parent_ids": [
+                    parent["claim_id"] for parent in score_parents
+                    if parent.get("parent_type") == "genomic_safety"
+                ],
+                "schema_adapter_version": self.version,
+            },
+            "material_claim_specs": [spec.to_dict() for spec in leaves],
+            "unmapped_material_claims": [spec.to_dict() for spec in unmapped],
+            "ignored_nonmaterial_fields": [],
+            "material_claim_count": sum(
+                declaration.get("material") is True
+                for declaration in child_declarations.values()
+            ),
+            "expected_material_components": expected,
+            "extracted_material_components": expected,
+            "explicitly_unmapped_material_components": unsupported_ids,
+            "claim_set_reconciles": True,
+            "completion_blocked": bool(unsupported_ids),
+            "completion_block_reasons": ["unsupported_material_claim"] if unsupported_ids else [],
+        }
+
+
 class DelfiReportedFieldsV2Adapter(DelfiReportedFieldsV1Adapter):
     version = "DelfiReportedFieldsV2Adapter/2.0"
+    schema_version = "2.0"
     raw_field_aliases = {
         **DelfiReportedFieldsV1Adapter.raw_field_aliases,
         "antimicrobial_resistance": "amr",
@@ -848,6 +1405,11 @@ class DelfiReportedFieldsV2Adapter(DelfiReportedFieldsV1Adapter):
 
 
 def active_adapter_for_payload(payload: dict):
+    declared = payload.get("declared_score_topology") or payload.get("score_schema")
+    if isinstance(declared, dict) and (
+        declared.get("parents") or declared.get("score_parents")
+    ):
+        return DeclaredScoreTopologyAdapter()
     version = str(
         payload.get("delfi_schema_version")
         or payload.get("score_schema_version")
@@ -868,16 +1430,20 @@ def leaf_claim_specs(payload: dict) -> list[dict]:
 
 
 def required_leaf_claim_ids(payload: dict) -> list[str]:
-    return [spec["claim_id"] for spec in leaf_claim_specs(payload)]
+    contract = extract_material_claim_specs(payload)
+    return list(dict.fromkeys(
+        claim_id
+        for parent in contract.get("score_parent_claim_specs") or []
+        for claim_id in parent.get("required_leaf_claim_ids") or []
+    ))
 
 
 def score_parent_required_leaf_ids(payload: dict, score_family: str) -> list[str]:
     """Return only the active schema's declared children for one score parent."""
+    requested_family = str(score_family or "").strip()
     normalized_family = SCORE_FAMILY_ALIASES.get(
-        str(score_family or "").strip().lower()
+        requested_family.lower(), requested_family
     )
-    if normalized_family is None:
-        return []
     contract = extract_material_claim_specs(payload)
     for parent in contract.get("score_parent_claim_specs") or []:
         if parent.get("score_family") == normalized_family:
@@ -904,6 +1470,8 @@ def claim_spec_inventory(payloads: list[dict]) -> dict:
         "required_material_claim_ids": [spec["claim_id"] for spec in required],
         "unmapped_material_claim_count": len(unmapped),
         "unmapped_material_claim_ids": [spec["claim_id"] for spec in unmapped],
-        "completion_blocked": bool(unmapped),
+        "completion_blocked": any(
+            contract.get("completion_blocked") for contract in contracts
+        ),
         "candidates": contracts,
     }

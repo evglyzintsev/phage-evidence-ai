@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 
 import evidence_policy
 import claim_spec
+import reference_identity
 
 
 # ============================================================
@@ -1408,7 +1409,6 @@ def evidence_body_text(text: str) -> str:
 
 def phage_match_profile(sample: str) -> dict:
     sample = str(sample or "").strip()
-    lower = sample.lower()
 
     aliases = sample_terms_for_matching(sample) if "sample_terms_for_matching" in globals() else [
         sample,
@@ -1425,46 +1425,10 @@ def phage_match_profile(sample: str) -> dict:
     related_terms = [f"{sample}-like", f"{sample} like", f"{sample}/", f"{sample}-"]
     negative_terms = []
 
-    known = {
-        "p22": {
-            "phage_context_terms": [
-                "phage", "bacteriophage", "salmonella", "salmonella typhimurium",
-                "tailspike", "lysogeny", "prophage", "transduction",
-                "integrase", "repressor", "capsid", "virion",
-            ],
-            "negative_terms": [
-                "african swine fever", "tax1bp1", "jak-stat", "asfv p22",
-                "viral protein p22",
-            ],
-        },
-        "t3": {
-            "phage_context_terms": [
-                "phage", "bacteriophage", "coliphage", "escherichia",
-                "e. coli", "capsid", "lysis", "host range", "tail fiber",
-                "samase", "dna packaging",
-            ],
-            "negative_terms": [
-                "thyroid", "triiodothyronine", "low t3 syndrome",
-                "t3-induced osteogenesis", "gper1", "glycolysis in osteoblast",
-                "osteoblast", "osteogenesis", "t3ss", "type iii secretion",
-                "p. aeruginosa review", "pseudomonas aeruginosa review",
-            ],
-        },
-        "t7": {
-            "phage_context_terms": [
-                "phage", "bacteriophage", "coliphage", "escherichia",
-                "e. coli", "capsid", "lysis", "host range", "rna polymerase",
-                "dna packaging",
-            ],
-            "negative_terms": [
-                "t7 promoter system", "t7 expression system", "t7 rna polymerase promoter",
-            ],
-        },
-    }
-
-    if lower in known:
-        phage_context_terms = known[lower]["phage_context_terms"]
-        negative_terms = known[lower]["negative_terms"]
+    registered_context = reference_identity.candidate_phage_context_terms(sample)
+    if registered_context:
+        phage_context_terms = registered_context
+    negative_terms = reference_identity.candidate_non_target_context_terms(sample)
 
     return {
         "aliases": aliases,
@@ -1553,18 +1517,8 @@ def detect_content_header_mismatch(chunk: dict, sample: str, metadata: dict = No
     # through the exact-candidate route.  This is intentionally narrow: it
     # triggers only when the body/abstract names a recognised other phage and
     # never names the requested candidate itself.
-    foreign_phage_patterns = {
-        "p22": ["bacteriophage p22", "phage p22", "salmonella phage p22"],
-        "t3": ["bacteriophage t3", "phage t3", "coliphage t3"],
-        "t7": ["bacteriophage t7", "phage t7", "coliphage t7"],
-        "phi29": ["bacteriophage phi29", "phage phi29"],
-        "lambda": ["bacteriophage lambda", "phage lambda", "lambda phage"],
-    }
-    target_key = normalize_for_search(sample)
-    foreign_named = any(
-        any(pattern in body_norm for pattern in patterns)
-        for key, patterns in foreign_phage_patterns.items()
-        if key != target_key
+    foreign_named = reference_identity.foreign_reference_phage_mentioned(
+        sample, body_norm
     )
     if foreign_named and not body_alias_hit:
         warnings.append("known_non_target_context")
@@ -1590,24 +1544,28 @@ def detect_content_header_mismatch(chunk: dict, sample: str, metadata: dict = No
     if any(phrase in body_norm for phrase in unrelated_title_like) and not target_context_present(body[:2500], sample):
         warnings.append("title_body_topic_mismatch")
 
-    if normalize_for_search(sample) == "t3":
-        t3_negative = [
-            "thyroid", "triiodothyronine", "t3-induced osteogenesis", "gper1",
-            "glycolysis in osteoblast", "osteoblast", "osteogenesis",
-            "t3ss", "type iii secretion", "p. aeruginosa review",
-            "pseudomonas aeruginosa review",
-        ]
-        has_non_phage_t3 = any(phrase in body_norm or phrase in actual for phrase in t3_negative)
-        clear_phage_t3 = any(
-            phrase_in_text(term, actual)
-            for term in [
-                "bacteriophage t3", "phage t3", "coliphage t3",
-                "escherichia coli phage t3", "phage t3 and t7",
-            ]
+    candidate_negative_context = reference_identity.candidate_non_target_context_terms(sample)
+    if candidate_negative_context:
+        has_non_phage_context = any(
+            phrase in body_norm or phrase in actual
+            for phrase in candidate_negative_context
         )
-        if "unrelated to bacteriophage t3" in actual or "not about bacteriophage t3" in actual:
-            clear_phage_t3 = False
-        if has_non_phage_t3 and not clear_phage_t3:
+        clear_phage_subject = any(
+            phrase_in_text(term, actual)
+            for term in sample_terms_for_matching(sample)
+            if "phage" in normalize_for_search(term)
+        )
+        if any(
+            phrase in actual for phrase in (
+                f"unrelated to bacteriophage {normalize_for_search(sample)}",
+                f"not about bacteriophage {normalize_for_search(sample)}",
+            )
+        ):
+            clear_phage_subject = False
+        if has_non_phage_context and not clear_phage_subject:
+            warnings.append("non_phage_candidate_alias_context")
+            # Historical artifacts used this label for the first catalogued
+            # short-alias collision; retain it as a representation alias.
             warnings.append("non_phage_T3_context")
 
     if not actual_alias_hit and not actual_context_hit:
@@ -1646,7 +1604,7 @@ def assess_evidence_quality(chunk: dict, sample: str, claim_type: str = None) ->
         any(phrase_in_text(alias, sentence) for alias in profile["aliases"])
         and any(phrase_in_text(term, sentence) for term in [
             "similarity to", "similar to", "related to", "relative of",
-            "derived from", "p22-like", "t3-like", "t7-like", "lambda-like",
+            "derived from", "closely related", "close relative",
         ])
         for sentence in normalized_sentences
     )
@@ -2648,17 +2606,7 @@ def final_cleanup(result):
 
 def sample_terms_for_matching(sample: str):
     sample = str(sample or "").strip()
-    lower = sample.lower()
-
-    terms = [sample, f"phage {sample}", f"bacteriophage {sample}"]
-    known = {
-        "p22": ["P22", "Salmonella P22", "Salmonella bacteriophage P22", "phage P22"],
-        "t7": ["T7", "bacteriophage T7", "phage T7", "Escherichia coli phage T7"],
-        "t3": ["T3", "bacteriophage T3", "phage T3", "Escherichia coli phage T3"],
-        "lambda": ["lambda phage", "phage lambda", "bacteriophage lambda"],
-        "lambda_phage": ["lambda phage", "phage lambda", "bacteriophage lambda"],
-    }
-    terms.extend(known.get(lower, []))
+    terms = reference_identity.candidate_identity_aliases(sample)
 
     seen = set()
     unique = []
@@ -5341,12 +5289,11 @@ def is_packaging_or_engineering_context(text: str) -> bool:
     terms = [
         "plasmid transduction assay", "dna packaging sequences",
         "packaging non-phage dna", "packaging non phage dna",
-        "packaging and transduction", "non-t3 dna", "non t3 dna",
-        "t3 dna packaging", "bacteriophage t3 dna packaging",
+        "packaging and transduction",
         "genome integration of exogenous dna", "exogenous dna integration",
-        "engineering t7 as vector", "dna vaccine delivery vector",
+        "engineering as vector", "dna vaccine delivery vector",
         "genetic engineering", "recombineering", "delivery vector",
-        "t7-based vector", "t7 based vector", "packaging signal",
+        "phage-based vector", "phage based vector", "packaging signal",
     ]
     return text_has_any(text, terms)
 
@@ -5447,9 +5394,12 @@ def has_sample_scoped_lifestyle_risk_text(text: str, sample: str) -> bool:
         )
         if not (has_named_risk or has_contextual_recombinase):
             continue
-        if (
-            normalize_for_search(sample) == "t3"
-            and "lysogenic phages lambda and p22" in sentence
+        foreign_subject = re.search(
+            r"lysogenic phages?\s+([^.;:]+)", sentence
+        )
+        if foreign_subject and not any(
+            alias and alias in foreign_subject.group(1)
+            for alias in aliases
         ):
             continue
         return True

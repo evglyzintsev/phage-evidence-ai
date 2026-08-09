@@ -85,6 +85,16 @@ class AdaptiveEvidenceEscalationTests(unittest.TestCase):
         )
         self.assertFalse(duplicate["granted"])
         self.assertIn("duplicate", duplicate["extension_reason"])
+        self.assertEqual(len(ledger["extension_decisions"]), 2)
+        self.assertEqual(
+            len({row["extension_decision_id"] for row in ledger["extension_decisions"]}),
+            2,
+        )
+        repeated = allocator.decide_extension(
+            ledger, self.CLAIM, self.unresolved(), usage={}, proposed_strategy=strategy
+        )
+        self.assertEqual(repeated["extension_reason"], "duplicate_extension_decision")
+        self.assertEqual(len(ledger["extension_decisions"]), 2)
 
     def test_evidence_gain_resets_stagnation_and_allows_another_strategy(self):
         ledger = self.ledger()

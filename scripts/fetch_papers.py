@@ -215,60 +215,7 @@ AMR_VIRULENCE_DIRECTNESS_TERMS = (
 # ============================================================
 
 def get_phage_aliases(sample: str):
-    s = sample.strip()
-    lower = s.lower()
-
-    aliases = [
-        s,
-        f"{s} phage",
-        f"{s} bacteriophage",
-        f"phage {s}",
-        f"bacteriophage {s}",
-    ]
-
-    known = {
-        "p22": [
-            "P22",
-            "P22 phage",
-            "P22 bacteriophage",
-            "Salmonella P22",
-            "Salmonella phage P22",
-            "Salmonella bacteriophage P22",
-            "Enterobacteria phage P22",
-        ],
-        "t7": [
-            "T7",
-            "T7 phage",
-            "T7 bacteriophage",
-            "bacteriophage T7",
-            "Escherichia coli phage T7",
-            "Enterobacteria phage T7",
-        ],
-        "t3": [
-            "T3",
-            "T3 phage",
-            "T3 bacteriophage",
-            "bacteriophage T3",
-            "Escherichia coli phage T3",
-            "Enterobacteria phage T3",
-        ],
-        "lambda": [
-            "lambda phage",
-            "phage lambda",
-            "bacteriophage lambda",
-            "Escherichia phage lambda",
-            "Enterobacteria phage lambda",
-        ],
-        "lambda_phage": [
-            "lambda phage",
-            "phage lambda",
-            "bacteriophage lambda",
-            "Escherichia phage lambda",
-            "Enterobacteria phage lambda",
-        ],
-    }
-
-    aliases.extend(known.get(lower, []))
+    aliases = reference_identity.candidate_identity_aliases(sample)
 
     seen = set()
     unique = []
@@ -1779,69 +1726,16 @@ def download_pdf(url: str, out_path: Path):
 
 def is_sample_specific(record: dict, sample: str):
     text = record_text_for_relevance(record)
-    lower = sample.lower()
-
-    if lower == "p22":
-        return (
-            "p22" in text
-            and any(k in text for k in [
-                "bacteriophage",
-                "phage",
-                "salmonella",
-                "transduction",
-                "lysogen",
-                "lysogeny",
-                "integrase",
-                "prophage",
-                "capsid",
-                "tailspike",
-                "receptor",
-            ])
-        )
-
-    if lower == "t3":
-        return (
-            "t3" in text
-            and any(k in text for k in [
-                "bacteriophage",
-                "phage",
-                "escherichia",
-                "e. coli",
-                "lysis",
-                "genome",
-                "capsid",
-            ])
-        )
-
-    if lower == "t7":
-        return (
-            "t7" in text
-            and any(k in text for k in [
-                "bacteriophage",
-                "phage",
-                "escherichia",
-                "e. coli",
-                "lysis",
-                "genome",
-                "capsid",
-            ])
-        )
-
-    if lower in {"lambda", "lambda_phage"}:
-        return (
-            "lambda" in text
-            and any(k in text for k in [
-                "bacteriophage",
-                "phage",
-                "lysogeny",
-                "integrase",
-                "prophage",
-                "repressor",
-            ])
-        )
-
     aliases = [a.lower() for a in get_phage_aliases(sample)]
-    return any(alias in text for alias in aliases)
+    subject_terms = (
+        "bacteriophage", "phage", "lysis", "lytic", "lysogen",
+        "lysogeny", "integrase", "prophage", "genome", "capsid",
+        "tailspike", "receptor", "transduction",
+    )
+    return bool(
+        any(alias in text for alias in aliases)
+        and any(term in text for term in subject_terms)
+    )
 
 
 def is_general_safety_record(record: dict):
@@ -1881,7 +1775,6 @@ def infer_claim_roles(record: dict, sample: str, score_json: dict):
     """
     text = record_text_for_relevance(record)
     title = title_text(record)
-    lower = sample.lower()
     raw = score_json.get("raw_fields", {})
 
     roles = []
@@ -1956,10 +1849,6 @@ def infer_claim_roles(record: dict, sample: str, score_json: dict):
     if record.get("evidence_scope") == "shared_general" and has_any(title, review_terms):
         roles.append("shared_general_safety_review")
         reasons.append("record appears to be a general safety review/guideline")
-
-    if lower == "p22" and has_any(text, ["salmonella", "tailspike", "generalized transduction", "lysogeny", "prophage"]):
-        roles.append("p22_specific_biology_or_risk_context")
-        reasons.append("P22-specific Salmonella/tailspike/transduction/lysogeny context detected")
 
     if raw.get("integrase") or raw.get("lysogeny"):
         if has_any(text, risk_terms):
@@ -2451,19 +2340,6 @@ def relevance_score(record: dict, sample: str):
             reasons.append("modern sample-specific paper")
     except Exception:
         pass
-
-    if lower == "p22":
-        p22_boosts = [
-            "salmonella", "generalized transduction", "tailspike", "receptor",
-            "lysogeny", "integrase", "prophage",
-        ]
-        for kw in p22_boosts:
-            if kw in title:
-                score += 10
-                reasons.append(f"P22-title:{kw}")
-            elif kw in text:
-                score += 5
-                reasons.append(f"P22:{kw}")
 
     # If PDF is required, prioritize it higher in the manual-download queue.
     if record.get("pdf_required"):

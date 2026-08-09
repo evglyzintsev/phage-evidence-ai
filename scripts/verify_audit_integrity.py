@@ -56,6 +56,25 @@ LITERATURE_ACTION_TYPES = {
 }
 LITERATURE_BACKENDS = {"pubmed", "europe pmc", "europe_pmc", "epmc"}
 
+VERIFIER_CLAIM_CAPABILITIES = {
+    "amr_virulence": {
+        "independent_amr_virulence_sequence_screen",
+        "authoritative_reference_retrieval",
+        "deterministic_evidence_adjudication",
+    },
+    "genomic_lysogeny_markers": {
+        "independent_phage_annotation_marker_screen",
+        "authoritative_reference_retrieval",
+        "deterministic_evidence_adjudication",
+    },
+    "lifecycle_behaviour": {
+        "literature_search", "abstract_passage_extraction",
+        "fulltext_retrieval", "citation_expansion",
+        "related_record_expansion", "deterministic_evidence_adjudication",
+        "llm_evidence_adjudication", "llm_query_replanning",
+    },
+}
+
 
 def normalize_query_text(query):
     text = str(query or "").lower().strip()
@@ -298,10 +317,8 @@ def norm(value):
     return " ".join(str(value or "").lower().split())
 
 
-def is_phi29_prna_tool_text(value):
+def is_packaging_rna_or_nanoparticle_tool_text(value):
     text = norm(value)
-    if "phi29" not in text and "phi 29" not in text:
-        return False
     terms = (
         "prna",
         "packaging rna",
@@ -1388,6 +1405,8 @@ VERIFIER_MATERIAL_LEAF_STATES = (
     "terminal_evidence_insufficient",
     "pending_automated_action",
     "technical_blocker",
+    "unsupported_claim_capability",
+    "not_applicable",
 )
 
 AUTOMATED_RECORD_FATES = {
@@ -1556,11 +1575,27 @@ def verify_genomic_safety_scope(report, markdown_text, errors):
         )
     for phage in report.get("ranked_phages") or []:
         candidate = str(phage.get("phage_id") or "")
-        parent_id = f"{candidate}_GENOMIC_SAFETY_SCORE"
-        parent = (
+        parent_verdicts = (
             (phage.get("score_vs_literature_verdict") or {})
             .get("score_parent_verdicts") or {}
-        ).get(parent_id) or {}
+        )
+        contract = phage.get("claim_spec_contract") or {}
+        declarations = (
+            (contract.get("schema_topology_contract") or {}).get("score_parents")
+            or contract.get("score_parent_claim_specs") or []
+        )
+        declared_parent = next((
+            parent for parent in declarations
+            if (parent.get("parent_type") or parent.get("score_family"))
+            == "genomic_safety"
+        ), {})
+        parent_id = str(
+            declared_parent.get("parent_id")
+            or declared_parent.get("claim_id")
+            or (by_candidate.get(candidate) or {}).get("score_parent_id")
+            or ""
+        )
+        parent = parent_verdicts.get(parent_id) or {}
         row = by_candidate.get(candidate) or {}
         children = list(parent.get("direct_leaf_claim_ids") or [])
         if not children:
@@ -1740,6 +1775,10 @@ def verify_client_path_sanitization(report, markdown_text, errors):
 
 def verify_screen_cache_contract(report, errors):
     seen = set()
+    strict_semantic_cache = any(
+        (phage.get("claim_spec_contract") or {}).get("schema_topology_contract")
+        for phage in report.get("ranked_phages") or []
+    )
 
     def visit(value):
         if isinstance(value, dict):
@@ -1781,6 +1820,28 @@ def verify_screen_cache_contract(report, errors):
                             add_error(
                                 errors,
                                 "fresh screen lacks subprocess execution proof",
+                            )
+                    cache_contract = (
+                        (value.get("cache_key") or {}).get("contract") or {}
+                    )
+                    if strict_semantic_cache and cache_contract:
+                        for field in (
+                            "schema_adapter_version", "canonical_claim_type",
+                            "claim_type_version", "capability_id",
+                            "capability_version", "candidate_identity",
+                        ):
+                            if not cache_contract.get(field):
+                                add_error(
+                                    errors,
+                                    f"screen cache identity lacks {field}",
+                                )
+                        allowed = VERIFIER_CLAIM_CAPABILITIES.get(
+                            cache_contract.get("canonical_claim_type")
+                        ) or set()
+                        if cache_contract.get("capability_id") not in allowed:
+                            add_error(
+                                errors,
+                                "screen cache claim/capability versions are incompatible",
                             )
             for child in value.values():
                 visit(child)
@@ -1854,7 +1915,16 @@ def reconstruct_leaf_state_for_verification(candidate, leaf_id, route, target):
             "manual_review_required", "not_attempted",
         }
     )
-    if decisive:
+    if route.get("unsupported_material_claim") is True or terminal_state in {
+        "unsupported_claim_capability", "unsupported_material_claim",
+    }:
+        state = "unsupported_claim_capability"
+    elif terminal_state == "not_applicable" and (
+        (route.get("applicability_decision") or {}).get("verification_result")
+        == "verified"
+    ):
+        state = "not_applicable"
+    elif decisive:
         state = "resolved_contradiction"
     elif technical:
         state = "technical_blocker"
@@ -2707,8 +2777,8 @@ def verify_evidence_links(evidence_links, confidence_trace, errors):
         ))
         if identity == "tool_component_only" and claim_type in HOST_THERAPY_CLAIM_TYPES and verdict in SUPPORTING_VERDICTS:
             add_error(errors, f"{claim_id}: tool_component_only source supports a ranking-critical claim")
-        if is_phi29_prna_tool_text(evidence_text) and claim_type in {"therapeutic_interpretation", "host_evidence", "ranking_claim"} and verdict in SUPPORTING_VERDICTS:
-            add_error(errors, f"{claim_id}: phi29 pRNA/nanoparticle tool paper is used as direct therapeutic/host/ranking evidence")
+        if is_packaging_rna_or_nanoparticle_tool_text(evidence_text) and claim_type in {"therapeutic_interpretation", "host_evidence", "ranking_claim"} and verdict in SUPPORTING_VERDICTS:
+            add_error(errors, f"{claim_id}: phi29 pRNA/nanoparticle or equivalent packaging-RNA tool paper is used as direct therapeutic/host/ranking evidence")
         if re.search(r"\b(weaken|weakens|weakened|contradict|contradicts|contradicted)\b", evidence_text, flags=re.I) and verdict in {"supports", "partially_supported"}:
             add_error(errors, f"{claim_id}: rationale says weakens/contradicts but verdict is {verdict}")
         if verdict == FULL_SUPPORT_VERDICT:
@@ -2760,13 +2830,13 @@ def verify_rejected_evidence_links(rejected_links, errors):
             "rejection_reason",
             "claim_id",
         ))
-        if is_phi29_prna_tool_text(text):
+        if is_packaging_rna_or_nanoparticle_tool_text(text):
             if link.get("identity_tier") not in {"tool_component_only", "family_background"}:
-                add_error(errors, f"{claim_id}: phi29 pRNA/nanoparticle rejected source must be classified as tool_component_only or family_background")
+                add_error(errors, f"{claim_id}: packaging-RNA/nanoparticle rejected source must be classified as tool_component_only or family_background")
             if link.get("confidence_contribution") not in {0, 0.0, None}:
-                add_error(errors, f"{claim_id}: rejected phi29 pRNA/nanoparticle source has nonzero confidence contribution")
+                add_error(errors, f"{claim_id}: rejected packaging-RNA/nanoparticle source has nonzero confidence contribution")
             if "tool" not in norm(link.get("rejection_reason")) and "component" not in norm(link.get("rejection_reason")):
-                add_error(errors, f"{claim_id}: rejected phi29 pRNA/nanoparticle source lacks tool/component rejection reason")
+                add_error(errors, f"{claim_id}: rejected packaging-RNA/nanoparticle source lacks tool/component rejection reason")
 
 
 def verify_revalidated_evidence_links(revalidated_links, errors):
@@ -6635,6 +6705,123 @@ def verify_semantic_claim_contracts(report, errors):
         if not set(row.get("evidence_link_ids") or []).issubset(link_ids):
             add_error(errors, f"candidate literature summary for {row.get('candidate')} references an unknown evidence link")
 
+
+def verify_schema_claim_capability_contracts(report, errors):
+    """Independently reconstruct topology and reject guessed scientific routes."""
+    for phage in report.get("ranked_phages") or []:
+        candidate = str(phage.get("phage_id") or "")
+        contract = phage.get("claim_spec_contract") or {}
+        topology = contract.get("schema_topology_contract") or {}
+        # Historical accepted artifacts are verified by their recorded v1/v2
+        # adapter rules elsewhere.  New topology contracts must satisfy this
+        # stronger independent reconstruction.
+        if not topology:
+            continue
+        if not all(topology.get(field) for field in (
+            "schema_id", "schema_version", "schema_adapter_version",
+            "topology_contract_version",
+        )):
+            add_error(errors, f"{candidate}: schema topology lacks versioned identity")
+        leaf_routes = (
+            (phage.get("external_evidence_route") or {}).get("leaf_routes")
+            or {}
+        )
+        parent_verdicts = (
+            (phage.get("score_vs_literature_verdict") or {})
+            .get("score_parent_verdicts") or {}
+        )
+        seen_children = set()
+        for parent in topology.get("score_parents") or []:
+            parent_id = str(parent.get("parent_id") or parent.get("claim_id") or "")
+            declarations = parent.get("child_claim_declarations") or []
+            declared_ids = [str(row.get("claim_id")) for row in declarations if row.get("claim_id")]
+            if list(parent.get("child_claim_ids") or []) != declared_ids:
+                add_error(errors, f"{parent_id}: child IDs do not reconstruct from declarations")
+            required_ids = [
+                str(row.get("claim_id")) for row in declarations
+                if row.get("material") is True
+                and (row.get("applicability_decision") or {}).get("decision")
+                != "not_applicable"
+            ]
+            if list(parent.get("required_leaf_claim_ids") or []) != required_ids:
+                add_error(errors, f"{parent_id}: required denominator differs from schema roles")
+            if len(declared_ids) != len(set(declared_ids)):
+                add_error(errors, f"{parent_id}: duplicate schema child declaration")
+            seen_children.update(declared_ids)
+            unsupported_ids = []
+            unsupported_material_ids = []
+            for child in declarations:
+                claim_id = str(child.get("claim_id") or "")
+                claim_type = child.get("canonical_claim_type")
+                route = (contract.get("claim_capability_routes") or {}).get(claim_id) or {}
+                registered_capabilities = VERIFIER_CLAIM_CAPABILITIES.get(claim_type)
+                if registered_capabilities is None:
+                    unsupported_ids.append(claim_id)
+                    if (
+                        child.get("material") is True
+                        and (child.get("applicability_decision") or {}).get("decision")
+                        != "not_applicable"
+                        and child.get("legacy_schema_compatibility_claim") is not True
+                    ):
+                        unsupported_material_ids.append(claim_id)
+                    legacy_pending = bool(
+                        child.get("legacy_schema_compatibility_claim") is True
+                        and route.get("route_state")
+                        == "legacy_schema_claim_pending_capability_registration"
+                        and route.get("leaf_state") == "pending_automated_action"
+                        and route.get("fail_closed") is True
+                    )
+                    if (
+                        route.get("route_state") != "unsupported_material_claim"
+                        and not legacy_pending
+                    ):
+                        add_error(errors, f"{claim_id}: unknown claim received a guessed route")
+                    if any(route.get(field) for field in (
+                        "applicable_primary_routes", "supporting_routes", "escalation_routes",
+                    )):
+                        add_error(errors, f"{claim_id}: unsupported claim exposes a scientific capability")
+                else:
+                    routed_ids = {
+                        row.get("capability_id")
+                        for field in (
+                            "applicable_primary_routes", "supporting_routes", "escalation_routes",
+                        )
+                        for row in route.get(field) or []
+                    }
+                    if not routed_ids <= registered_capabilities:
+                        add_error(errors, f"{claim_id}: claim executes an unregistered capability")
+                    if not route.get("applicable_primary_routes") and route.get("route_state") != "technical_blocker":
+                        add_error(errors, f"{claim_id}: known claim has neither primary route nor technical blocker")
+                applicability = child.get("applicability_decision") or {}
+                if applicability.get("decision") == "not_applicable":
+                    for field in (
+                        "rule_id", "rule_version", "source", "provenance",
+                        "verification_result",
+                    ):
+                        if not applicability.get(field):
+                            add_error(errors, f"{claim_id}: not-applicable claim lacks {field}")
+                    if applicability.get("verification_result") != "verified":
+                        add_error(errors, f"{claim_id}: not-applicable decision is unverified")
+            if sorted(parent.get("unsupported_material_claim_ids") or []) != sorted(
+                unsupported_material_ids
+            ):
+                add_error(errors, f"{parent_id}: unsupported material children do not reconcile")
+            if unsupported_material_ids and parent.get("positive_validation_blocked") is not True:
+                add_error(errors, f"{parent_id}: unsupported material child did not fail closed")
+            verdict = parent_verdicts.get(parent_id) or {}
+            if unsupported_material_ids and verdict.get("positive_external_validation_achieved") is True:
+                add_error(errors, f"{parent_id}: unsupported material child disappeared from aggregation")
+        material_ids = {
+            str(spec.get("claim_id"))
+            for spec in contract.get("material_claim_specs") or []
+            if spec.get("claim_id")
+        }
+        if seen_children != material_ids:
+            add_error(errors, f"{candidate}: schema parents do not own every material child exactly once")
+        for leaf_id, route in leaf_routes.items():
+            if leaf_id not in seen_children:
+                add_error(errors, f"{candidate}/{leaf_id}: undeclared child affects parent execution")
+
 def verify_unsupported_claim_routes(report, markdown_text, errors):
     routes = report.get("unsupported_claim_routes") or []
     strict_typed_contract = bool(report.get("canonical_state_hash"))
@@ -7110,16 +7297,16 @@ def verify_literature_proof_quality(report, markdown_text, errors):
                 add_error(errors, f"{claim_id}: engineered/recombinant derivative requires manual review")
             if row.get("evidence_domain") == "tool_component":
                 add_error(errors, f"{claim_id}: engineered/recombinant derivative was misclassified as tool/component domain")
-            if "t7" in norm(row.get("candidate_name")) and "host" in norm(claim_id) and row.get("final_route") == "finalist":
-                add_error(errors, f"{claim_id}: engineered T7 derivative was used to validate natural-T7 host range")
+            if "host" in norm(claim_id) and row.get("final_route") == "finalist":
+                add_error(errors, f"{claim_id}: engineered derivative was used to validate natural-candidate host range")
         source_text = norm(f"{row.get('source_title')} {row.get('source')}")
-        if "blood persistence" in source_text and norm(row.get("candidate_name")) == "t3":
+        if "blood persistence" in source_text:
             if row.get("therapeutic_dimension") != "blood_persistence_pharmacokinetics":
-                add_error(errors, f"{claim_id}: T3 blood-persistence evidence lacks its bounded therapeutic dimension")
+                add_error(errors, f"{claim_id}: blood-persistence evidence lacks its bounded therapeutic dimension")
             if row.get("evidence_domain") != "therapeutic_pharmacokinetics":
-                add_error(errors, f"{claim_id}: T3 blood-persistence evidence escaped the pharmacokinetics domain")
+                add_error(errors, f"{claim_id}: blood-persistence evidence escaped the pharmacokinetics domain")
             if "therapeutic" not in norm(claim_id) and row.get("final_route") == "finalist":
-                add_error(errors, f"{claim_id}: T3 blood-persistence evidence validates a non-therapeutic claim")
+                add_error(errors, f"{claim_id}: blood-persistence evidence validates a non-therapeutic claim")
         if strength == "strong" and snippet_type in {"title", "metadata"}:
             add_error(errors, f"{claim_id}: strong proof cannot be title/metadata-only")
         if row.get("verdict") == "supported":
@@ -9084,12 +9271,16 @@ def verify_terminal_summary_artifact(
                 "pending_automated_action"
             ),
             "technical_blocker": states.count("technical_blocker"),
+            "unsupported_claim_capability": states.count(
+                "unsupported_claim_capability"
+            ),
+            "not_applicable": states.count("not_applicable"),
             "total": len(states),
         }
         expected_counts["unresolved"] = sum(
             state not in {
                 "resolved_support", "resolved_weakening",
-                "resolved_contradiction",
+                "resolved_contradiction", "not_applicable",
             }
             for state in states
         )
@@ -9113,15 +9304,12 @@ def verify_terminal_summary_artifact(
             add_error(errors, f"terminal summary addressed count mismatch for {candidate_id}")
         if int(terminal_row.get("total_children") or 0) != len(children):
             add_error(errors, f"terminal summary child denominator mismatch for {candidate_id}")
+        if int(terminal_row.get("applicable_children") or 0) != (
+            len(children) - expected_counts["not_applicable"]
+        ):
+            add_error(errors, f"terminal summary applicable-child denominator mismatch for {candidate_id}")
         if terminal_row.get("child_counts") != expected_counts:
             add_error(errors, f"terminal summary child-state counts mismatch for {candidate_id}")
-        if report.get("audit_scope") == "genomic_safety_schema_parent_only" and (
-            len(children) != 3 or int(terminal_row.get("total_children") or 0) != 3
-        ):
-            add_error(
-                errors,
-                f"terminal summary uses a non-three-child denominator for {candidate_id}",
-            )
     if terminal_summary.get("candidate_count") != len(assessments):
         add_error(errors, "terminal summary candidate count mismatch")
     if terminal_insufficient and selected.get("confidence_target_achieved"):
@@ -9385,6 +9573,7 @@ def verify(report_json_path: Path, markdown_path: Path, artifacts_dir: Path, str
     verify_typed_score_leaf_lineage(report, errors)
     verify_external_validation_separation(report, errors)
     verify_semantic_claim_contracts(report, errors)
+    verify_schema_claim_capability_contracts(report, errors)
     verify_evidence_need_plan(evidence_need_plan, errors, query_budget_accounting)
     verify_operation_execution_ledger(operation_execution_ledger, report, markdown_text, errors)
     verify_evidence_links(evidence_links, confidence_trace, errors)

@@ -555,6 +555,12 @@ def screening_cache_key(
     database_identity_sha256: str | None = None,
     parameters: dict,
     parser_schema_version: str,
+    schema_adapter_version: str = "historical-adapter-v1",
+    canonical_claim_type: str = "historical-screen-claim",
+    claim_type_version: str = "migration-v1",
+    capability_id: str = "historical-screen-capability",
+    capability_version: str = "migration-v1",
+    candidate_identity: dict | None = None,
 ) -> dict:
     contract = {
         "schema_version": SCREEN_CACHE_SCHEMA_VERSION,
@@ -567,6 +573,14 @@ def screening_cache_key(
         "database_identity_sha256": database_identity_sha256,
         "parameters": parameters,
         "parser_schema_version": parser_schema_version,
+        "schema_adapter_version": schema_adapter_version,
+        "canonical_claim_type": canonical_claim_type,
+        "claim_type_version": claim_type_version,
+        "capability_id": capability_id,
+        "capability_version": capability_version,
+        "candidate_identity": candidate_identity or {
+            "accession_version": accession,
+        },
     }
     return {
         "contract": contract,

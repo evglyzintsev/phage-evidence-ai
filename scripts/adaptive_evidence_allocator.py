@@ -12,6 +12,8 @@ import json
 import re
 from copy import deepcopy
 
+import scientific_claim_registry
+
 
 SCHEMA_VERSION = "2026-08-02.adaptive-evidence-allocation-v1"
 DECISION_OWNER = "AdaptiveEvidenceAllocationOwner"
@@ -48,6 +50,24 @@ DEFAULT_STRATEGY_LADDER = (
     "llm_materially_distinct_query_proposal",
     "deterministic_fallback_after_llm_failure",
 )
+
+
+LEGACY_CLAIM_TYPE_SUFFIXES = {
+    "_AMR_VIRULENCE": "amr_virulence",
+    "_GENOMIC_LYSOGENY_MARKERS": "genomic_lysogeny_markers",
+    "_LIFECYCLE_BEHAVIOUR": "lifecycle_behaviour",
+    "_LIFECYCLE_BEHAVIOR": "lifecycle_behaviour",
+}
+
+
+def legacy_claim_type(claim_id):
+    """Migration-only normalization for historical artifacts without contracts."""
+    text = str(claim_id or "").upper()
+    return next(
+        (claim_type for suffix, claim_type in LEGACY_CLAIM_TYPE_SUFFIXES.items()
+         if text.endswith(suffix)),
+        None,
+    )
 
 
 def strategy_name_from_trace(trace):
@@ -148,14 +168,29 @@ def new_ledger(args):
     }
 
 
-def ensure_claim(ledger, claim_id, initial_allocation, *, material=True):
+def ensure_claim(
+    ledger,
+    claim_id,
+    initial_allocation,
+    *,
+    material=True,
+    canonical_claim_type=None,
+    capability_route=None,
+):
     claims = ledger.setdefault("claims", {})
     if claim_id not in claims:
         allocation = {field: _int((initial_allocation or {}).get(field)) for field in RESOURCE_FIELDS}
+        claim_type_id = canonical_claim_type or legacy_claim_type(claim_id)
+        provider = scientific_claim_registry.get_strategy_provider(claim_type_id)
         claims[claim_id] = {
             "candidate_id": claim_candidate(claim_id),
             "claim_id": claim_id,
             "material": bool(material),
+            "canonical_claim_type": claim_type_id,
+            "claim_type_registry_version": scientific_claim_registry.CLAIM_REGISTRY_VERSION,
+            "strategy_provider_id": provider.provider_id if provider else None,
+            "strategy_provider_version": provider.provider_version if provider else None,
+            "capability_route": deepcopy(capability_route or {}),
             "initial_soft_allocation": deepcopy(allocation),
             "current_soft_allocation": deepcopy(allocation),
             "released_unused_allocation": {},
@@ -215,6 +250,14 @@ def strategy_applicable(strategy, outcome, capabilities=None):
     identity = _int((outcome or {}).get("records_after_identity_filter"))
     context = _int((outcome or {}).get("context_seed_count"))
     name = str(strategy)
+    if name == "independent_amr_virulence_sequence_screen":
+        return bool({
+            name, "independent_sequence_screen",
+        } & capabilities)
+    if name == "independent_phage_annotation_marker_screen":
+        return bool({
+            name, "independent_genomic_marker_screen",
+        } & capabilities)
     if name == "citation_and_related_record_expansion":
         return bool(identity or context) and bool({"citation_expansion", "related_records"} & capabilities)
     if name == "alternate_fulltext_route_acquisition":
@@ -228,7 +271,11 @@ def strategy_applicable(strategy, outcome, capabilities=None):
 
 def next_material_strategy(claim, outcome, capabilities=None, ladder=None):
     executed = claim.get("executed_strategy_signatures") or []
-    for strategy in ladder or DEFAULT_STRATEGY_LADDER:
+    provider = scientific_claim_registry.get_strategy_provider(
+        claim.get("canonical_claim_type")
+    )
+    registered_ladder = provider.strategies() if provider else ()
+    for strategy in ladder or registered_ladder or DEFAULT_STRATEGY_LADDER:
         signature = strategy_signature(strategy)
         if signature in executed:
             continue
@@ -237,6 +284,8 @@ def next_material_strategy(claim, outcome, capabilities=None, ladder=None):
                 "strategy": strategy,
                 "strategy_signature": signature,
                 "scientific_applicability": "applicable_to_unresolved_material_claim",
+                "strategy_provider_id": provider.provider_id if provider else "historical_default_strategy_provider",
+                "strategy_provider_version": provider.provider_version if provider else "migration-v1",
             }
     return None
 
@@ -375,8 +424,18 @@ def decide_extension(
     exhausted_hard_guards = exhausted_hard_guards_for_strategy(remaining, strategy)
     refusal = None
     stop_classification = None
+    claim_type = scientific_claim_registry.get_claim_type(
+        claim.get("canonical_claim_type")
+    )
     if not material or not claim.get("material"):
         refusal = "claim_not_material_to_selected_parent"
+    elif (
+        claim_type is None
+        and (claim.get("capability_route") or {}).get("route_state")
+        == "unsupported_material_claim"
+    ):
+        refusal = "unsupported_material_claim"
+        stop_classification = "unsupported_claim_capability"
     elif resolved or contradicted or superseded:
         refusal = "claim_already_terminal_or_superseded"
     elif technical_blocker:
@@ -426,6 +485,7 @@ def decide_extension(
         "remaining_hard_guard_capacity": remaining,
         "exhausted_hard_guards": exhausted_hard_guards,
         "granted": granted,
+        "stop_classification": stop_classification,
         "decision_owner": DECISION_OWNER,
         "schema_version": SCHEMA_VERSION,
     }
@@ -445,6 +505,10 @@ def decide_extension(
         decision_payload["extension_reason"] = "duplicate_extension_decision"
         decision_payload["new_allocation"] = previous
         claim["current_soft_allocation"] = previous
+        # A repeated controller observation is useful to the caller, but it is
+        # not a new allocation decision.  Keeping it out of the canonical
+        # ledger preserves one durable row per decision identity.
+        return decision_payload
     ledger.setdefault("extension_decisions", []).append(decision_payload)
     return decision_payload
 

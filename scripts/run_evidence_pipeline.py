@@ -671,22 +671,9 @@ def evidence_processing_backlog(outputs_dir: Path, targeted_fetch_phase: dict):
             if (
                 screen.get("source_is_tool_component")
                 or screen.get("source_is_component_or_family")
-                or reference_identity.source_is_tool_or_component_text(
-                    source_text
-                )
-                or (
-                    str(record.get("candidate_id") or sample).lower() == "t7"
-                    and any(
-                        marker in source_text.lower()
-                        for marker in (
-                            "expression vector",
-                            "heterologous holin",
-                            "promoter derived from gene 10",
-                            "bl21 de3",
-                            "bl21(de3)",
-                            "t7select",
-                        )
-                    )
+                or reference_identity.candidate_source_is_tool_or_component(
+                    record.get("candidate_id") or sample,
+                    source_text,
                 )
             ):
                 deterministic_terminal_fate = "rejected_wrong_identity"
@@ -2186,10 +2173,14 @@ def canonical_query_slot_id(request: dict, iteration: int, position: int, query:
 
 
 def canonical_leaf_claim_id(request: dict, query: str = "") -> str | None:
-    """Keep score evidence split by externally testable leaf, including transduction risk."""
+    """Resolve explicit schema identity, with a historical-artifact fallback."""
     explicit = request.get("leaf_claim_id")
     if explicit:
         return explicit
+    if request.get("schema_claim_spec") or request.get("claim_capability_route"):
+        # A schema-backed request without a declared leaf ID is malformed.
+        # Never infer scientific meaning from its display text or field name.
+        return None
     claim_id = str(request.get("claim_id") or "")
     sample = claim_id.split(" ", 1)[0].split("_", 1)[0] or "unscoped_claim"
     if "TRANSDUCTION_SAFETY" in claim_id.upper():
@@ -2218,6 +2209,15 @@ def ensure_independent_score_leaf_requests(
     """
     result = list(requests or [])
     contract = claim_spec.extract_material_claim_specs(score_payload or {"sample": sample})
+    topology_children = {
+        declaration.get("claim_id"): declaration
+        for parent in (
+            (contract.get("schema_topology_contract") or {}).get("score_parents")
+            or []
+        )
+        for declaration in parent.get("child_claim_declarations") or []
+        if declaration.get("claim_id")
+    }
     domain_type = {
         "amr_virulence": "amr_virulence",
         "lysogeny_lifestyle": "temperate_lifestyle_risk",
@@ -2229,6 +2229,11 @@ def ensure_independent_score_leaf_requests(
     }
     for spec in contract.get("material_claim_specs") or []:
         leaf_claim_id = spec["claim_id"]
+        declaration = topology_children.get(leaf_claim_id) or {}
+        capability_route = (
+            (contract.get("claim_capability_routes") or {}).get(leaf_claim_id)
+            or {}
+        )
         claim_type = domain_type.get(spec.get("semantic_domain"), "material_score_component")
         schema_claim = {
             **spec,
@@ -2242,6 +2247,15 @@ def ensure_independent_score_leaf_requests(
             for source_type in spec.get("required_evidence_source_types") or []
         )
         unmapped = spec.get("semantic_domain") == "unmapped_material"
+        unsupported = capability_route.get("route_state") == "unsupported_material_claim"
+        legacy_unrouted = (
+            capability_route.get("route_state")
+            == "legacy_schema_claim_pending_capability_registration"
+        )
+        required_execution = bool(declaration.get("material", True)) and (
+            (declaration.get("applicability_decision") or {}).get("decision")
+            != "not_applicable"
+        )
         existing = next(
             (
                 request for request in result
@@ -2261,20 +2275,35 @@ def ensure_independent_score_leaf_requests(
                 "required_evidence_source_types": list(spec.get("required_evidence_source_types") or []),
                 "resolving_evidence_source_types": list(spec.get("resolving_evidence_source_types") or []),
                 "schema_adapter_version": spec.get("schema_adapter_version"),
-                "request_type": "schema_adapter_gap" if unmapped else "fetchable_literature_gap",
-                "priority": "high",
-                "ranking_critical": True,
-                "score_critical": True,
+                "canonical_claim_type": declaration.get("canonical_claim_type"),
+                "claim_type_version": declaration.get("claim_type_version"),
+                "schema_child_role": declaration.get("role"),
+                "applicability_rule": declaration.get("applicability_rule"),
+                "claim_capability_route": capability_route,
+                "request_type": (
+                    "schema_adapter_gap" if unsupported else
+                    "capability_registration_gap" if legacy_unrouted else
+                    "fetchable_literature_gap"
+                ),
+                "priority": "high" if required_execution else "optional",
+                "ranking_critical": required_execution,
+                "score_critical": required_execution,
                 "status": existing.get("status") or "open",
-                "fetch_allowed": not unmapped,
-                "suggested_queries": [] if unmapped else suggested_queries,
-                "reason": "unmapped_material_claim" if unmapped else "required_dynamic_material_claim_execution_contract",
-                "required_leaf_execution": True,
+                "fetch_allowed": not (unsupported or legacy_unrouted),
+                "suggested_queries": [] if (unsupported or legacy_unrouted) else suggested_queries,
+                "reason": (
+                    "unsupported_material_claim" if unsupported else
+                    "legacy_claim_has_no_registered_capability" if legacy_unrouted else
+                    "required_dynamic_material_claim_execution_contract"
+                ),
+                "required_leaf_execution": required_execution,
                 "database_evidence_required": database_required,
-                "completion_blocking": unmapped,
+                "completion_blocking": unsupported and required_execution,
             })
             continue
         if not materialize_absent:
+            continue
+        if not required_execution:
             continue
         result.append({
             "claim_id": leaf_claim_id,
@@ -2287,17 +2316,30 @@ def ensure_independent_score_leaf_requests(
             "required_evidence_source_types": list(spec.get("required_evidence_source_types") or []),
             "resolving_evidence_source_types": list(spec.get("resolving_evidence_source_types") or []),
             "schema_adapter_version": spec.get("schema_adapter_version"),
-            "request_type": "schema_adapter_gap" if unmapped else "fetchable_literature_gap",
+            "canonical_claim_type": declaration.get("canonical_claim_type"),
+            "claim_type_version": declaration.get("claim_type_version"),
+            "schema_child_role": declaration.get("role"),
+            "applicability_rule": declaration.get("applicability_rule"),
+            "claim_capability_route": capability_route,
+            "request_type": (
+                "schema_adapter_gap" if unsupported else
+                "capability_registration_gap" if legacy_unrouted else
+                "fetchable_literature_gap"
+            ),
             "priority": "high",
             "ranking_critical": True,
             "score_critical": True,
             "status": "open",
-            "fetch_allowed": not unmapped,
-            "suggested_queries": [] if unmapped else suggested_queries,
-            "reason": "unmapped_material_claim" if unmapped else "required_dynamic_material_claim_execution_contract",
-            "required_leaf_execution": True,
+            "fetch_allowed": not (unsupported or legacy_unrouted),
+            "suggested_queries": [] if (unsupported or legacy_unrouted) else suggested_queries,
+            "reason": (
+                "unsupported_material_claim" if unsupported else
+                "legacy_claim_has_no_registered_capability" if legacy_unrouted else
+                "required_dynamic_material_claim_execution_contract"
+            ),
+            "required_leaf_execution": required_execution,
             "database_evidence_required": database_required,
-            "completion_blocking": unmapped,
+            "completion_blocking": unsupported and required_execution,
         })
     return result
 
@@ -4341,13 +4383,41 @@ def outcome_needs_replan(outcome):
     )
 
 
-def adaptive_claim_is_material(args, claim_id):
-    """Return whether the allocator may spend selected-parent capacity."""
+def adaptive_claim_contracts(score_files):
+    """Index the selected schema topology for the generic allocator."""
+    result = {}
+    for score_file in score_files or []:
+        payload = load_json_file(Path(score_file)) or {}
+        contract = claim_spec.extract_material_claim_specs(payload)
+        for parent in (
+            (contract.get("schema_topology_contract") or {}).get("score_parents")
+            or []
+        ):
+            for child in parent.get("child_claim_declarations") or []:
+                claim_id = child.get("claim_id")
+                if claim_id:
+                    result[str(claim_id)] = {
+                        **child,
+                        "parent_id": parent.get("parent_id"),
+                        "parent_type": parent.get("parent_type"),
+                        "claim_capability_route": (
+                            (contract.get("claim_capability_routes") or {}).get(claim_id)
+                            or {}
+                        ),
+                    }
+    return result
+
+
+def adaptive_claim_is_material(args, claim_id, claim_contract=None):
+    """Return schema materiality; ID inspection is migration-only fallback."""
+    if claim_contract:
+        if getattr(args, "genomic_safety_only", False) and (
+            claim_contract.get("parent_type") != "genomic_safety"
+        ):
+            return False
+        return bool(claim_contract.get("material"))
     if getattr(args, "genomic_safety_only", False):
-        return any(token in str(claim_id or "").upper() for token in (
-            "AMR_VIRULENCE", "LYSOGENY_MARKERS", "LIFECYCLE_BEHAVIOUR",
-            "LIFECYCLE_BEHAVIOR", "TRANSDUCTION_SAFETY",
-        ))
+        return adaptive_evidence_allocator.legacy_claim_type(claim_id) is not None
     return request_is_score_critical({"claim_id": claim_id}) or any(
         token in str(claim_id or "").upper()
         for token in ("RANKING", "SCORE", "SAFETY", "LIFECYCLE", "AMR", "LYSOGENY")
@@ -4366,11 +4436,16 @@ def record_adaptive_round(
     initial = adaptive_evidence_allocator.initial_soft_allocation(args)
     latest = {}
     for claim_id, outcome in (outcomes or {}).items():
+        claim_contract = (
+            iterative_state.get("adaptive_claim_contracts") or {}
+        ).get(claim_id) or {}
         claim = adaptive_evidence_allocator.ensure_claim(
             ledger,
             claim_id,
             initial,
-            material=adaptive_claim_is_material(args, claim_id),
+            material=adaptive_claim_is_material(args, claim_id, claim_contract),
+            canonical_claim_type=claim_contract.get("canonical_claim_type"),
+            capability_route=claim_contract.get("claim_capability_route"),
         )
         claim_traces = [
             row for row in traces or []
@@ -4416,10 +4491,13 @@ def allocate_adaptive_extensions(
     ledger = iterative_state["adaptive_evidence_allocation"]
     unresolved = []
     for claim_id, outcome in (outcomes or {}).items():
+        claim_contract = (
+            iterative_state.get("adaptive_claim_contracts") or {}
+        ).get(claim_id) or {}
         unresolved.append({
             "candidate_id": canonical_candidate_id({"claim_id": claim_id}),
             "claim_id": claim_id,
-            "material": adaptive_claim_is_material(args, claim_id),
+            "material": adaptive_claim_is_material(args, claim_id, claim_contract),
             "resolved": not outcome_needs_replan(outcome),
         })
     schedule = adaptive_evidence_allocator.fair_unresolved_schedule(unresolved)
@@ -4443,6 +4521,16 @@ def allocate_adaptive_extensions(
     for scheduled in schedule:
         claim_id = scheduled["claim_id"]
         outcome = (outcomes or {}).get(claim_id) or {}
+        claim_row = (ledger.get("claims") or {}).get(claim_id) or {}
+        registered_routes = claim_row.get("capability_route") or {}
+        registered_capability_ids = {
+            route.get("capability_id")
+            for key in (
+                "applicable_primary_routes", "supporting_routes", "escalation_routes"
+            )
+            for route in registered_routes.get(key) or []
+            if route.get("capability_id")
+        }
         decision = adaptive_evidence_allocator.decide_extension(
             ledger,
             claim_id,
@@ -4458,6 +4546,7 @@ def allocate_adaptive_extensions(
             ),
             capabilities={
                 "keyword_search",
+                *registered_capability_ids,
                 *(
                     ["citation_expansion", "related_records"]
                     if outcome.get("exact_identity_seed_record_ids") else []
@@ -4605,19 +4694,13 @@ def deterministic_triage_terminal_fate(record):
         "rejected_unreliable_or_low_quality",
     }:
         return existing_fate
-    t7_tool_component = bool(
-        str(record.get("candidate_id") or "").lower() == "t7"
-        and any(marker in source_text for marker in (
-            "expression vector", "heterologous holin",
-            "promoter derived from gene 10", "bl21 de3", "bl21(de3)",
-            "t7select",
-        ))
+    candidate_tool_component = reference_identity.candidate_source_is_tool_or_component(
+        record.get("candidate_id"), source_text
     )
     if (
         screen.get("source_is_tool_component")
         or screen.get("source_is_component_or_family")
-        or reference_identity.source_is_tool_or_component_text(source_text)
-        or t7_tool_component
+        or candidate_tool_component
     ):
         return "rejected_wrong_identity"
     if screen.get("metadata_identity_pass") is False:
@@ -10096,6 +10179,8 @@ def build_terminal_summary(report: dict, completion: dict) -> dict:
         "terminal_evidence_insufficient": 0,
         "pending_automated_action": 0,
         "technical_blocker": 0,
+        "unsupported_claim_capability": 0,
+        "not_applicable": 0,
         "total": 0,
     }
     state_to_count = {
@@ -10105,6 +10190,8 @@ def build_terminal_summary(report: dict, completion: dict) -> dict:
         "terminal_evidence_insufficient": "terminal_evidence_insufficient",
         "pending_automated_action": "pending_automated_action",
         "technical_blocker": "technical_blocker",
+        "unsupported_claim_capability": "unsupported_claim_capability",
+        "not_applicable": "not_applicable",
     }
     verdict_labels = {
         "consistent_with_external_evidence": "consistent",
@@ -10129,6 +10216,8 @@ def build_terminal_summary(report: dict, completion: dict) -> dict:
             "terminal_evidence_insufficient": 0,
             "pending_automated_action": 0,
             "technical_blocker": 0,
+            "unsupported_claim_capability": 0,
+            "not_applicable": 0,
             "total": len(children),
         }
         for child in children:
@@ -10138,7 +10227,7 @@ def build_terminal_summary(report: dict, completion: dict) -> dict:
                 child_counts[count_key] += 1
             if state not in {
                 "resolved_support", "resolved_weakening",
-                "resolved_contradiction",
+                "resolved_contradiction", "not_applicable",
             }:
                 child_counts["unresolved"] += 1
         addressed = (
@@ -10162,6 +10251,8 @@ def build_terminal_summary(report: dict, completion: dict) -> dict:
             ),
             "addressed_children": addressed,
             "total_children": len(children),
+            "applicable_children": len(children) - child_counts["not_applicable"],
+            "not_applicable_children": child_counts["not_applicable"],
             "child_claim_ids": [
                 child.get("leaf_claim_id") for child in children
                 if child.get("leaf_claim_id")
@@ -11212,6 +11303,7 @@ def run_pipeline(args):
         "stop_reason": None,
         "claim_traces": [],
         "evidence_processing_priority": [],
+        "adaptive_claim_contracts": adaptive_claim_contracts(scoped_score_files),
         "adaptive_evidence_allocation": adaptive_evidence_allocator.new_ledger(args),
     }
     reusable_post_fetch_full_audits = {}

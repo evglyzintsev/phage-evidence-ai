@@ -13,6 +13,17 @@
         "bacillus bacteriophage phi29"
       ],
       "host": "Bacillus subtilis",
+      "phage_context_terms": [
+        "phage", "bacteriophage", "bacillus", "capsid", "lysis",
+        "lysogeny", "prophage", "integrase", "genome", "virion"
+      ],
+      "tool_component_terms": [
+        "packaging rna",
+        "motor rna",
+        "motor prna",
+        "rna nanoparticle",
+        "bottom-up assembly"
+      ],
       "source": "NCBI RefSeq/nuccore",
       "source_url": "https://www.ncbi.nlm.nih.gov/nuccore/NC_011048.1"
     },
@@ -28,6 +39,24 @@
         "escherichia coli phage t3"
       ],
       "host": "Escherichia coli",
+      "phage_context_terms": [
+        "phage", "bacteriophage", "coliphage", "escherichia", "e. coli",
+        "capsid", "lysis", "host range", "tail fiber", "samase",
+        "dna packaging"
+      ],
+      "non_target_context_terms": [
+        "thyroid",
+        "triiodothyronine",
+        "t3-induced osteogenesis",
+        "gper1",
+        "glycolysis in osteoblast",
+        "osteoblast",
+        "osteogenesis",
+        "t3ss",
+        "type iii secretion",
+        "p. aeruginosa review",
+        "pseudomonas aeruginosa review"
+      ],
       "source": "NCBI RefSeq/nuccore",
       "source_url": "https://www.ncbi.nlm.nih.gov/nuccore/NC_003298.1"
     },
@@ -43,8 +72,75 @@
         "escherichia coli phage t7"
       ],
       "host": "Escherichia coli",
+      "phage_context_terms": [
+        "phage", "bacteriophage", "coliphage", "escherichia", "e. coli",
+        "capsid", "lysis", "host range", "rna polymerase", "dna packaging"
+      ],
+      "tool_component_terms": [
+        "expression vector",
+        "heterologous holin",
+        "promoter derived from gene 10",
+        "bl21 de3",
+        "bl21(de3)",
+        "t7select",
+        "phage t7 system",
+        "t7 expression",
+        "t7-based expression",
+        "t7 promoter",
+        "t7 rna polymerase",
+        "t7-driven"
+      ],
       "source": "NCBI RefSeq/nuccore",
       "source_url": "https://www.ncbi.nlm.nih.gov/nuccore/NC_001604.1"
+    },
+    {
+      "registry_key": "p22",
+      "authoritative_reference": false,
+      "canonical_name": "Salmonella phage P22",
+      "accession": "NC_002371.2",
+      "aliases": [
+        "p22",
+        "phage p22",
+        "bacteriophage p22",
+        "salmonella p22",
+        "salmonella phage p22",
+        "salmonella bacteriophage p22",
+        "enterobacteria phage p22"
+      ],
+      "host": "Salmonella enterica",
+      "phage_context_terms": [
+        "phage", "bacteriophage", "salmonella", "salmonella typhimurium",
+        "tailspike", "lysogeny", "prophage", "transduction", "integrase",
+        "repressor", "capsid", "virion"
+      ],
+      "non_target_context_terms": [
+        "african swine fever", "tax1bp1", "jak-stat", "asfv p22",
+        "viral protein p22"
+      ],
+      "source": "NCBI RefSeq/nuccore",
+      "source_url": "https://www.ncbi.nlm.nih.gov/nuccore/NC_002371.2"
+    },
+    {
+      "registry_key": "lambda_phage",
+      "authoritative_reference": false,
+      "canonical_name": "Escherichia phage lambda",
+      "accession": "NC_001416.1",
+      "aliases": [
+        "lambda",
+        "lambda phage",
+        "phage lambda",
+        "bacteriophage lambda",
+        "escherichia phage lambda",
+        "enterobacteria phage lambda",
+        "lambda_phage"
+      ],
+      "host": "Escherichia coli",
+      "phage_context_terms": [
+        "phage", "bacteriophage", "escherichia", "e. coli", "lysogeny",
+        "prophage", "integrase", "repressor", "genome", "virion"
+      ],
+      "source": "NCBI RefSeq/nuccore",
+      "source_url": "https://www.ncbi.nlm.nih.gov/nuccore/NC_001416.1"
     }
   ]
 }

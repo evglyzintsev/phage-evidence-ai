@@ -3248,7 +3248,11 @@ def reported_score_basis_from_phage(phage):
 
 
 def score_leaf_claim_id(sample, claim_type=None, claim_id=None):
-    """Map aggregate score work to the smallest externally testable safety leaf."""
+    """Migrate historical untyped score work to legacy leaf identifiers.
+
+    New schema-backed execution receives declared claim IDs directly and does
+    not call this text classifier.
+    """
     sample = str(sample or "unknown_sample")
     claim_text = normalize_source_text(claim_id or claim_type)
     if "no_hard_safety_markers" in claim_text or claim_text == "hard_safety":
@@ -3299,15 +3303,6 @@ def leaf_source_contract(leaf_claim_id, claim_type=None):
         required_source_types = list(
             contract["required_evidence_source_types"]
         )
-        if (
-            str(leaf_claim_id or "").upper()
-            == "PHI29_GENOMIC_LYSOGENY_MARKERS"
-            and "independent_genomic_marker_screen"
-            not in required_source_types
-        ):
-            required_source_types.insert(
-                1, "independent_genomic_marker_screen"
-            )
         return {
             "leaf_registry_key": registry_key,
             "registry_version": "2026-07-17.leaf-evidence-source-registry-v1",
@@ -3751,6 +3746,16 @@ def reported_score_claims_from_phage(phage):
     """Expose material DELFI claims from the active versioned schema adapter."""
     contract = claim_spec_contract_from_phage(phage)
     sample = contract.get("candidate_id") or phage.get("phage_id") or "unknown_candidate"
+    child_declarations = {
+        child.get("claim_id"): child
+        for parent in (
+            (contract.get("schema_topology_contract") or {}).get("score_parents")
+            or []
+        )
+        for child in parent.get("child_claim_declarations") or []
+        if child.get("claim_id")
+    }
+    capability_routes = contract.get("claim_capability_routes") or {}
     claim_type_by_domain = {
         "amr_virulence": {
             "presence": "amr_virulence",
@@ -3767,6 +3772,7 @@ def reported_score_claims_from_phage(phage):
     }
     claims = []
     for spec in contract.get("material_claim_specs") or []:
+        declaration = child_declarations.get(spec.get("claim_id")) or {}
         domain = spec.get("semantic_domain")
         direction = spec.get("claim_direction")
         mapped = claim_type_by_domain.get(domain)
@@ -3783,6 +3789,7 @@ def reported_score_claims_from_phage(phage):
         }.get(spec.get("reported_score_effect"), "contributes_to_reported_score")
         claims.append({
             **spec,
+            **declaration,
             "leaf_claim_id": spec["claim_id"],
             "claim_type": claim_type,
             "reported_by": spec.get("schema_adapter_version"),
@@ -3798,6 +3805,9 @@ def reported_score_claims_from_phage(phage):
                 and spec.get("required_for_positive_validation")
                 and not spec.get("optional_context")
                 and not spec.get("diagnostic_only")
+            ),
+            "claim_capability_route": dict(
+                capability_routes.get(spec["claim_id"]) or {}
             ),
         })
 
@@ -9139,7 +9149,7 @@ def attach_current_run_fetch_evidence(phages, outputs_dir):
                 "strict_evidence_validated": True,
                 "scientific_judgment_method": "deterministic",
                 "impact": (
-                    "The exact-candidate passage directly describes the Phi29 "
+                    "The exact-candidate passage directly describes the candidate's "
                     "lytic cycle and supports only the lifecycle-behaviour leaf; "
                     "it does not establish genomic marker absence."
                 ),
@@ -9489,16 +9499,8 @@ def build_post_fulltext_candidate_trace_artifact(final):
             source_is_tool = bool(
                 screen.get("source_is_tool_component")
                 or screen.get("source_is_component_or_family")
-                or reference_identity.source_is_tool_or_component_text(source_text)
-                or (
-                    normalize_source_text(record.get("candidate_id")) == "t7"
-                    and any(marker in source_text for marker in (
-                        "expression vector",
-                        "promoter derived from gene 10",
-                        "bl21 de3",
-                        "bl21(de3)",
-                        "t7select",
-                    ))
+                or reference_identity.candidate_source_is_tool_or_component(
+                    record.get("candidate_id"), source_text
                 )
             )
             source_is_derivative = bool(
@@ -10991,7 +10993,13 @@ def build_llm_triage_trace_artifact(final):
     candidates = sum(int(phase.get("llm_triage_candidates") or 0) for phase in phases_by_iteration.values())
     if not runtime_stage_present:
         candidates = len(post_records)
-    planned = sum(int(phase.get("llm_triage_calls_planned") or 0) for phase in phases_by_iteration.values())
+    planned = (
+        sum(
+            int(phase.get("llm_triage_calls_planned") or 0)
+            for phase in phases_by_iteration.values()
+        )
+        if enabled else 0
+    )
     attempted = sum(
         len(item.get("attempt_ids") or [])
         + len(
@@ -17412,11 +17420,8 @@ def proof_strength_for_row(row):
 def proof_row_from_evidence_item(phage_id, item):
     item = dict(item)
     source_blob = normalize_source_text(first_present(item.get("source_title"), item.get("source"), item.get("snippet"), ""))
-    t3_blood_persistence = bool(
-        normalize_source_text(phage_id) == "t3"
-        and "blood persistence" in source_blob
-    )
-    if t3_blood_persistence:
+    blood_persistence = "blood persistence" in source_blob
+    if blood_persistence:
         item["evidence_domain"] = "therapeutic_pharmacokinetics"
     verdict = proof_verdict_from_item(item)
     effect_direction = {
@@ -17463,7 +17468,7 @@ def proof_row_from_evidence_item(phage_id, item):
         if verdict == "supported":
             verdict = "partially_supported"
             effect_direction = "supports"
-    if t3_blood_persistence and item.get("claim_type") != "therapeutic_interpretation":
+    if blood_persistence and item.get("claim_type") != "therapeutic_interpretation":
         verdict = "context_only"
         effect_direction = "neutral"
     full_text_review_required = bool(
@@ -17546,7 +17551,7 @@ def proof_row_from_evidence_item(phage_id, item):
         "identity_confidence": identity_confidence_for_basis(identity_basis),
         "identity_confidence_cap": identity_confidence_for_basis(identity_basis),
         "candidate_identity_tier": candidate_identity_tier,
-        "therapeutic_dimension": "blood_persistence_pharmacokinetics" if t3_blood_persistence else None,
+        "therapeutic_dimension": "blood_persistence_pharmacokinetics" if blood_persistence else None,
         "identity_match": candidate_identity_tier,
         "identity_result": (
             "confirmed_exact_natural_candidate" if candidate_identity_tier == "exact_natural_candidate" else
@@ -21958,6 +21963,21 @@ def score_leaf_route(
     claim_spec_row=None,
     lifecycle_bounded_search=False,
 ):
+    normalization_status = (claim_spec_row or {}).get("normalization_status")
+    canonical_claim_type = (claim_spec_row or {}).get("canonical_claim_type")
+    unsupported_material_claim = bool(
+        (claim_spec_row or {}).get("completion_blocking")
+        and not (claim_spec_row or {}).get("legacy_schema_compatibility_claim")
+        and (
+            normalization_status in {
+                "unknown_schema_claim",
+                "known_schema_claim_missing_validated_claim_contract",
+            }
+            or (claim_spec_row or {}).get("semantic_domain") == "unmapped_material"
+        )
+    )
+    applicability = (claim_spec_row or {}).get("applicability_decision") or {}
+    scientifically_not_applicable = applicability.get("decision") == "not_applicable"
     evidence_rows = score_leaf_evidence_rows(
         candidate,
         leaf_claim_id,
@@ -22319,7 +22339,19 @@ def score_leaf_route(
         confidence = 0.0
         confidence_source = "blocked_executor_no_external_validation"
         more_fetching_can_help = False
-    if status == "externally_supported":
+    if unsupported_material_claim:
+        status = "unresolved"
+        confidence = 0.0
+        confidence_source = "unsupported_material_claim_no_scientific_route"
+        more_fetching_can_help = False
+        terminal_state = "unsupported_claim_capability"
+    elif scientifically_not_applicable:
+        status = "not_applicable"
+        confidence = 0.0
+        confidence_source = "verified_schema_applicability_rule"
+        more_fetching_can_help = False
+        terminal_state = "not_applicable"
+    elif status == "externally_supported":
         terminal_state = "target_reached"
     elif status == "contradicted":
         terminal_state = "contradicted"
@@ -22631,6 +22663,13 @@ def score_leaf_route(
         ),
         "diagnostic_only": bool((claim_spec_row or {}).get("diagnostic_only")),
         "leaf_claim_type": leaf_type,
+        "canonical_claim_type": canonical_claim_type,
+        "normalization_status": normalization_status,
+        "unsupported_material_claim": unsupported_material_claim,
+        "applicability_decision": applicability,
+        "claim_capability_route": dict(
+            (claim_spec_row or {}).get("claim_capability_route") or {}
+        ),
         "claim_domain": claim_domain_for_type(leaf_type),
         "leaf_registry_key": registry_key,
         "registry_version": source_contract["registry_version"],
@@ -22831,6 +22870,8 @@ CANONICAL_MATERIAL_LEAF_STATES = (
     "terminal_evidence_insufficient",
     "pending_automated_action",
     "technical_blocker",
+    "unsupported_claim_capability",
+    "not_applicable",
 )
 
 
@@ -22946,7 +22987,16 @@ def canonical_material_leaf_state(leaf_claim_id, route, target_confidence):
         executable_next_action = "keyword_literature_search"
     else:
         executable_next_action = route.get("next_action")
-    if decisive_links:
+    if route.get("unsupported_material_claim") is True or terminal_state in {
+        "unsupported_claim_capability", "unsupported_material_claim",
+    }:
+        state = "unsupported_claim_capability"
+    elif terminal_state == "not_applicable" and (
+        (route.get("applicability_decision") or {}).get("verification_result")
+        == "verified"
+    ):
+        state = "not_applicable"
+    elif decisive_links:
         state = "resolved_contradiction"
     elif technical_blocker:
         state = "technical_blocker"
@@ -23185,7 +23235,17 @@ def score_vs_literature_verdict(candidate, leaf_routes, target_confidence):
     complete by itself.
     """
     target_confidence = float(target_confidence or CUSTOMER_GRADE_THRESHOLD)
-    material_claim_ids = sorted(leaf_routes)
+    declared_material_claim_ids = sorted(leaf_routes)
+    not_applicable_claim_ids = sorted(
+        leaf_id for leaf_id, route in leaf_routes.items()
+        if str((route or {}).get("terminal_state") or "") == "not_applicable"
+        and ((route or {}).get("applicability_decision") or {}).get(
+            "verification_result"
+        ) == "verified"
+    )
+    material_claim_ids = sorted(
+        set(declared_material_claim_ids) - set(not_applicable_claim_ids)
+    )
     material_claims_addressed = []
     material_claims_not_addressed = []
     supporting_evidence_ids = set()
@@ -23499,6 +23559,8 @@ def score_vs_literature_verdict(candidate, leaf_routes, target_confidence):
     }
     completed_assessment_states = resolved_assessment_states | {
         "terminal_evidence_insufficient",
+        "unsupported_claim_capability",
+        "not_applicable",
     }
     external_assessment_complete = bool(
         material_leaf_ledger["rows"]
@@ -23512,7 +23574,8 @@ def score_vs_literature_verdict(candidate, leaf_routes, target_confidence):
         and material_claim_coverage_sufficient
         and evidence_inputs_satisfied
         and all(
-            row.get("state") in resolved_assessment_states
+            row.get("leaf_claim_id") in not_applicable_claim_ids
+            or row.get("state") in resolved_assessment_states
             for row in material_leaf_ledger["rows"]
         )
     )
@@ -23523,6 +23586,7 @@ def score_vs_literature_verdict(candidate, leaf_routes, target_confidence):
                 for direction in ("supports", "weakens", "contradicts")
             )
             for row in material_leaf_ledger["rows"]
+            if row.get("leaf_claim_id") not in not_applicable_claim_ids
         ] or [0.0])
         if directional_assessment_complete else 0.0,
         6,
@@ -23652,6 +23716,8 @@ def score_vs_literature_verdict(candidate, leaf_routes, target_confidence):
         "score_consistency_verdict": score_consistency_verdict,
         "legacy_literature_verdict": verdict,
         "material_score_claim_ids": material_claim_ids,
+        "declared_material_score_claim_ids": declared_material_claim_ids,
+        "not_applicable_claim_ids": not_applicable_claim_ids,
         "material_score_claims_addressed": material_claims_addressed,
         "material_score_claims_not_addressed": material_claims_not_addressed,
         "material_claim_coverage_sufficient": material_claim_coverage_sufficient,
@@ -23716,6 +23782,20 @@ def score_parent_topology(claim_rows):
                 str(value) for value in claim.get("child_score_parent_ids") or []
                 if value
             )),
+            "declared_child_claim_ids": sorted(set(
+                str(value) for value in (
+                    claim.get("child_claim_ids")
+                    or claim.get("required_leaf_claim_ids")
+                    or []
+                ) if value
+            )),
+            "required_leaf_claim_ids": sorted(set(
+                str(value) for value in claim.get("required_leaf_claim_ids") or []
+                if value
+            )),
+            "child_claim_declarations": list(
+                claim.get("child_claim_declarations") or []
+            ),
             "direct_leaf_claim_ids": [],
             "positive_validation_blocked": bool(
                 claim.get("positive_validation_blocked")
@@ -23732,6 +23812,9 @@ def score_parent_topology(claim_rows):
             or claim.get("optional_context") is True
             or claim.get("diagnostic_only") is True
         ):
+            continue
+        declared_required = set(parents[parent_id]["required_leaf_claim_ids"])
+        if declared_required and str(leaf_id) not in declared_required:
             continue
         parents[parent_id]["direct_leaf_claim_ids"].append(str(leaf_id))
     referenced_children = {
@@ -23772,6 +23855,123 @@ def score_parent_topology(claim_rows):
         "missing_child_score_parent_ids": missing_child_ids,
         "cycle_score_parent_ids": sorted(cycle_parent_ids),
         "overall_relationship_declared": len(set(parents) - referenced_children) == 1,
+    }
+
+
+def aggregate_schema_parent(parent_contract, child_assessments):
+    """Aggregate one parent exclusively from its declared generic children."""
+    parent_contract = parent_contract or {}
+    declarations = list(parent_contract.get("child_claim_declarations") or [])
+    declared_by_id = {
+        str(child.get("claim_id")): child
+        for child in declarations if child.get("claim_id")
+    }
+    assessments_by_id = {
+        str(child.get("claim_id") or child.get("leaf_claim_id")): child
+        for child in child_assessments or []
+        if child.get("claim_id") or child.get("leaf_claim_id")
+    }
+    undeclared = sorted(set(assessments_by_id) - set(declared_by_id))
+    required_ids = [
+        claim_id for claim_id, declaration in declared_by_id.items()
+        if declaration.get("material") is True
+        and (declaration.get("applicability_decision") or {}).get("decision")
+        != "not_applicable"
+    ]
+    not_applicable_ids = [
+        claim_id for claim_id, declaration in declared_by_id.items()
+        if (declaration.get("applicability_decision") or {}).get("decision")
+        == "not_applicable"
+    ]
+    optional_ids = [
+        claim_id for claim_id, declaration in declared_by_id.items()
+        if declaration.get("optional") is True
+    ]
+    missing = sorted(set(required_ids) - set(assessments_by_id))
+    states = {
+        claim_id: str((assessments_by_id.get(claim_id) or {}).get("state") or "missing")
+        for claim_id in required_ids
+    }
+    contradiction_ids = [
+        claim_id for claim_id, state in states.items()
+        if state == "resolved_contradiction"
+    ]
+    weakening_ids = [
+        claim_id for claim_id, state in states.items()
+        if state == "resolved_weakening"
+    ]
+    supported_ids = [
+        claim_id for claim_id, state in states.items()
+        if state == "resolved_support"
+    ]
+    unsupported_ids = [
+        claim_id for claim_id, state in states.items()
+        if state == "unsupported_claim_capability"
+    ]
+    insufficient_ids = [
+        claim_id for claim_id, state in states.items()
+        if state in {
+            "terminal_evidence_insufficient", "technical_blocker",
+            "pending_automated_action", "missing",
+        }
+    ]
+    all_supported = bool(required_ids) and len(supported_ids) == len(required_ids)
+    target = float(parent_contract.get("confidence_target") or CUSTOMER_GRADE_THRESHOLD)
+    support_confidence = min([
+        float(
+            (assessments_by_id[claim_id].get("directional_confidence") or {})
+            .get("supports") or 0.0
+        )
+        for claim_id in supported_ids
+    ] or [0.0])
+    if undeclared:
+        verdict = "invalid_schema_topology"
+    elif contradiction_ids:
+        verdict = "contradicted"
+    elif weakening_ids:
+        verdict = "weakened"
+    elif all_supported and support_confidence >= target:
+        verdict = "supported"
+    else:
+        verdict = "not_fully_externally_validated"
+    return {
+        "parent_id": parent_contract.get("parent_id") or parent_contract.get("claim_id"),
+        "parent_type": parent_contract.get("parent_type") or parent_contract.get("score_family"),
+        "schema_id": parent_contract.get("schema_id"),
+        "schema_version": parent_contract.get("schema_version"),
+        "verdict": verdict,
+        "positive_external_validation_achieved": verdict == "supported",
+        "score_invalidation_achieved": verdict == "contradicted",
+        "declared_child_claim_ids": list(declared_by_id),
+        "required_applicable_child_claim_ids": required_ids,
+        "not_applicable_child_claim_ids": not_applicable_ids,
+        "optional_child_claim_ids": optional_ids,
+        "supported_claim_ids": supported_ids,
+        "weakened_claim_ids": weakening_ids,
+        "contradicted_claim_ids": contradiction_ids,
+        "unsupported_claim_ids": unsupported_ids,
+        "evidence_insufficient_or_blocked_claim_ids": insufficient_ids,
+        "missing_required_claim_ids": missing,
+        "undeclared_assessment_claim_ids": undeclared,
+        "applicable_denominator": len(required_ids),
+        "declared_material_denominator": sum(
+            declaration.get("material") is True
+            for declaration in declared_by_id.values()
+        ),
+        "directional_assessment_confidence": round(support_confidence, 6),
+        "aggregation_trace": [
+            {
+                "claim_id": claim_id,
+                "role": declared_by_id[claim_id].get("role"),
+                "applicability": (
+                    declared_by_id[claim_id].get("applicability_decision") or {}
+                ).get("decision"),
+                "state": (
+                    assessments_by_id.get(claim_id) or {}
+                ).get("state"),
+            }
+            for claim_id in declared_by_id
+        ],
     }
 
 
@@ -24896,7 +25096,10 @@ def build_score_leaf_publication_gate(phages):
                 })
             if (
                 not score_invalidation_achieved
-                and canonical_state in {"pending_automated_action", "technical_blocker", "terminal_evidence_insufficient"}
+                and canonical_state in {
+                    "pending_automated_action", "technical_blocker",
+                    "terminal_evidence_insufficient", "unsupported_claim_capability",
+                }
             ):
                 blockers.append({
                     "candidate_id": phage.get("phage_id"),
@@ -24930,6 +25133,8 @@ def build_score_leaf_publication_gate(phages):
         "terminal_evidence_insufficient": sum(row["canonical_state"] == "terminal_evidence_insufficient" for row in required_leaf_rows),
         "pending_automated_action": sum(row["canonical_state"] == "pending_automated_action" for row in required_leaf_rows),
         "technical_blocker": sum(row["canonical_state"] == "technical_blocker" for row in required_leaf_rows),
+        "unsupported_claim_capability": sum(row["canonical_state"] == "unsupported_claim_capability" for row in required_leaf_rows),
+        "not_applicable": sum(row["canonical_state"] == "not_applicable" for row in required_leaf_rows),
         "confidence_at_or_above_target": sum(row["target_confidence_achieved"] for row in required_leaf_rows),
     }
     counts["supported"] = counts["resolved_support"]
@@ -28647,6 +28852,34 @@ def genomic_safety_validation_consequence(row):
     )
 
 
+def selected_schema_parent(phage, parent_type="genomic_safety"):
+    """Select a parent through schema metadata, with a historical-ID fallback."""
+    verdicts = (
+        (phage.get("score_vs_literature_verdict") or {})
+        .get("score_parent_verdicts") or {}
+    )
+    contract = claim_spec_contract_from_phage(phage)
+    declared = [
+        parent for parent in (
+            (contract.get("schema_topology_contract") or {}).get("score_parents")
+            or contract.get("score_parent_claim_specs") or []
+        )
+        if (parent.get("parent_type") or parent.get("score_family")) == parent_type
+    ]
+    for parent in declared:
+        parent_id = str(parent.get("parent_id") or parent.get("claim_id") or "")
+        if parent_id and parent_id in verdicts:
+            return parent_id, verdicts[parent_id], parent
+    # Historical artifacts predate the topology fields.  This branch only
+    # interprets their recorded IDs; it does not create scientific topology.
+    legacy_suffix = claim_spec.SCORE_FAMILY_SUFFIXES.get(parent_type)
+    if legacy_suffix:
+        parent_id = f"{phage.get('phage_id')}_{legacy_suffix}"
+        if parent_id in verdicts:
+            return parent_id, verdicts[parent_id], {}
+    return None, {}, declared[0] if declared else {}
+
+
 def write_genomic_safety_parent_audit(f, final):
     """Project only schema-declared genomic-safety children into Markdown."""
     f.write("## Genomic-Safety Audit\n\n")
@@ -28662,22 +28895,30 @@ def write_genomic_safety_parent_audit(f, final):
     links = final.get("evidence_claim_links") or []
     for candidate in final.get("ranked_phages") or []:
         candidate_id = str(candidate.get("phage_id") or "")
-        parent_id = f"{candidate_id}_GENOMIC_SAFETY_SCORE"
-        parent_verdicts = (
-            (candidate.get("score_vs_literature_verdict") or {})
-            .get("score_parent_verdicts") or {}
+        parent_id, parent, declaration = selected_schema_parent(
+            candidate, "genomic_safety",
         )
-        parent = parent_verdicts.get(parent_id)
         if not parent:
             continue
-        child_ids = list(parent.get("direct_leaf_claim_ids") or [])
+        required_child_ids = list(parent.get("direct_leaf_claim_ids") or [])
+        declared_children = list(
+            declaration.get("child_claim_declarations") or []
+        )
+        child_ids = list(
+            declaration.get("child_claim_ids")
+            or required_child_ids
+        )
+        child_declaration_by_id = {
+            child.get("claim_id"): child for child in declared_children
+            if child.get("claim_id")
+        }
         child_states = {
             child_id: (canonical_leaf_rows.get(child_id) or {}).get("state")
             for child_id in child_ids
         }
-        if child_ids and all(
+        if required_child_ids and all(
             child_states.get(child_id) == "resolved_support"
-            for child_id in child_ids
+            for child_id in required_child_ids
         ):
             conclusion = "matches independent evidence"
         elif any(
@@ -28706,7 +28947,16 @@ def write_genomic_safety_parent_audit(f, final):
         )
         for child_id in child_ids:
             leaf = canonical_leaf_rows.get(child_id) or {}
-            state = leaf.get("state") or "unknown"
+            child_declaration = child_declaration_by_id.get(child_id) or {}
+            applicability = child_declaration.get("applicability_decision") or {}
+            state = (
+                "not_applicable"
+                if applicability.get("decision") == "not_applicable"
+                else leaf.get("state") or (
+                    "optional_unresolved"
+                    if child_declaration.get("optional") else "unknown"
+                )
+            )
             child_links = [
                 link for link in links
                 if link.get("candidate_id") == candidate_id
@@ -28714,6 +28964,16 @@ def write_genomic_safety_parent_audit(f, final):
                 and consumed_resolving_evidence_link(link)
             ]
             f.write(f"- **{child_id}: {state}.**")
+            f.write(
+                f" Route: {child_declaration.get('canonical_claim_type') or 'unsupported claim capability'}."
+            )
+            if state == "not_applicable":
+                f.write(
+                    " Applicability: "
+                    f"{applicability.get('rule_id')}@{applicability.get('rule_version')} "
+                    f"({applicability.get('provenance')}).\n"
+                )
+                continue
             if not child_links:
                 limitation = (
                     leaf.get("execution_blocked_reason")
@@ -28765,17 +29025,14 @@ def write_genomic_safety_parent_audit(f, final):
 
 
 def build_genomic_safety_scope_projection(phages):
-    """Build the primary three-child view from schema parent verdicts."""
+    """Build the selected parent view from its schema-declared child set."""
     assessments = []
     scoped_leaf_rows = []
     for candidate in phages or []:
         candidate_id = str(candidate.get("phage_id") or "")
-        parent_id = f"{candidate_id}_GENOMIC_SAFETY_SCORE"
-        parents = (
-            (candidate.get("score_vs_literature_verdict") or {})
-            .get("score_parent_verdicts") or {}
+        parent_id, parent, declaration = selected_schema_parent(
+            candidate, "genomic_safety",
         )
-        parent = parents.get(parent_id) or {}
         child_ids = list(parent.get("direct_leaf_claim_ids") or [])
         leaf_rows = list(parent.get("canonical_material_leaf_ledger") or [])
         target_confidence = float(
@@ -28803,9 +29060,19 @@ def build_genomic_safety_scope_projection(phages):
             for row in leaf_rows
         ))
         total = int(coverage.get("total") or len(child_ids) or len(leaf_rows))
+        declarations = list(
+            declaration.get("child_claim_declarations") or []
+        )
         assessments.append({
             "candidate_id": candidate_id,
             "score_parent_id": parent_id,
+            "schema_id": declaration.get("schema_id"),
+            "schema_version": declaration.get("schema_version"),
+            "parent_type": declaration.get("parent_type") or "genomic_safety",
+            "parent_display_label": declaration.get("display_label") or "Genomic safety",
+            "declared_child_claims": list(
+                declaration.get("child_claim_declarations") or []
+            ),
             "reported_genomic_safety_score": parent.get(
                 "reported_score_value",
                 candidate.get("genomic_safety_score"),
@@ -28817,6 +29084,25 @@ def build_genomic_safety_scope_projection(phages):
             "direct_leaf_claim_ids": child_ids,
             "material_claims_addressed": addressed,
             "material_claims_total": total,
+            "declared_material_claims_total": sum(
+                child.get("material") is True for child in declarations
+            ) if declarations else total,
+            "not_applicable_claim_ids": [
+                child.get("claim_id") for child in declarations
+                if (child.get("applicability_decision") or {}).get("decision")
+                == "not_applicable"
+            ],
+            "optional_claim_ids": [
+                child.get("claim_id") for child in declarations
+                if child.get("optional") is True
+            ],
+            "contextual_claim_ids": [
+                child.get("claim_id") for child in declarations
+                if child.get("contextual") is True
+            ],
+            "unsupported_claim_ids": list(
+                declaration.get("unsupported_material_claim_ids") or []
+            ),
             "positive_external_validation_achieved": bool(
                 parent.get("positive_external_validation_achieved")
             ),
@@ -28897,10 +29183,10 @@ def write_genomic_safety_scope_report(f, final):
     else:
         f.write(
             "| Candidate | Reported GENOMIC_SAFETY_SCORE | Parent verdict | "
-            "Children addressed | Positive validation | Completed external "
+            "Children addressed | Not applicable | Unsupported | Positive validation | Completed external "
             "assessment | Directional confidence |\n"
         )
-        f.write("|---|---:|---|---:|---|---|---:|\n")
+        f.write("|---|---:|---|---:|---:|---:|---|---|---:|\n")
         for row in rows:
             f.write(
                 f"| {md_cell(row.get('candidate_id'))} | "
@@ -28908,6 +29194,8 @@ def write_genomic_safety_scope_report(f, final):
                 f"{md_cell(row.get('score_consistency_verdict') or row.get('parent_verdict'))} | "
                 f"{int(row.get('material_claims_addressed') or 0)}/"
                 f"{int(row.get('material_claims_total') or 0)} | "
+                f"{len(row.get('not_applicable_claim_ids') or [])} | "
+                f"{len(row.get('unsupported_claim_ids') or [])} | "
                 f"{'yes' if row.get('positive_external_validation_achieved') else 'no'} | "
                 f"{'yes' if row.get('external_assessment_complete') else 'no'} | "
                 f"{fmt_score(row.get('directional_assessment_confidence'))} |\n"

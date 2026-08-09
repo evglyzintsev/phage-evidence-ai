@@ -68,12 +68,6 @@ _TOOL_OR_COMPONENT_SOURCE_TERMS = (
     "promoter system",
     "promoter vector",
     "expression system",
-    "phage t7 system",
-    "t7 expression",
-    "t7-based expression",
-    "t7 promoter",
-    "t7 rna polymerase",
-    "t7-driven",
     "packaging vector",
     "cloning vector",
     "delivery vector",
@@ -96,6 +90,84 @@ def normalize_identity_name(value):
 
 
 CANONICAL_REFERENCE_IDENTITIES = load_reference_identity_registry()
+
+
+def candidate_identity_record(candidate_id):
+    candidate_key = normalize_identity_name(candidate_id)
+    matches = [
+        record for record in CANONICAL_REFERENCE_IDENTITIES.values()
+        if candidate_key in {
+            normalize_identity_name(alias) for alias in record["aliases"]
+        }
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def candidate_identity_aliases(candidate_id):
+    """Return schema-neutral aliases from identity data, never science logic."""
+    candidate = str(candidate_id or "").strip()
+    generic = [
+        candidate,
+        f"bacteriophage {candidate}",
+        f"phage {candidate}",
+        f"{candidate} bacteriophage",
+        f"{candidate} phage",
+    ]
+    reference = candidate_identity_record(candidate)
+    aliases = list((reference or {}).get("aliases") or [])
+    canonical_name = (reference or {}).get("canonical_name")
+    return list(dict.fromkeys(
+        value for value in [*generic, canonical_name, *aliases]
+        if str(value or "").strip()
+    ))
+
+
+def candidate_identity_metadata(candidate_id, field):
+    reference = candidate_identity_record(candidate_id)
+    if not reference:
+        return []
+    return list(reference.get(field) or [])
+
+
+def candidate_non_target_context_terms(candidate_id):
+    return candidate_identity_metadata(candidate_id, "non_target_context_terms")
+
+
+def candidate_tool_component_terms(candidate_id):
+    return candidate_identity_metadata(candidate_id, "tool_component_terms")
+
+
+def candidate_phage_context_terms(candidate_id):
+    return candidate_identity_metadata(candidate_id, "phage_context_terms")
+
+
+def foreign_reference_phage_mentioned(candidate_id, value):
+    """Detect a different catalogued phage subject using identity data only."""
+    text = normalize_identity_name(value)
+    target = candidate_identity_record(candidate_id)
+    target_accession = (target or {}).get("accession")
+    for record in CANONICAL_REFERENCE_IDENTITIES.values():
+        if target_accession and record.get("accession") == target_accession:
+            continue
+        subject_aliases = [
+            alias for alias in record.get("aliases") or []
+            if "phage" in normalize_identity_name(alias)
+        ]
+        if any(normalize_identity_name(alias) in text for alias in subject_aliases):
+            return True
+    return False
+
+
+def candidate_source_is_tool_or_component(candidate_id, value):
+    """Apply global and identity-record tool/component exclusions uniformly."""
+    text = normalize_identity_name(value)
+    return (
+        source_is_tool_or_component_text(text)
+        or any(
+            normalize_identity_name(term) in text
+            for term in candidate_tool_component_terms(candidate_id)
+        )
+    )
 
 
 def source_is_tool_or_component_text(value):
@@ -124,6 +196,8 @@ def canonical_reference_identity(candidate_id, identity_terms=None):
 
     matches = []
     for record in CANONICAL_REFERENCE_IDENTITIES.values():
+        if record.get("authoritative_reference", True) is not True:
+            continue
         aliases = {normalize_identity_name(alias) for alias in record["aliases"]}
         if candidate_key in aliases:
             matches.append(record)

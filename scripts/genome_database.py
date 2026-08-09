@@ -685,6 +685,18 @@ def execute_independent_sequence_screen(fasta_text, accession, request, artifact
         database_identity_sha256=database_metadata.get("identity_sha256"),
         parameters=parameters,
         parser_schema_version=screening_capabilities.AMRFINDER_PARSER_SCHEMA_VERSION,
+        schema_adapter_version=str(
+            request.get("schema_adapter_version") or "historical-adapter-v1"
+        ),
+        canonical_claim_type="amr_virulence",
+        claim_type_version=str(request.get("claim_type_version") or "1.0"),
+        capability_id="independent_amr_virulence_sequence_screen",
+        capability_version="1.0",
+        candidate_identity={
+            "candidate_id": request.get("candidate_id"),
+            "accession_version": accession,
+            "identity_scope": request.get("identity_scope") or "canonical_reference_entity",
+        },
     )
     cached = screening_capabilities.load_screen_cache(
         configuration.get("screening_cache_dir"), cache_key,
@@ -880,6 +892,18 @@ def execute_independent_lifestyle_screen(
         database_identity_sha256=database_metadata.get("identity_sha256"),
         parameters=parameters,
         parser_schema_version=screening_capabilities.PHAROKKA_PARSER_SCHEMA_VERSION,
+        schema_adapter_version=str(
+            request.get("schema_adapter_version") or "historical-adapter-v1"
+        ),
+        canonical_claim_type="genomic_lysogeny_markers",
+        claim_type_version=str(request.get("claim_type_version") or "1.0"),
+        capability_id="independent_phage_annotation_marker_screen",
+        capability_version="1.0",
+        candidate_identity={
+            "candidate_id": request.get("candidate_id"),
+            "accession_version": accession,
+            "identity_scope": request.get("identity_scope") or "canonical_reference_entity",
+        },
     )
     cached = screening_capabilities.load_screen_cache(
         configuration.get("screening_cache_dir"), cache_key,
