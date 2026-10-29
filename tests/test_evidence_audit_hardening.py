@@ -44,6 +44,14 @@ def classify_chunk_for_claim(claim, evidence_chunk):
 
 
 class EvidenceAuditHardeningTests(unittest.TestCase):
+    def setUp(self):
+        # Fake judge responses must never land in the real project cache.
+        cache = tempfile.TemporaryDirectory()
+        self.addCleanup(cache.cleanup)
+        patcher = patch.object(evidence_audit, "LLM_JUDGE_CACHE_DIR", Path(cache.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def tearDown(self):
         evidence_audit.LLM_JUDGE_ENABLED = False
         evidence_audit.LLM_JUDGE_FINALISTS_ONLY = False

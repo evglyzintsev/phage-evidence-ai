@@ -25,6 +25,15 @@ def record(title, abstract="", **extra):
 
 
 class FetchPapersGatingTests(unittest.TestCase):
+    def setUp(self):
+        # Fake routes and search results must never land in the real caches.
+        cache = tempfile.TemporaryDirectory()
+        self.addCleanup(cache.cleanup)
+        for name in ("PAPERS_CACHE_DIR", "LITERATURE_CACHE_DIR"):
+            patcher = patch.object(fetch_papers, name, Path(cache.name) / name.lower())
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def run_pre_pdf_records(self, records):
         counters = fetch_papers.new_pre_pdf_counters()
         accepted = []

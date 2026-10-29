@@ -1,4 +1,5 @@
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 from pathlib import Path
@@ -23,6 +24,14 @@ def chunk(source, text, scope="sample_specific"):
 
 
 class EvidenceQualityTests(unittest.TestCase):
+    def setUp(self):
+        # Fake judge responses must never land in the real project cache.
+        cache = tempfile.TemporaryDirectory()
+        self.addCleanup(cache.cleanup)
+        patcher = patch.object(evidence_audit, "LLM_JUDGE_CACHE_DIR", Path(cache.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def tearDown(self):
         evidence_audit.LLM_JUDGE_ENABLED = False
         evidence_audit.LLM_JUDGE_MODEL = "llama3.1:8b"
