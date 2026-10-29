@@ -15694,6 +15694,15 @@ def reconcile_route_query_scope_from_plan(phages, accounting, outputs_dir=None):
         if not reason:
             continue
         query_utils.terminalize_query_slot(slot, reason=reason)
+    # Logical records share their slot's lifecycle. The loop above the phage
+    # loop only saw reasons known before it ran; slots obsoleted by resolving
+    # evidence would otherwise stay "generated"/planned here, be counted as
+    # generated queries, and re-grant budget to a leaf whose slots are all
+    # terminal (stale budget ledger in strict verification).
+    for record in accounting.get("logical_query_records") or []:
+        reason = terminal_slot_reasons.get(str(record.get("slot_id") or ""))
+        if reason:
+            query_utils.terminalize_query_slot(record, reason=reason)
 
     # Recompute every capacity/count projection from the now-final canonical
     # slot and logical records.  Finalizing a generated slot removes granted

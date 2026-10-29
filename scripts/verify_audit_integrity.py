@@ -3952,8 +3952,31 @@ def verify_evidence_need_plan(plan, errors, query_accounting=None):
     if int(query_counts.get("unique_query_variants") or 0) + int(query_counts.get("duplicate_query_variants") or 0) != int(query_counts.get("logical_queries_generated") or 0):
         add_error(errors, "evidence_need_plan unique/duplicate query variants do not reconcile")
     if query_accounting:
-        for field in ("logical_queries_generated", "unique_query_variants", "duplicate_query_variants"):
-            if int(query_accounting.get(field) or 0) != int(query_counts.get(field) or 0):
+        # compare_scores may cancel plan-generated, unexecuted slots after this
+        # plan was written (e.g. the leaf was resolved by evidence consumed in
+        # the same run). Each such slot leaves the final generated count and
+        # can remove at most one variant; any other difference is still drift.
+        plan_generated_slot_ids = {
+            slot.get("slot_id")
+            for slot in query_counts.get("query_slot_records") or []
+            if slot.get("slot_id") and slot.get("state") == "generated"
+        }
+        cancelled_after_plan = sum(
+            1 for slot in query_accounting.get("query_slot_records") or []
+            if slot.get("slot_id") in plan_generated_slot_ids
+            and slot.get("state") == "skipped"
+            and slot.get("terminal") is True
+            and not slot.get("executed")
+        )
+        if (
+            int(query_accounting.get("logical_queries_generated") or 0)
+            != int(query_counts.get("logical_queries_generated") or 0) - cancelled_after_plan
+        ):
+            add_error(errors, "query_budget_accounting logical_queries_generated contradicts evidence_need_plan")
+        for field in ("unique_query_variants", "duplicate_query_variants"):
+            final_value = int(query_accounting.get(field) or 0)
+            plan_value = int(query_counts.get(field) or 0)
+            if not plan_value - cancelled_after_plan <= final_value <= plan_value:
                 add_error(errors, f"query_budget_accounting {field} contradicts evidence_need_plan")
         if query_counts.get("planned_query_slots") is not None and int(query_accounting.get("planned_query_slots") or 0) != int(query_counts.get("planned_query_slots") or 0):
             add_error(errors, "query_budget_accounting planned_query_slots contradicts evidence_need_plan")
