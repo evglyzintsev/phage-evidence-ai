@@ -1,0 +1,3 @@
+##gff-version 3
+NC_FIXTURE.1	Pharokka	CDS	1	300	.	+	0	ID=cds1;product=terminal protein;phrog=PHROG_1
+NC_FIXTURE.1	Pharokka	CDS	400	1200	.	+	0	ID=cds2;product=DNA polymerase;phrog=PHROG_2

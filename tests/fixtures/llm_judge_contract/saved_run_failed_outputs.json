@@ -1,0 +1,36 @@
+{
+  "placeholder_support": {
+    "evidence_verdict": "supports_reported_claim",
+    "identity_scope": "exact_candidate",
+    "required_domain": "lysogeny_lifestyle",
+    "claim_support_quality": "direct_support",
+    "paper_json_route": "supports_score_claim",
+    "manual_review_required": false,
+    "confidence": "high",
+    "route_reason": "The passage supports the reported claim.",
+    "paper_fact_used": "Phi29 is described as lytic.",
+    "score_json_fact_used": "The reported lifecycle claim is lytic.",
+    "quoted_trigger": "verbatim passage from PAPER_EVIDENCE",
+    "exact_evidence_spans": [
+      "verbatim passage from PAPER_EVIDENCE"
+    ],
+    "more_fetching_needed": false,
+    "suggested_next_query": ""
+  },
+  "non_addressing_parse_success": {
+    "evidence_verdict": "does_not_validate_reported_claim",
+    "identity_scope": "exact_candidate",
+    "required_domain": "lysogeny_lifestyle",
+    "claim_support_quality": "does_not_support_claim",
+    "paper_json_route": "does_not_address_score_claim",
+    "manual_review_required": false,
+    "confidence": "high",
+    "route_reason": "The supplied passage does not address lifecycle behaviour.",
+    "paper_fact_used": "",
+    "score_json_fact_used": "The reported lifecycle claim is lytic.",
+    "quoted_trigger": "",
+    "exact_evidence_spans": [],
+    "more_fetching_needed": true,
+    "suggested_next_query": "Phi29 lytic lifecycle"
+  }
+}

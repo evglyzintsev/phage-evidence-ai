@@ -1,4 +1,5 @@
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 from pathlib import Path
@@ -23,6 +24,14 @@ def chunk(source, text, scope="sample_specific"):
 
 
 class EvidenceQualityTests(unittest.TestCase):
+    def setUp(self):
+        # Fake judge responses must never land in the real project cache.
+        cache = tempfile.TemporaryDirectory()
+        self.addCleanup(cache.cleanup)
+        patcher = patch.object(evidence_audit, "LLM_JUDGE_CACHE_DIR", Path(cache.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def tearDown(self):
         evidence_audit.LLM_JUDGE_ENABLED = False
         evidence_audit.LLM_JUDGE_MODEL = "llama3.1:8b"
@@ -66,6 +75,56 @@ class EvidenceQualityTests(unittest.TestCase):
         payload = evidence_audit.generate_missing_evidence_requests("P22", Path("reports/P22_score.json"), [claim])
 
         self.assertEqual(payload["requests"], [])
+
+    def test_short_description_does_not_turn_high_score_into_literature_support(self):
+        score_json = {
+            "raw_fields": {"integrase": False, "lysogeny": False, "amr": False, "virulence": False},
+        }
+        score_audit = {
+            "score_audit": {
+                "reported_genomic_safety_score": 1.0,
+                "arithmetic_status": "consistent",
+                "score_interpretation": "High genomic score is a reported pipeline value, not literature validation.",
+            }
+        }
+
+        description = evidence_audit.generate_short_description(
+            sample="T7",
+            score_json=score_json,
+            validation_profile={},
+            classification={"genomic_safety_label": "high_genomic_safety", "validated_priority_class": "promising"},
+            warnings=[],
+            refs=[],
+            score_audit=score_audit,
+        )
+
+        self.assertIn("0 strict direct exact support source", description)
+        self.assertNotIn("paper/abstract", description.lower())
+        self.assertNotIn("clean direct", description.lower())
+
+    def test_short_description_does_not_use_context_paper_count_as_support(self):
+        refs = [
+            {
+                "source": "paper",
+                "citation": "T7 Phage as an Emerging Nanobiomaterial",
+                "claim_type": "host_evidence",
+                "claim_support_quality": "technical_context",
+                "paper_json_route": "supports_external_context_not_score_field",
+            },
+            {
+                "source": "paper",
+                "citation": "T7 phage display library detects classifiers",
+                "claim_type": "therapeutic_interpretation",
+                "claim_support_quality": "direct_support",
+                "paper_json_route": "supports_score_claim",
+            },
+        ]
+
+        signature = evidence_audit.build_candidate_evidence_signature("T7", refs, {"score_audit": {}})
+
+        self.assertEqual(signature["direct_exact_support_count"], 0)
+        self.assertGreaterEqual(signature["rejected_wrong_domain_count"], 1)
+        self.assertFalse(signature["paper_count_used_for_support"])
 
     def test_p22_query_pollution_is_rejected(self):
         polluted = chunk(
@@ -520,7 +579,7 @@ Bacteriophage T7 was prepared in Lysogeny broth (LB) medium with poly-L-lysine a
             limit=10,
         )
 
-        with patch.object(evidence_audit.requests, "post", return_value=FakeResponse()):
+        with patch.object(evidence_audit, "llm_judge_http_post", return_value=FakeResponse()):
             annotated = evidence_audit.annotate_claim_support(
                 matches,
                 "T7",
@@ -532,9 +591,9 @@ Bacteriophage T7 was prepared in Lysogeny broth (LB) medium with poly-L-lysine a
 
         self.assertEqual(annotated[0]["paper_json_route"], "rejected_for_this_claim")
         self.assertFalse(annotated[0]["llm_judge_used"])
-        self.assertEqual(annotated[0]["llm_judge_skipped_reason"], "claim_type_policy_skips_llm")
+        self.assertEqual(annotated[0]["llm_judge_skipped_reason"], "deterministic_clear_rejection")
 
-    def test_llm_downgrade_is_accepted(self):
+    def test_llm_non_material_downgrade_is_recorded_but_not_consumed(self):
         class FakeResponse:
             def raise_for_status(self):
                 return None
@@ -568,7 +627,7 @@ Bacteriophage P22 establishes lysogeny in Salmonella typhimurium through prophag
             limit=10,
         )
 
-        with patch.object(evidence_audit.requests, "post", return_value=FakeResponse()):
+        with patch.object(evidence_audit, "llm_judge_http_post", return_value=FakeResponse()):
             annotated = evidence_audit.annotate_claim_support(
                 matches,
                 "P22",
@@ -579,10 +638,12 @@ Bacteriophage P22 establishes lysogeny in Salmonella typhimurium through prophag
             )
 
         self.assertEqual(annotated[0]["deterministic_paper_json_route"], "supports_risk_penalty")
-        self.assertFalse(annotated[0]["llm_judge_used"])
-        self.assertEqual(annotated[0]["llm_judge_skipped_reason"], "claim_type_policy_skips_llm")
+        self.assertTrue(annotated[0]["llm_judge_used"])
         self.assertEqual(annotated[0]["paper_json_route"], "supports_risk_penalty")
-        self.assertIn(annotated[0]["claim_support_quality"], {"risk_context", "direct_support"})
+        self.assertEqual(annotated[0]["claim_support_quality"], "direct_support")
+        self.assertEqual(annotated[0]["llm_paper_json_route"], "does_not_address_score_claim")
+        self.assertFalse(annotated[0]["llm_verdict_consumed"])
+        self.assertEqual(annotated[0]["llm_consumption_status"], "unconsumed_non_material_verdict")
 
     def test_llm_cannot_upgrade_metadata_contaminated_evidence_to_direct(self):
         class FakeResponse:
@@ -629,7 +690,7 @@ African swine fever virus p22 is a viral protein. This record is not about a bac
             "route_reason": "deterministic rejection",
         }
 
-        with patch.object(evidence_audit.requests, "post", return_value=FakeResponse()):
+        with patch.object(evidence_audit, "llm_judge_http_post", return_value=FakeResponse()):
             merged = evidence_audit.apply_optional_llm_judge(
                 item,
                 "P22",
@@ -640,7 +701,7 @@ African swine fever virus p22 is a viral protein. This record is not about a bac
             )
 
         self.assertFalse(merged["llm_judge_used"])
-        self.assertEqual(merged["llm_judge_skipped_reason"], "claim_type_policy_skips_llm")
+        self.assertEqual(merged["llm_judge_skipped_reason"], "deterministic_clear_rejection")
         self.assertEqual(merged["paper_json_route"], "rejected_for_this_claim")
         self.assertEqual(merged["claim_support_quality"], "non_target")
 

@@ -1,0 +1,99 @@
+{
+  "run_id": "run-ddcf42e865464a0f963f7360c51b7750",
+  "report": {
+    "run_id": "run-ddcf42e865464a0f963f7360c51b7750",
+    "audit_scope": "genomic_safety_schema_parent_only",
+    "ranking_status": "not_assessed",
+    "selected_scope_execution_complete": true,
+    "selected_scope_assessment_complete": true,
+    "selected_scope_positive_validation_achieved": false,
+    "selected_scope_target_confidence_achieved": false,
+    "client_report_valid": true,
+    "client_publishable": true,
+    "publication_state": "customer_ready",
+    "whole_delfi_assessment_complete": false,
+    "strict_verification_passed": true,
+    "primary_score_parent_assessment": {
+      "score_parent_family": "genomic_safety",
+      "candidate_assessments": [
+        {
+          "candidate_id": "Phi29",
+          "score_parent_id": "Phi29_GENOMIC_SAFETY_SCORE",
+          "score_consistency_verdict": "consistent_with_external_evidence",
+          "material_claims_addressed": 3,
+          "material_claims_total": 3,
+          "evidence_link_ids": [
+            "evidence-link-0981d3846e856b379b30",
+            "evidence-link-18d72076ca4c10762301",
+            "evidence-link-32ea3265a2762280bc71"
+          ]
+        },
+        {
+          "candidate_id": "T3",
+          "score_parent_id": "T3_GENOMIC_SAFETY_SCORE",
+          "score_consistency_verdict": "potentially_inconsistent_with_external_evidence",
+          "material_claims_addressed": 3,
+          "material_claims_total": 3,
+          "evidence_link_ids": [
+            "evidence-link-0520bceabfe68988fca2",
+            "evidence-link-397daf70b10880ed1c65",
+            "evidence-link-78e7aa0bb133ce4bc753",
+            "evidence-link-b221e9e374439cea6bde"
+          ]
+        },
+        {
+          "candidate_id": "T7",
+          "score_parent_id": "T7_GENOMIC_SAFETY_SCORE",
+          "score_consistency_verdict": "partially_consistent_with_external_evidence",
+          "material_claims_addressed": 2,
+          "material_claims_total": 3,
+          "evidence_link_ids": [
+            "evidence-link-b5c4a6777cf7fe2e36d6",
+            "evidence-link-ff5a1e907ca0975f46e7"
+          ]
+        }
+      ],
+      "canonical_material_leaf_ledger": [
+        {"candidate_id": "Phi29", "leaf_claim_id": "Phi29_AMR_VIRULENCE", "state": "resolved_support"},
+        {"candidate_id": "Phi29", "leaf_claim_id": "Phi29_GENOMIC_LYSOGENY_MARKERS", "state": "resolved_support"},
+        {"candidate_id": "Phi29", "leaf_claim_id": "Phi29_LIFECYCLE_BEHAVIOUR", "state": "resolved_support"},
+        {"candidate_id": "T3", "leaf_claim_id": "T3_AMR_VIRULENCE", "state": "resolved_support"},
+        {"candidate_id": "T3", "leaf_claim_id": "T3_GENOMIC_LYSOGENY_MARKERS", "state": "resolved_support"},
+        {"candidate_id": "T3", "leaf_claim_id": "T3_LIFECYCLE_BEHAVIOUR", "state": "resolved_weakening"},
+        {"candidate_id": "T7", "leaf_claim_id": "T7_AMR_VIRULENCE", "state": "resolved_support"},
+        {"candidate_id": "T7", "leaf_claim_id": "T7_GENOMIC_LYSOGENY_MARKERS", "state": "resolved_support"},
+        {"candidate_id": "T7", "leaf_claim_id": "T7_LIFECYCLE_BEHAVIOUR", "state": "terminal_evidence_insufficient"}
+      ]
+    },
+    "evidence_claim_links": [
+      {"evidence_link_id": "evidence-link-18d72076ca4c10762301", "claim_id": "Phi29_AMR_VIRULENCE", "consumed": true, "judgment_method": "deterministic"},
+      {"evidence_link_id": "evidence-link-32ea3265a2762280bc71", "claim_id": "Phi29_GENOMIC_LYSOGENY_MARKERS", "consumed": true, "judgment_method": "deterministic"},
+      {"evidence_link_id": "evidence-link-0981d3846e856b379b30", "claim_id": "Phi29_LIFECYCLE_BEHAVIOUR", "consumed": true, "judgment_method": "deterministic"},
+      {"evidence_link_id": "evidence-link-b221e9e374439cea6bde", "claim_id": "T3_AMR_VIRULENCE", "consumed": true, "judgment_method": "deterministic"},
+      {"evidence_link_id": "evidence-link-78e7aa0bb133ce4bc753", "claim_id": "T3_GENOMIC_LYSOGENY_MARKERS", "consumed": true, "judgment_method": "deterministic"},
+      {"evidence_link_id": "evidence-link-0520bceabfe68988fca2", "claim_id": "T3_LIFECYCLE_BEHAVIOUR", "consumed": true, "judgment_method": "deterministic"},
+      {"evidence_link_id": "evidence-link-397daf70b10880ed1c65", "claim_id": "T3_LIFECYCLE_BEHAVIOUR", "consumed": true, "judgment_method": "deterministic"},
+      {"evidence_link_id": "evidence-link-ff5a1e907ca0975f46e7", "claim_id": "T7_AMR_VIRULENCE", "consumed": true, "judgment_method": "deterministic"},
+      {"evidence_link_id": "evidence-link-b5c4a6777cf7fe2e36d6", "claim_id": "T7_GENOMIC_LYSOGENY_MARKERS", "consumed": true, "judgment_method": "deterministic"}
+    ]
+  },
+  "legacy_terminal_summary": {
+    "owner": "legacy_whole_delfi_projection",
+    "run_id": "run-ddcf42e865464a0f963f7360c51b7750",
+    "audit_scope": "genomic_safety_schema_parent_only",
+    "ranking_status": "not_assessed",
+    "candidate_count": 3,
+    "candidates": [
+      {"candidate_id": "Phi29", "score_parent_id": "Phi29_GENOMIC_SAFETY_SCORE", "verdict": "not_externally_verified", "addressed_children": 3, "total_children": 5, "child_counts": {"supported": 3, "weakened": 0, "contradicted": 0, "unresolved": 2, "terminal_evidence_insufficient": 0, "pending_automated_action": 2, "technical_blocker": 0, "total": 5}},
+      {"candidate_id": "T3", "score_parent_id": "T3_GENOMIC_SAFETY_SCORE", "verdict": "potentially_inconsistent_with_external_evidence", "addressed_children": 3, "total_children": 5, "child_counts": {"supported": 2, "weakened": 1, "contradicted": 0, "unresolved": 2, "terminal_evidence_insufficient": 0, "pending_automated_action": 2, "technical_blocker": 0, "total": 5}},
+      {"candidate_id": "T7", "score_parent_id": "T7_GENOMIC_SAFETY_SCORE", "verdict": "partially_consistent_with_external_evidence", "addressed_children": 2, "total_children": 5, "child_counts": {"supported": 2, "weakened": 0, "contradicted": 0, "unresolved": 3, "terminal_evidence_insufficient": 1, "pending_automated_action": 2, "technical_blocker": 0, "total": 5}}
+    ],
+    "canonical_consumed_evidence_links": {"count": 0, "evidence_link_ids": []},
+    "evidence_judgments_consumed": 0,
+    "llm_judgments_consumed": 0,
+    "llm_consumed_evidence_link_ids": [],
+    "selected_scope": {"execution_complete": true, "automated_assessment_complete": true, "positive_validation_achieved": false, "confidence_target_achieved": false, "all_required_leaves_resolved_at_target_confidence": false},
+    "publication": {"valid_client_report_produced": true, "client_publishable": true, "strict_verification_passed": true},
+    "whole_delfi": {"assessment_complete": false, "status": "not_assessed"}
+  }
+}

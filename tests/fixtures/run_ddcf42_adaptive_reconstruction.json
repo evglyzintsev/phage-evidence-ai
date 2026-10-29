@@ -1,0 +1,57 @@
+{
+  "schema_version": "2026-08-02.saved-adaptive-reconstruction-v1",
+  "source_run_id": "run-ddcf42e865464a0f963f7360c51b7750",
+  "claim_id": "T7_LIFECYCLE_BEHAVIOUR",
+  "initial_soft_allocation": {
+    "logical_queries": 36,
+    "backend_calls": 72,
+    "retrieved_records": 20,
+    "fulltext_attempts": 8,
+    "query_replans": 3,
+    "llm_adjudications": 6,
+    "elapsed_seconds": 900
+  },
+  "hard_guards": {
+    "runtime_seconds": 5400,
+    "backend_requests": 1200,
+    "live_llm_calls": 80,
+    "repeated_technical_failures": 3,
+    "rate_limit_policy": "backend_specific_bounded_retry"
+  },
+  "usage_at_soft_stop": {
+    "runtime_seconds": 942,
+    "backend_requests": 122,
+    "live_llm_calls": 20,
+    "repeated_technical_failures": 0
+  },
+  "executed_strategies": [
+    "canonical_name_exact_alias_search",
+    "historical_alias_accession_search",
+    "host_plus_phage_lifecycle_search",
+    "explicit_lifecycle_terminology_search"
+  ],
+  "last_round_gain": {
+    "new_backend_occurrences": 12,
+    "new_canonical_records": 31,
+    "new_exact_identity_survivors": 18,
+    "new_directness_survivors": 0,
+    "new_fulltexts_obtained": 0,
+    "new_claim_addressing_passages": 0,
+    "new_accepted_judgments": 0,
+    "new_consumed_evidence_links": 0,
+    "new_directional_information": 0,
+    "duplicate_rate": 0.0,
+    "wrong_identity_rate": 0.0,
+    "wrong_domain_rate": 0.0,
+    "meaningful_gain": true
+  },
+  "outcome": {
+    "records_found": 63,
+    "records_after_identity_filter": 18,
+    "records_after_directness_filter": 0,
+    "evidence_link_count": 0,
+    "more_fetching_can_help": true,
+    "context_seed_count": 1
+  },
+  "expected_next_strategy": "citation_and_related_record_expansion"
+}

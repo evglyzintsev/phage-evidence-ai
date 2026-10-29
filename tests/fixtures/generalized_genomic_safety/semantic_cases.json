@@ -1,0 +1,76 @@
+{
+  "schema_version": "2026-07-29.generalized-genomic-safety-semantic-fixtures-v1",
+  "cases": {
+    "supported_candidate": {
+      "candidate_id": "FixtureSupportPhage",
+      "claim_id": "FixtureSupportPhage_LIFECYCLE_BEHAVIOUR",
+      "passage": "FixtureSupportPhage is a virulent phage with no known lysogenic cycle.",
+      "expected_lifecycle_phenomenon": "strictly_lytic_or_virulent",
+      "expected_direction": "supports"
+    },
+    "weakening_lifecycle_evidence": {
+      "candidate_id": "T3",
+      "claim_id": "T3_LIFECYCLE_BEHAVIOUR",
+      "passage": "T3 shifts from a lytic infection under normal growth conditions to a transient lysogenic infection under glucose starvation.",
+      "expected_lifecycle_phenomenon": "transient_physiological_persistence",
+      "expected_direction": "weakens",
+      "not_applicable_to": [
+        "T3_GENOMIC_LYSOGENY_MARKERS",
+        "T3_THERAPEUTIC_READINESS"
+      ]
+    },
+    "detected_amr_virulence_marker": {
+      "parser_fixture": "../external_screening/amrfinder_marker_detected.tsv",
+      "claim_id": "MarkerPhage_AMR_VIRULENCE",
+      "expected_direction": "contradicts"
+    },
+    "detected_genomic_lysogeny_marker": {
+      "parser_fixture": "../external_screening/pharokka_marker_detected.gff",
+      "claim_id": "MarkerPhage_GENOMIC_LYSOGENY_MARKERS",
+      "expected_direction": "contradicts"
+    },
+    "missing_screening_capability": {
+      "expected_state": "technical_blocker",
+      "reason": "amrfinder_capability_pinned_executable_not_found"
+    },
+    "backend_failure": {
+      "expected_state": "technical_blocker",
+      "result_status": "http_failure",
+      "must_not_equal": "successful_zero_result"
+    },
+    "ambiguous_candidate_identity": {
+      "candidate_id": "AmbiguousFixture",
+      "reported_accessions": [
+        "NC_A.1",
+        "NC_B.1"
+      ],
+      "expected_status": "ambiguous_identity"
+    },
+    "unseen_candidate": {
+      "candidate_id": "PhiX174",
+      "reported_accession": "NC_001422.1",
+      "expected_status": "resolved_canonical_reference_entity",
+      "identity_source": "reported_DELFI_accession"
+    },
+    "blocked_and_resolved_candidates": {
+      "blocked_candidate": "BlockedFixture",
+      "resolved_candidate": "ResolvedFixture",
+      "expected_completed_count": 1,
+      "expected_failed_count": 1
+    },
+    "different_score_parent_child_sets": {
+      "amr_only": [
+        "AMROnly_AMR_VIRULENCE"
+      ],
+      "marker_only": [
+        "MarkerOnly_GENOMIC_LYSOGENY_MARKERS"
+      ]
+    },
+    "unknown_material_schema_component": {
+      "candidate_id": "UnknownMaterial",
+      "field": "novel_safety_marker",
+      "expected_domain": "unmapped_material",
+      "expected_positive_validation_blocked": true
+    }
+  }
+}

@@ -1,0 +1,21 @@
+Evidence scope: sample_specific
+Database: PubMed
+Title: Molecular basis for the exploitation of spore formation as survival mechanism by virulent phage phi29.
+Journal: The EMBO journal
+Year: 2005
+DOI: 10.1038/sj.emboj.7600826
+PMID: 16193065
+PMCID: PMC1276709
+Source: PubMed
+Query label: fixed Phi29 lifecycle fixture
+Query: "phage phi29" virulent lytic lysogenic cycle
+Triggered by claim id: Phi29_LIFECYCLE_BEHAVIOUR
+Triggered by claim type: lysogeny_lifestyle
+Evidence need: exact_candidate_lifecycle_behaviour
+Query iteration: 1
+Claim roles: temperate_or_transduction_risk_context
+Abstract sufficiency: sufficient_for_claim
+PDF required: False
+
+Abstract:
+Phage phi29 is a virulent phage of Bacillus subtilis with no known lysogenic cycle. Indeed, lysis occurs rapidly following infection of vegetative cells. Here, we show that phi29 possesses a powerful strategy that enables it to adapt its infection strategy to the physiological conditions of the infected host to optimize its survival and proliferation.

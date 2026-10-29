@@ -1,0 +1,23 @@
+{
+  "database": "PubMed",
+  "source": "PubMed",
+  "title": "Different responses to Spo0A-mediated suppression of the related Bacillus subtilis phages Nf and phi29.",
+  "journal": "Environmental microbiology",
+  "year": "2009",
+  "doi": "10.1111/j.1462-2920.2008.01845.x",
+  "pmid": "19207565",
+  "authors": "Castilla-Llorente V, Salas M, Meijer WJ",
+  "abstract": "The phi29 family of phages is divided in three groups. Members of groups 1 and 2 infect the spore-forming bacterium Bacillus subtilis. Previous studies showed that group 1 phage phi29 adapts its infection strategy to the physiological state of the host. Thus, the lytic cycle of phi29 is suppressed when cells are infected during the early stages of sporulation and the infecting genome becomes trapped into the spore. A major element of this adaptive strategy is a very sensitive response to the host-encoded Spo0A protein, the key regulator for sporulation activation, which is directly responsible for suppression of phi29 development.",
+  "evidence_scope": "sample_specific",
+  "candidate_id": "Phi29",
+  "triggered_by_claim_id": "Phi29_LIFECYCLE_BEHAVIOUR",
+  "leaf_claim_id": "Phi29_LIFECYCLE_BEHAVIOUR",
+  "triggered_by_claim_type": "temperate_lifestyle_risk",
+  "primary_leaf_claim_id": "Phi29_LIFECYCLE_BEHAVIOUR",
+  "required_domain": "lysogeny_lifestyle",
+  "expected_confidence_gain": 0.05,
+  "run_id": "live-retrieval-oracle",
+  "origin": "current_fetch",
+  "backend_request_id": "oracle-backend-request",
+  "canonical_record_id": "pmid_19207565"
+}

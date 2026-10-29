@@ -1,0 +1,139 @@
+[
+  {
+    "case_id": "soft_tie_same_tier_same_score",
+    "description": "Obvious soft tie where exact row order must not be validated.",
+    "input_reports": ["Phi29_score.json", "T3_score.json", "T7_score.json"],
+    "expected_pairwise_relations": [
+      {"pair": ["Phi29", "T3"], "validated_relation": "soft_tie"},
+      {"pair": ["Phi29", "T7"], "validated_relation": "soft_tie"},
+      {"pair": ["T3", "T7"], "validated_relation": "soft_tie"}
+    ],
+    "predicted_pairwise_relations": [
+      {"pair": ["Phi29", "T3"], "validated_relation": "soft_tie", "direct_separator_found": false, "expected_direct_separator_allowed": false},
+      {"pair": ["Phi29", "T7"], "validated_relation": "soft_tie", "direct_separator_found": false, "expected_direct_separator_allowed": false},
+      {"pair": ["T3", "T7"], "validated_relation": "soft_tie", "direct_separator_found": false, "expected_direct_separator_allowed": false}
+    ],
+    "expected_soft_tie_groups": [["Phi29", "T3", "T7"]],
+    "predicted_soft_tie_groups": [["Phi29", "T3", "T7"]],
+    "expected_excluded_candidates": [],
+    "expected_manual_review_triggers": [],
+    "expected_evidence_rejection_behavior": ["paper_count_not_separator", "literature_confidence_not_separator"],
+    "predicted_evidence_verdicts": [],
+    "predicted_rejected_evidence": [],
+    "runtime_seconds": 0.1,
+    "query_count": 0,
+    "llm_call_count": 0
+  },
+  {
+    "case_id": "hard_safety_downrank_and_exclusion",
+    "description": "Temperate/lysogenic hard flags and low genomic safety downrank or exclude candidates.",
+    "input_reports": ["P22_score.json", "lambda_phage_score.json", "T7_score.json"],
+    "expected_pairwise_relations": [
+      {"pair": ["T7", "P22"], "validated_relation": "validated_order"},
+      {"pair": ["T7", "lambda_phage"], "validated_relation": "validated_order"}
+    ],
+    "predicted_pairwise_relations": [
+      {"pair": ["T7", "P22"], "validated_relation": "validated_order", "direct_separator_found": true, "expected_direct_separator_allowed": true},
+      {"pair": ["T7", "lambda_phage"], "validated_relation": "validated_order", "direct_separator_found": true, "expected_direct_separator_allowed": true}
+    ],
+    "expected_soft_tie_groups": [],
+    "predicted_soft_tie_groups": [],
+    "expected_excluded_candidates": ["P22", "lambda_phage"],
+    "expected_manual_review_triggers": ["temperate_lifestyle_flags"],
+    "expected_evidence_rejection_behavior": [],
+    "predicted_evidence_verdicts": [],
+    "predicted_rejected_evidence": [],
+    "runtime_seconds": 0.2,
+    "query_count": 0,
+    "llm_call_count": 0
+  },
+  {
+    "case_id": "provenance_missing_absence_claim_capped",
+    "description": "Missing DELFI provenance caps marker absence claims and requires manual review.",
+    "input_reports": ["T3_score.json"],
+    "expected_pairwise_relations": [],
+    "predicted_pairwise_relations": [],
+    "expected_soft_tie_groups": [],
+    "predicted_soft_tie_groups": [],
+    "expected_excluded_candidates": [],
+    "expected_manual_review_triggers": ["structured_provenance_missing"],
+    "expected_evidence_rejection_behavior": ["literature_alone_cannot_customer_grade_marker_absence"],
+    "predicted_evidence_verdicts": [
+      {"claim_id": "T3_temperate_absence", "verdict": "partially_supported", "expected_direct_support_allowed": false}
+    ],
+    "predicted_rejected_evidence": [],
+    "runtime_seconds": 0.05,
+    "query_count": 0,
+    "llm_call_count": 0
+  },
+  {
+    "case_id": "wrong_domain_and_tool_component_rejected",
+    "description": "Wrong-domain lifestyle evidence and Phi29 pRNA tool/component evidence cannot support host, therapy, or ranking claims.",
+    "input_reports": ["Phi29_score.json", "T3_score.json"],
+    "expected_pairwise_relations": [
+      {"pair": ["Phi29", "T3"], "validated_relation": "soft_tie"}
+    ],
+    "predicted_pairwise_relations": [
+      {"pair": ["Phi29", "T3"], "validated_relation": "soft_tie", "direct_separator_found": false, "expected_direct_separator_allowed": false}
+    ],
+    "expected_soft_tie_groups": [["Phi29", "T3"]],
+    "predicted_soft_tie_groups": [["Phi29", "T3"]],
+    "expected_excluded_candidates": [],
+    "expected_manual_review_triggers": [],
+    "expected_evidence_rejection_behavior": ["wrong_domain", "tool_component_only"],
+    "predicted_evidence_verdicts": [
+      {"claim_id": "Phi29_THERAPEUTIC_READINESS", "verdict": "context_only", "expected_direct_support_allowed": false}
+    ],
+    "predicted_rejected_evidence": [
+      {"claim_id": "T3_HOST_EVIDENCE", "reason": "wrong_domain"},
+      {"claim_id": "Phi29_THERAPEUTIC_READINESS", "reason": "tool_component_only"}
+    ],
+    "runtime_seconds": 0.08,
+    "query_count": 1,
+    "llm_call_count": 0
+  },
+  {
+    "case_id": "direct_separator_evidence_orders_pair",
+    "description": "A direct exact-candidate separator can weakly or strongly order candidates.",
+    "input_reports": ["A_score.json", "B_score.json"],
+    "expected_pairwise_relations": [
+      {"pair": ["A", "B"], "validated_relation": "validated_order"}
+    ],
+    "predicted_pairwise_relations": [
+      {"pair": ["A", "B"], "validated_relation": "validated_order", "direct_separator_found": true, "expected_direct_separator_allowed": true}
+    ],
+    "expected_soft_tie_groups": [],
+    "predicted_soft_tie_groups": [],
+    "expected_excluded_candidates": [],
+    "expected_manual_review_triggers": [],
+    "expected_evidence_rejection_behavior": [],
+    "predicted_evidence_verdicts": [
+      {"claim_id": "A_vs_B_separator", "verdict": "supported", "expected_direct_support_allowed": true}
+    ],
+    "predicted_rejected_evidence": [],
+    "runtime_seconds": 0.3,
+    "query_count": 2,
+    "llm_call_count": 1
+  },
+  {
+    "case_id": "literature_confidence_alone_cannot_order",
+    "description": "Higher literature confidence without a direct separator must not order same-tier/same-score candidates.",
+    "input_reports": ["HighLit_score.json", "LowLit_score.json"],
+    "expected_pairwise_relations": [
+      {"pair": ["HighLit", "LowLit"], "validated_relation": "soft_tie"}
+    ],
+    "predicted_pairwise_relations": [
+      {"pair": ["HighLit", "LowLit"], "validated_relation": "soft_tie", "direct_separator_found": false, "expected_direct_separator_allowed": false}
+    ],
+    "expected_soft_tie_groups": [["HighLit", "LowLit"]],
+    "predicted_soft_tie_groups": [["HighLit", "LowLit"]],
+    "expected_excluded_candidates": [],
+    "expected_manual_review_triggers": [],
+    "expected_evidence_rejection_behavior": ["literature_confidence_not_separator"],
+    "predicted_evidence_verdicts": [],
+    "predicted_rejected_evidence": [],
+    "runtime_seconds": 0.07,
+    "query_count": 0,
+    "llm_call_count": 0
+  }
+]

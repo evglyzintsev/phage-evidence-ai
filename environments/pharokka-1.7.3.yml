@@ -1,0 +1,10 @@
+name: phage-pharokka
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - pharokka=1.7.3
+  # Pharokka 1.7.3 uses the PyHMMER 0.10 TopHits.query_name API.
+  - pyhmmer=0.10.15
+  # PHANOTATE 1.5.1 imports pkg_resources, removed in newer setuptools.
+  - setuptools=80.9.0

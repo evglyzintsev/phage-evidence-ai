@@ -1,0 +1,56 @@
+{
+  "slot_id": "T7_LIFECYCLE_BEHAVIOUR::external_literature_route::iteration-6::position-3::a2f58e9d271d",
+  "action_id": "evidence-action-75063fc6a81c5d5d19bf",
+  "suppression_reason": "semantic_duplicate_requires_material_strategy_difference",
+  "query_slot_record": {
+    "slot_id": "T7_LIFECYCLE_BEHAVIOUR::external_literature_route::iteration-6::position-3::a2f58e9d271d",
+    "candidate_id": "T7",
+    "leaf_claim_id": "T7_LIFECYCLE_BEHAVIOUR",
+    "primary_leaf_claim_id": "T7_LIFECYCLE_BEHAVIOUR",
+    "state": "generated",
+    "action_type": "keyword_literature_search",
+    "proposal_source": "live_llm",
+    "query_text": "T7 phage lifecycle behavior lifestyle",
+    "action_result_trace": [
+      {
+        "action_id": "evidence-action-75063fc6a81c5d5d19bf",
+        "action_type": "keyword_literature_search",
+        "executor": "literature_query_backend",
+        "result_status": "planned",
+        "executed": false
+      }
+    ]
+  },
+  "report": {
+    "execution_complete": true,
+    "ranked_phages": [
+      {
+        "phage_id": "T7",
+        "external_evidence_route": {
+          "leaf_routes": {
+            "T7_LIFECYCLE_BEHAVIOUR": {
+              "suppressed_slot_ids": [
+                "T7_LIFECYCLE_BEHAVIOUR::external_literature_route::iteration-6::position-3::a2f58e9d271d"
+              ]
+            }
+          }
+        }
+      }
+    ]
+  },
+  "operation_execution_ledger": {
+    "operations": [],
+    "scientific_actions": [
+      {
+        "action_id": "evidence-action-75063fc6a81c5d5d19bf",
+        "action_type": "keyword_literature_search",
+        "candidate_id": "T7",
+        "consumer_claim_id": "T7_LIFECYCLE_BEHAVIOUR",
+        "parent_slot_id": "T7_LIFECYCLE_BEHAVIOUR::external_literature_route::iteration-6::position-3::a2f58e9d271d",
+        "executed": false,
+        "terminal": false,
+        "terminal_state": "planned"
+      }
+    ]
+  }
+}
