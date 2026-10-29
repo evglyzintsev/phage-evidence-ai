@@ -89,9 +89,12 @@ def test_llm_summary_uses_canonical_usage_totals_and_keeps_finalist_stage_zero()
         "llm_triage_trace": {"summary": {"llm_final_judge_live_calls_attempted": 0}},
     }
     summary = compare_scores.reconcile_llm_usage_with_triage(final)
-    assert summary["llm_live_calls"] == 2
-    assert summary["llm_live_calls_attempted"] == 2
+    # Since f4b5cd1 the unqualified llm_live_calls* counters count only the
+    # scientific final-judge stage; every live call stays in the totals.
+    assert summary["llm_calls_attempted"] == 2
     assert summary["llm_total_live_calls_attempted"] == 2
+    assert summary["llm_live_calls"] == 0
+    assert summary["llm_live_calls_attempted"] == 0
     assert summary["llm_final_judge_live_calls_attempted"] == 0
 
 

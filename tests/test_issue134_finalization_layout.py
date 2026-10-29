@@ -1,3 +1,4 @@
+import copy
 import io
 import json
 import os
@@ -18,6 +19,116 @@ import compare_scores  # noqa: E402
 import evidence_audit  # noqa: E402
 import run_evidence_pipeline  # noqa: E402
 import verify_audit_integrity  # noqa: E402
+
+
+_OFFLINE_CUSTOMER_PROFILE_RUN = {}
+
+
+def _execute_offline_customer_profile_run():
+    with tempfile.TemporaryDirectory(
+        prefix="issue134-customer-profile-"
+    ) as tmp:
+        root = Path(tmp)
+        reports = root / "reports"
+        outputs = root / "outputs"
+        reports.mkdir()
+        for candidate in ("Phi29", "T3", "T7"):
+            shutil.copy2(
+                ROOT / "reports" / f"{candidate}_score.json",
+                reports / f"{candidate}_score.json",
+            )
+        command = [
+            sys.executable,
+            str(ROOT / "scripts" / "run_evidence_pipeline.py"),
+            "--reports-dir", str(reports),
+            "--outputs-dir", str(outputs),
+            "--mode", "deep-research",
+            "--run-profile", "full-phage-literature-profile",
+            "--precision-profile", "literature-90",
+            "--attempt-literature-90-for-targetable-claims",
+            "--genomic-safety-only",
+            "--report-audience", "client",
+            "--min-genomic-safety-score", "0",
+            "--full-clean-rebuild",
+            "--force-audit",
+            "--force-fetch",
+            "--force-research",
+            "--force-literature-fetch",
+            "--enable-iterative-fetch",
+            "--use-llm-judge",
+            "--enable-llm-borderline-triage",
+            "--max-live-llm-calls-total", "0",
+            "--max-iterations-per-leaf", "1",
+            "--max-queries-per-iteration", "1",
+            "--max-records-per-iteration", "1",
+            "--max-fulltexts-per-leaf", "0",
+            "--max-evidence-runtime-seconds", "60",
+            "--max-backend-requests-total", "20",
+            "--max-results", "1",
+            "--offline-screening-only",
+            "--ignore-manual-papers",
+            "--continue-on-audit-error",
+            "--verify-audit-integrity",
+            "--strict-audit-integrity",
+            "--report-detail", "full",
+            "--audit-workers", "1",
+            "--targeted-fetch-workers", "1",
+        ]
+        completed = subprocess.run(
+            command,
+            cwd=ROOT,
+            env={**os.environ, "PYTHONHASHSEED": "0"},
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=90,
+            check=False,
+        )
+        if completed.returncode != 2:
+            return {
+                "error": (
+                    "offline customer-profile run: expected exit status 2, "
+                    f"got {completed.returncode}\n{completed.stdout}"
+                ),
+            }
+        pointer = json.loads(
+            (outputs / "latest" / "draft" / "run_pointer.json")
+            .read_text(encoding="utf-8")
+        )
+        reports_dir = outputs / "runs" / pointer["run_id"] / "reports"
+        return {
+            "report": json.loads(
+                (reports_dir / "ranking_validation_report.json")
+                .read_text(encoding="utf-8")
+            ),
+            "completion": json.loads(
+                (reports_dir / "run_completion.json")
+                .read_text(encoding="utf-8")
+            ),
+            "concise": (
+                reports_dir / "ranking_validation_report.md"
+            ).read_bytes(),
+            "detailed": (
+                reports_dir / "ranking_validation_report_full.md"
+            ).read_bytes(),
+        }
+
+
+def offline_customer_profile_run():
+    """Run the offline three-candidate customer profile once per process.
+
+    Tests that need a real ranking report use this instead of the gitignored
+    outputs/customer-grade/ artifact, which only exists where that profile
+    was run locally.
+    """
+    if "run" not in _OFFLINE_CUSTOMER_PROFILE_RUN:
+        _OFFLINE_CUSTOMER_PROFILE_RUN["run"] = (
+            _execute_offline_customer_profile_run()
+        )
+    run = _OFFLINE_CUSTOMER_PROFILE_RUN["run"]
+    if run.get("error"):
+        raise AssertionError(run["error"])
+    return copy.deepcopy(run)
 
 
 class Issue134FinalizationLayoutTests(unittest.TestCase):
@@ -48,88 +159,11 @@ class Issue134FinalizationLayoutTests(unittest.TestCase):
 
     def test_exact_customer_profile_three_candidate_offline_integration(self):
         """Exercise production orchestration with deterministic I/O bounds."""
-        with tempfile.TemporaryDirectory(
-            prefix="issue134-customer-profile-"
-        ) as tmp:
-            root = Path(tmp)
-            reports = root / "reports"
-            outputs = root / "outputs"
-            reports.mkdir()
-            for candidate in ("Phi29", "T3", "T7"):
-                shutil.copy2(
-                    ROOT / "reports" / f"{candidate}_score.json",
-                    reports / f"{candidate}_score.json",
-                )
-            command = [
-                sys.executable,
-                str(ROOT / "scripts" / "run_evidence_pipeline.py"),
-                "--reports-dir", str(reports),
-                "--outputs-dir", str(outputs),
-                "--mode", "deep-research",
-                "--run-profile", "full-phage-literature-profile",
-                "--precision-profile", "literature-90",
-                "--attempt-literature-90-for-targetable-claims",
-                "--genomic-safety-only",
-                "--report-audience", "client",
-                "--min-genomic-safety-score", "0",
-                "--full-clean-rebuild",
-                "--force-audit",
-                "--force-fetch",
-                "--force-research",
-                "--force-literature-fetch",
-                "--enable-iterative-fetch",
-                "--use-llm-judge",
-                "--enable-llm-borderline-triage",
-                "--max-live-llm-calls-total", "0",
-                "--max-iterations-per-leaf", "1",
-                "--max-queries-per-iteration", "1",
-                "--max-records-per-iteration", "1",
-                "--max-fulltexts-per-leaf", "0",
-                "--max-evidence-runtime-seconds", "60",
-                "--max-backend-requests-total", "20",
-                "--max-results", "1",
-                "--offline-screening-only",
-                "--ignore-manual-papers",
-                "--continue-on-audit-error",
-                "--verify-audit-integrity",
-                "--strict-audit-integrity",
-                "--report-detail", "full",
-                "--audit-workers", "1",
-                "--targeted-fetch-workers", "1",
-            ]
-            completed = subprocess.run(
-                command,
-                cwd=ROOT,
-                env={**os.environ, "PYTHONHASHSEED": "0"},
-                text=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                timeout=90,
-                check=False,
-            )
-            self.assertEqual(completed.returncode, 2, completed.stdout)
-            pointer = json.loads(
-                (outputs / "latest" / "draft" / "run_pointer.json")
-                .read_text(encoding="utf-8")
-            )
-            run_dir = outputs / "runs" / pointer["run_id"]
-            report = json.loads(
-                (
-                    run_dir / "reports"
-                    / "ranking_validation_report.json"
-                ).read_text(encoding="utf-8")
-            )
-            completion = json.loads(
-                (run_dir / "reports" / "run_completion.json")
-                .read_text(encoding="utf-8")
-            )
-            concise = (
-                run_dir / "reports" / "ranking_validation_report.md"
-            ).read_bytes()
-            detailed = (
-                run_dir / "reports"
-                / "ranking_validation_report_full.md"
-            ).read_bytes()
+        run = offline_customer_profile_run()
+        report = run["report"]
+        completion = run["completion"]
+        concise = run["concise"]
+        detailed = run["detailed"]
 
         self.assertEqual(
             [
@@ -361,8 +395,7 @@ class Issue134FinalizationLayoutTests(unittest.TestCase):
         self.assertEqual(generate.call_args.kwargs["reports_dir"], reports)
 
     def test_concise_and_full_markdown_share_semantics_but_not_accounting_volume(self):
-        source = ROOT / "outputs" / "customer-grade" / "ranking_validation_report.json"
-        report = json.loads(source.read_text(encoding="utf-8"))
+        report = offline_customer_profile_run()["report"]
         report.update({
             "strict_verification_requested": True,
             "strict_verification_executed": True,
@@ -802,13 +835,13 @@ class Issue134FinalizationLayoutTests(unittest.TestCase):
         )
 
     def test_reported_score_parents_use_adapter_declared_leaf_closures(self):
-        source = ROOT / "outputs" / "customer-grade" / "ranking_validation_report.json"
-        report = json.loads(source.read_text(encoding="utf-8"))
+        report = offline_customer_profile_run()["report"]
         phage = report["ranked_phages"][0]
         expected = {
             row["claim_id"]: sorted(row.get("required_leaf_claim_ids") or [])
             for row in phage["claim_spec_contract"]["score_parent_claim_specs"]
         }
+        self.assertTrue(expected, "report declares no score-parent claim specs")
         parent_rows = {
             row["claim_id"]: row
             for row in compare_scores.reported_score_claims_from_phage(phage)
