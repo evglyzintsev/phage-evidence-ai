@@ -9565,6 +9565,7 @@ def finalize_canonical_outputs(
         ),
         "nonpublication_reason": (
             None if publishable else
+            "strict verification not requested" if not strict_requested else
             "strict verification failed" if not strict_passed else
             "scientific validation is incomplete or material claims remain unresolved"
         ),
@@ -10930,7 +10931,15 @@ def write_run_completion(outputs_dir: Path, completion: dict):
     llm_calls = completion["llm_calls"]
     print("\n=== EVIDENCE PIPELINE COMPLETE ===")
     print(f"Run ID: {completion['run_id']}")
-    print(f"Integrity verification: {'PASS' if completion['integrity_valid'] else 'FAIL'}")
+    print(
+        "Integrity verification: "
+        + (
+            "PASS" if completion["integrity_valid"] else
+            "NOT STRICT-VERIFIED (strict verification not requested; add --strict-audit-integrity)"
+            if not completion.get("strict_verification_requested") else
+            "FAIL"
+        )
+    )
     print(
         "Required material leaves resolved: "
         f"{leaves.get('scientifically_resolved', 0)}/{leaves['total']}"
@@ -11087,7 +11096,9 @@ def write_run_completion(outputs_dir: Path, completion: dict):
             if completion.get("published_report")
             else "not published — "
             + (
-                "strict verification failed"
+                "strict verification not requested (add --strict-audit-integrity)"
+                if not completion.get("strict_verification_requested")
+                else "strict verification failed"
                 if not completion.get("strict_verification_passed")
                 else "scientific validation is incomplete or material claims remain unresolved"
             )
