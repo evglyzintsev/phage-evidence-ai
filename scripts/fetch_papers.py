@@ -792,12 +792,14 @@ def search_europe_pmc(query: str, page_size: int = 8):
     if cached is not None:
         return cached
 
+    # No "sort": relevance is Europe PMC's default order, and the API only
+    # accepts "<FIELD> asc|desc" (e.g. "CITED desc"); "sort=relevance"
+    # returns HTTP 503, which made every Europe PMC search fail.
     params = {
         "query": query,
         "format": "json",
         "pageSize": page_size,
         "resultType": "core",
-        "sort": "relevance",
     }
 
     response = get_http_session().get(
