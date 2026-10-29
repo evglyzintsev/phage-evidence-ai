@@ -16579,6 +16579,14 @@ def build_final_short_description(final, phage, matrix_counts, similar_final_aud
 
 def write_final_short_descriptions(final, outputs_dir: Path):
     strict_valid = bool(final.get("report_valid") and final.get("report_validated_by_strict_verifier"))
+    # Mirror the report's three publication states. A strict-valid report
+    # whose score validation is incomplete is a valid draft: its descriptions
+    # must neither claim a failed verification nor be customer-ready.
+    publication_state = (
+        "invalid_draft" if not strict_valid else
+        "customer_ready" if final.get("client_publishable") else
+        "structurally_valid_draft"
+    )
     destination = outputs_dir if strict_valid else outputs_dir / "invalid_drafts"
     destination.mkdir(parents=True, exist_ok=True)
     matrix_counts = final_matrix_counts_by_candidate(final)
@@ -16606,12 +16614,22 @@ def write_final_short_descriptions(final, outputs_dir: Path):
                 f"source_report_valid=false. Verifier errors: {'; '.join(final.get('verifier_errors') or ['strict verification has not completed'])}\n\n"
                 + description
             )
+        elif publication_state == "structurally_valid_draft":
+            description = (
+                "Draft, not client-publishable: strict verification passed, but "
+                "required external score validation is incomplete or inconclusive.\n\n"
+                + description
+            )
         structured_blocker, literature_blocker = short_description_blockers(
             phage,
             int((matrix_counts.get(candidate) or {}).get("direct") or 0),
         )
         safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(candidate)).strip("_") or "candidate"
         path = destination / f"{safe}_short_description.txt"
+        if strict_valid:
+            # Drop the pre-verification warning copy so the run does not ship a
+            # "failed strict verification" draft next to the verified one.
+            (outputs_dir / "invalid_drafts" / path.name).unlink(missing_ok=True)
         # A description is a published client artifact only after the report
         # has passed strict verification. Keep the replacement atomic so a
         # reader cannot observe a partially written customer artifact.
@@ -16634,7 +16652,7 @@ def write_final_short_descriptions(final, outputs_dir: Path):
         written[candidate] = {
             "path": str(path),
             "source": "final_literature_evidence_coverage_matrix",
-            "publication_state": "customer_ready" if strict_valid else "invalid_draft",
+            "publication_state": publication_state,
             "source_report_valid": strict_valid,
             "verifier_errors": list(final.get("verifier_errors") or []),
             "text": description,

@@ -9309,11 +9309,12 @@ def write_report_verification_status(outputs_dir: Path, validated: bool, errors:
                     "report_valid": structural_valid,
                     "client_ready": bool(structural_valid and client_publishable),
                 })
-        if structural_valid and client_publishable:
+        if structural_valid:
             # The first compare pass may only create invalid drafts because
             # strict verification has not completed yet.  Regenerate the
-            # customer artifacts from this finalized report after the gate
-            # passes, then hash the exact published report below.
+            # descriptions from this finalized report once the gate passes,
+            # also for structurally valid drafts (otherwise they keep a false
+            # "failed strict verification" warning), then hash below.
             report["final_short_descriptions"] = compare_scores.write_final_short_descriptions(
                 report,
                 outputs_dir,
