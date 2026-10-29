@@ -1,4 +1,5 @@
 import argparse
+import functools
 import json
 import os
 import re
@@ -1253,12 +1254,20 @@ def evidence_status_from_chunks(chunks):
 # Score audit + paper-vs-JSON consistency
 # ============================================================
 
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+@functools.lru_cache(maxsize=65536)
+def _normalize_for_search_cached(text: str) -> str:
+    return _WHITESPACE_RE.sub(" ", text.lower().replace("φ", "phi")).strip()
+
+
 def normalize_for_search(text: str) -> str:
-    return re.sub(
-        r"\s+",
-        " ",
-        str(text or "").lower().replace("φ", "phi"),
-    ).strip()
+    # Pure, and called millions of times per audit on the same chunk texts
+    # (phrase_in_text re-normalizes the full text for every phrase). Caching
+    # cut a T3 audit from 31.5 s to 8.8 s with an identical backend JSON.
+    # run_audit clears the cache so it holds at most one sample's texts.
+    return _normalize_for_search_cached(str(text or ""))
 
 
 def phrase_in_text(phrase: str, text: str) -> bool:
@@ -1290,8 +1299,15 @@ def parse_evidence_header(text: str) -> dict:
     Parse the small metadata header written by fetch_papers.py.
     Missing or imperfect metadata is common, so this returns best-effort fields.
     """
+    # Each chunk header is parsed several times per audit, and chunks without
+    # a header fall back to a regex scan of the whole text. All values are
+    # strings, so a shallow copy of the cached dict is safe to hand out.
+    return dict(_parse_evidence_header_cached(str(text or "")))
+
+
+@functools.lru_cache(maxsize=8192)
+def _parse_evidence_header_cached(raw_text: str) -> dict:
     metadata = {}
-    raw_text = str(text or "")
     lines = raw_text.splitlines()[:40]
 
     for line in lines:
@@ -8627,6 +8643,9 @@ def run_audit(
     candidate_identity=None,
 ):
     ensure_dirs()
+    # Bound text-cache memory to one sample (~32k normalized texts for T3).
+    _normalize_for_search_cached.cache_clear()
+    _parse_evidence_header_cached.cache_clear()
     audit_mode = audit_mode or "full"
     affected_claim_ids = set(affected_claim_ids or [])
     sub_timers = {
