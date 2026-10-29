@@ -8,7 +8,8 @@ import evidence_audit
 import fetch_papers
 
 
-BASE_DIR = Path.home() / "phage-evidence-ai"
+# Project root = parent of scripts/, so any checkout location works.
+BASE_DIR = Path(__file__).resolve().parents[1]
 OUTPUTS_DIR = BASE_DIR / "outputs"
 AUTO_CURRENT_DIR = BASE_DIR / "papers_auto" / "current"
 AUTO_ARCHIVE_DIR = BASE_DIR / "papers_auto" / "archive"

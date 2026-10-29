@@ -202,7 +202,7 @@ Optional flags:
 | Flag | Default | What it changes | Use when | Avoid when |
 |---|---:|---|---|---|
 | `--all-reports` | false | Fetches for every `*_score.json` in `--reports-dir`. | You want to refresh all samples. | You only want one sample. |
-| `--reports-dir PATH` | `~/phage-evidence-ai/reports` | Directory scanned by `--all-reports`. | Score files are somewhere else. | Single-file fetch. |
+| `--reports-dir PATH` | `<project root>/reports` | Directory scanned by `--all-reports`. | Score files are somewhere else. | Single-file fetch. |
 | `--workers N` | `3` | Concurrent workers for `--all-reports`. | Fetching multiple samples. | Debugging one sample or avoiding network load. |
 | `--max-results N` | `8` | Max Europe PMC/PubMed results inspected per query. | You need broader search coverage. | You want fast, low-noise fetches. |
 | `--top-missing N` | `5` | Max PDF-required records in `pdf_required_top.csv` and compatibility `missing_full_text_top.csv`. | You want a larger manual-review shortlist. | You do not want manual PDF queues to grow. |
@@ -320,7 +320,7 @@ Optional flags:
 
 | Flag | Default | What it changes | Use when | Avoid when |
 |---|---:|---|---|---|
-| `--outputs-dir PATH` | `~/phage-evidence-ai/outputs` | Directory containing `*_evidence_audit_backend.json` files and ranking output destination. | Using alternate output folders. | Default repo layout. |
+| `--outputs-dir PATH` | `<project root>/outputs` | Directory containing `*_evidence_audit_backend.json` files and ranking output destination. | Using alternate output folders. | Default repo layout. |
 | `--auto-only-aware` | false | Compatibility/no-op style flag; current ranking already reads audit backend files and unresolved iterative requests when present. | You want an explicit command matching the auto-evidence workflow. | You expect it to change filtering; it currently does not. |
 
 Important outputs:
@@ -344,8 +344,8 @@ Optional flags:
 
 | Flag | Default | What it changes | Use when | Avoid when |
 |---|---:|---|---|---|
-| `--reports-dir PATH` | `~/phage-evidence-ai/reports` | Directory containing `*_score.json`. | Alternate report folder. | Default repo layout. |
-| `--outputs-dir PATH` | `~/phage-evidence-ai/outputs` | Project output root containing immutable runs and latest projections. | Alternate output root. | Mixing unrelated projects in one root. |
+| `--reports-dir PATH` | `<project root>/reports` | Directory containing `*_score.json`. | Alternate report folder. | Default repo layout. |
+| `--outputs-dir PATH` | `<project root>/outputs` | Project output root containing immutable runs and latest projections. | Alternate output root. | Mixing unrelated projects in one root. |
 | `--cache-root PATH` | `<outputs-dir>/cache` | Explicit durable cache location. | A deliberately external cache is required. | Normal runs; keep the default cache under the output root. |
 | `--legacy-flat-outputs` | false | Uses the historical flat output layout. | Compatibility-only integrations. | New customer runs. |
 | `--skip-fetch` | false | Uses existing `papers_auto/archive` evidence instead of fetching. | Evidence already exists or network unavailable. | Evidence is stale/missing. |

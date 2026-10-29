@@ -34,7 +34,8 @@ except Exception:
 # Configuration
 # ============================================================
 
-BASE_DIR = Path.home() / "phage-evidence-ai"
+# Project root = parent of scripts/, so any checkout location works.
+BASE_DIR = Path(__file__).resolve().parents[1]
 REPORTS_DIR = BASE_DIR / "reports"
 AUTO_DIR = BASE_DIR / "papers_auto" / "current"
 ARCHIVE_DIR = BASE_DIR / "papers_auto" / "archive"

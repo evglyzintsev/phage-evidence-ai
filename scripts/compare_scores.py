@@ -24,7 +24,8 @@ import scientific_claim_registry
 # Configuration
 # ============================================================
 
-BASE_DIR = Path.home() / "phage-evidence-ai"
+# Project root = parent of scripts/, so any checkout location works.
+BASE_DIR = Path(__file__).resolve().parents[1]
 REPORTS_DIR = BASE_DIR / "reports"
 OUTPUTS_DIR = BASE_DIR / "outputs"
 MIN_RANKING_GENOMIC_SAFETY_SCORE = 0.5

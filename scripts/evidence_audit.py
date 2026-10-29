@@ -27,7 +27,8 @@ def env_float(name: str, default: float) -> float:
         return default
 
 
-BASE_DIR = Path.home() / "phage-evidence-ai"
+# Project root = parent of scripts/, so any checkout location works.
+BASE_DIR = Path(__file__).resolve().parents[1]
 REPORTS_DIR = BASE_DIR / "reports"
 PAPERS_DIR = BASE_DIR / "papers"
 AUTO_BASE_DIR = BASE_DIR / "papers_auto"

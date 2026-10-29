@@ -24,7 +24,8 @@ import scientific_run_context
 import verify_audit_integrity
 
 
-BASE_DIR = Path.home() / "phage-evidence-ai"
+# Project root = parent of scripts/, so any checkout location works.
+BASE_DIR = Path(__file__).resolve().parents[1]
 REPORTS_DIR = BASE_DIR / "reports"
 OUTPUTS_DIR = BASE_DIR / "outputs"
 QWEN8_JUDGE_MODEL = "qwen3:8b"
