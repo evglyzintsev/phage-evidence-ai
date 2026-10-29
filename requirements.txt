@@ -1,0 +1,17 @@
+# Runtime dependencies imported by scripts/.
+# Known-good: the original project venv (Python 3.10: numpy 2.2.6, PyMuPDF 1.28.0,
+# requests 2.34.2, tqdm 4.68.3) and Python 3.14 (numpy 2.5.4, PyMuPDF 2.0,
+# requests 2.34.2, tqdm 4.70.1).
+numpy>=2.2
+PyMuPDF>=1.28
+requests>=2.32
+tqdm>=4.66
+
+# Used by fetch_papers.py for HTML full-text extraction; it degrades
+# gracefully without them, but extraction quality drops.
+trafilatura>=2.1
+beautifulsoup4>=4.12
+
+# Tests: tests/test_issue74_canonical_writers.py uses plain pytest functions
+# (6 tests) that `python -m unittest discover` does not collect.
+pytest>=8

@@ -6,7 +6,7 @@ import re
 import hashlib
 import time
 import requests
-import fitz  # PyMuPDF
+import pymupdf as fitz  # PyMuPDF; the bare "fitz" module is deprecated
 import numpy as np
 from pathlib import Path
 from tqdm import tqdm

@@ -26,7 +26,7 @@ import screening_capabilities
 NCBI_ESEARCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
 NCBI_ESUMMARY = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi"
 NCBI_EFETCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
-USER_AGENT = "phage-evidence-ai/1.0 (+https://github.com/openai/phage-evidence-ai)"
+USER_AGENT = "phage-evidence-ai/1.0 (+https://github.com/evglyzintsev/phage-evidence-ai)"
 NCBI_MIN_REQUEST_INTERVAL_SECONDS = 0.34
 NCBI_MAX_RATE_LIMIT_RETRIES = 3
 # A short phage alias such as ``T7`` must never be mistaken for an accession.

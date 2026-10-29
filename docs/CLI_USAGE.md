@@ -483,8 +483,12 @@ Interpretation rules:
 Use this when changing code or investigating evidence behavior.
 
 ```bash
-# Run tests without pytest.
-.venv/bin/python -m unittest discover -s tests
+# Install dependencies (once).
+.venv/bin/python -m pip install -r requirements.txt
+
+# Run the full test suite. Use pytest: `unittest discover` silently skips the
+# plain test functions in tests/test_issue74_canonical_writers.py.
+.venv/bin/python -m pytest -q tests
 
 # Rebuild audit caches after changing evidence parsing/routing.
 .venv/bin/python scripts/evidence_audit.py reports/T3_score.json --rebuild-cache
