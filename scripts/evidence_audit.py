@@ -7112,6 +7112,9 @@ def judge_claim_deterministically(claim_obj, internal_warnings, evidence_chunks)
 
     claim_type = claim_obj["claim_type"]
     values = claim_obj.get("report_values", {})
+    # Summaries quote the reported values; keep private "_"-prefixed metadata
+    # (the candidate-identity block, including the local score-file path) out.
+    shown_values = {k: v for k, v in (values or {}).items() if not str(k).startswith("_")}
     warning_types = {w.get("warning_type") for w in internal_warnings}
 
     if claim_type == "genome_quality":
@@ -7140,7 +7143,7 @@ def judge_claim_deterministically(claim_obj, internal_warnings, evidence_chunks)
                 "manual_review_required": True,
                 "reasoning_summary": "Genome quality is partially supported by pipeline metrics but requires review.",
                 "supporting_evidence": [
-                    score_json_evidence(f"Genome-quality values: {values}")
+                    score_json_evidence(f"Genome-quality values: {shown_values}")
                 ]
             })
 
@@ -7160,7 +7163,7 @@ def judge_claim_deterministically(claim_obj, internal_warnings, evidence_chunks)
                 "manual_review_required": True,
                 "reasoning_summary": "Lifestyle-risk marker detection is supported by the pipeline and justifies manual review.",
                 "supporting_evidence": [
-                    score_json_evidence(f"Reported lifestyle-marker values: {values}")
+                    score_json_evidence(f"Reported lifestyle-marker values: {shown_values}")
                 ],
                 "cautions": [
                     "This supports manual review or exclusion for natural therapeutic use; it does not imply poor assembly quality."
@@ -7174,7 +7177,7 @@ def judge_claim_deterministically(claim_obj, internal_warnings, evidence_chunks)
                 "manual_review_required": False,
                 "reasoning_summary": "No lifestyle-risk markers were detected by the pipeline, but this is not absolute proof of absence.",
                 "supporting_evidence": [
-                    score_json_evidence(f"Reported lifestyle-marker values: {values}")
+                    score_json_evidence(f"Reported lifestyle-marker values: {shown_values}")
                 ]
             })
 
@@ -7192,7 +7195,7 @@ def judge_claim_deterministically(claim_obj, internal_warnings, evidence_chunks)
                 "manual_review_required": True,
                 "reasoning_summary": "AMR or virulence markers were detected by the pipeline.",
                 "supporting_evidence": [
-                    score_json_evidence(f"Reported AMR/virulence values: {values}")
+                    score_json_evidence(f"Reported AMR/virulence values: {shown_values}")
                 ]
             })
         else:
@@ -7203,7 +7206,7 @@ def judge_claim_deterministically(claim_obj, internal_warnings, evidence_chunks)
                 "manual_review_required": True,
                 "reasoning_summary": "No AMR/virulence markers were detected by the pipeline, but this depends on database coverage and thresholds.",
                 "supporting_evidence": [
-                    score_json_evidence(f"Reported AMR/virulence values: {values}")
+                    score_json_evidence(f"Reported AMR/virulence values: {shown_values}")
                 ],
                 "missing_evidence": [
                     "AMR/virulence database names",
