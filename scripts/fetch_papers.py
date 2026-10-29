@@ -16,6 +16,7 @@ import requests
 
 import claim_spec
 import evidence_registry
+import ncbi_rate_limit
 import query_utils
 import reference_identity
 
@@ -72,7 +73,6 @@ NCBI_ELINK = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/elink.fcgi"
 USER_AGENT = "phage-evidence-ai/1.0-html"
 NCBI_MIN_REQUEST_INTERVAL_SECONDS = 0.34
 NCBI_MAX_RATE_LIMIT_RETRIES = 3
-_ncbi_last_request_at = 0.0
 _HTTP_SESSION = None
 _HTTP_SESSION_INITIALIZATION_COUNT = 0
 _FULLTEXT_ROUTE_CACHE_LOCK = threading.Lock()
@@ -872,19 +872,16 @@ def ncbi_get(endpoint: str, *, params: dict, timeout: int):
     single-worker default.  A failed response is still raised to the caller so
     it is recorded as a source failure rather than converted to zero results.
     """
-    global _ncbi_last_request_at
     for attempt in range(NCBI_MAX_RATE_LIMIT_RETRIES):
         with _NCBI_REQUEST_LOCK:
-            wait_seconds = NCBI_MIN_REQUEST_INTERVAL_SECONDS - (time.monotonic() - _ncbi_last_request_at)
-            if wait_seconds > 0:
-                time.sleep(wait_seconds)
+            # Spacing is machine-wide: fetch workers run in separate processes.
+            ncbi_rate_limit.wait_for_request_slot(NCBI_MIN_REQUEST_INTERVAL_SECONDS)
             response = get_http_session().get(
                 endpoint,
                 params=params,
                 timeout=timeout,
                 headers={"User-Agent": USER_AGENT},
             )
-            _ncbi_last_request_at = time.monotonic()
         if getattr(response, "status_code", None) != 429 or attempt + 1 == NCBI_MAX_RATE_LIMIT_RETRIES:
             response.raise_for_status()
             return response

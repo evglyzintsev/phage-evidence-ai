@@ -18,6 +18,7 @@ from pathlib import Path
 
 import requests
 
+import ncbi_rate_limit
 import reference_identity
 import screening_capabilities
 
@@ -28,7 +29,6 @@ NCBI_EFETCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
 USER_AGENT = "phage-evidence-ai/1.0 (+https://github.com/openai/phage-evidence-ai)"
 NCBI_MIN_REQUEST_INTERVAL_SECONDS = 0.34
 NCBI_MAX_RATE_LIMIT_RETRIES = 3
-_ncbi_last_request_at = 0.0
 # A short phage alias such as ``T7`` must never be mistaken for an accession.
 # Accepted forms cover RefSeq/GenBank underscore accessions and legacy compact
 # accessions with at least five digits.
@@ -161,18 +161,15 @@ def explicit_accessions(identity_terms):
 
 def _ncbi_get(endpoint, params, timeout):
     """Throttled bounded retry so a transient NCBI 429 is not a zero result."""
-    global _ncbi_last_request_at
     for attempt in range(NCBI_MAX_RATE_LIMIT_RETRIES):
-        wait_seconds = NCBI_MIN_REQUEST_INTERVAL_SECONDS - (time.monotonic() - _ncbi_last_request_at)
-        if wait_seconds > 0:
-            time.sleep(wait_seconds)
+        # Shares one machine-wide budget with fetch_papers.ncbi_get.
+        ncbi_rate_limit.wait_for_request_slot(NCBI_MIN_REQUEST_INTERVAL_SECONDS)
         response = requests.get(
             endpoint,
             params={**params, "tool": "phage-evidence-ai", "email": "noreply@example.invalid"},
             headers={"User-Agent": USER_AGENT},
             timeout=timeout,
         )
-        _ncbi_last_request_at = time.monotonic()
         if getattr(response, "status_code", None) != 429 or attempt + 1 == NCBI_MAX_RATE_LIMIT_RETRIES:
             response.raise_for_status()
             return response
