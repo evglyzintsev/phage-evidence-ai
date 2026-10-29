@@ -19318,6 +19318,13 @@ def apply_canonical_run_state_metadata(outputs_dir: Path, final=None, finalized_
 
 
 def write_audit_integrity_artifacts(final, outputs_dir: Path, json_path: Path, md_path: Path, started_at: str, ended_at: str):
+    report_final = final
+    if str(final.get("outputs_dir") or "").startswith("artifact://"):
+        # Client reports carry outputs_dir as an artifact:// URI, but the
+        # builders below read pipeline files (timing report, run summary,
+        # plan) from it. Without the real directory they silently get empty
+        # data, e.g. a runtime profile with 100% of the run "unaccounted".
+        final = {**final, "outputs_dir": str(outputs_dir)}
     artifacts_dir = outputs_dir / "audit_integrity_artifacts"
     artifacts_dir.mkdir(parents=True, exist_ok=True)
     ledger_rows = final.get("evidence_improvement_ledger") or []
@@ -19774,7 +19781,7 @@ def write_audit_integrity_artifacts(final, outputs_dir: Path, json_path: Path, m
     )
     apply_canonical_run_state_metadata(
         outputs_dir,
-        final=final,
+        final=report_final,
         finalized_at_utc=ended_at,
     )
     return artifacts_dir
